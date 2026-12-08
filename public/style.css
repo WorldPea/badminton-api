@@ -588,6 +588,7 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .task:has(.task-status.failed) { border-left-color: var(--danger); }
 .task-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .task-title { font-size: 13px; font-weight: 650; font-family: var(--font-num); }
+.task-title .nw, .task-meta .nw { white-space: nowrap; }
 .task-mode {
   display: inline-block;
   font-family: var(--font-ui);

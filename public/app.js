@@ -619,7 +619,7 @@ function renderTasks(data) {
     .map((task) => {
       const watch = task.mode === 'watch';
       const window = (task.plan.windows[0] || []).join('-');
-      // 完整优先级：备选场地也要看得到，块数单独写在后面
+      // 完整优先级单独一行，标题只放日期、时段和块数，窄卡片里也不会从中间断开
       const courtsText = task.plan.courts.join(' › ');
       const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
       const actions = [];
@@ -633,13 +633,17 @@ function renderTasks(data) {
         actions.push(`<button class="small" data-remove="${task.id}">移除</button>`);
       }
       const statusKey = watch && task.status === 'running' && task.loginPaused ? 'waiting' : task.status;
-      const meta = watch
-        ? `${task.releaseText}｜${task.confirm ? '命中自动建单' : '只探路'}｜间隔 ${Math.round((task.intervalMs || 10000) / 1000)}s｜上限 ¥${(task.maxPrice / 100).toFixed(0)}`
-        : `开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}${task.fast ? '｜极速模式' : ''}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}`;
+      // 每段整体不断行，窄卡片里只在「｜」处换行
+      const metaParts = watch
+        ? [task.releaseText, task.confirm ? '命中自动建单' : '只探路', `间隔 ${Math.round((task.intervalMs || 10000) / 1000)}s`]
+        : [`开售 ${task.releaseText}`, task.confirm ? '到点自动建单' : '只探路', ...(task.fast ? ['极速模式'] : [])];
+      metaParts.push(`上限 ¥${(task.maxPrice / 100).toFixed(0)}`);
+      const meta = metaParts.map((part) => `<span class="nw">${part}</span>`).join('｜');
       return `<div class="task">
         <div class="task-head">
           <div>
-            <span class="task-title">${watch ? '<span class="task-mode">捡漏</span>' : ''}${task.date} ${window} · ${courtsText} · ${task.plan.courtsNeeded} 块</span>
+            <span class="task-title">${watch ? '<span class="task-mode">捡漏</span>' : ''}<span class="nw">${task.date.slice(5)} ${weekday(task.date)}</span> <span class="nw">${window} · ${task.plan.courtsNeeded} 块</span></span>
+            <div class="task-meta">场地 ${courtsText}</div>
             <div class="task-meta">${meta}</div>
           </div>
           <span class="task-status ${statusKey}">${taskStatusText(task)}</span>
