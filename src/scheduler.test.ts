@@ -92,7 +92,7 @@ async function until(check: () => boolean, timeoutMs = 4000): Promise<void> {
 
 test('取消或移除后，到点也不跑', async () => {
   const { seen, getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const cancelled = scheduler.create(input({ confirm: true }));
   const removed = scheduler.create(input({ confirm: true }));
   scheduler.cancel(cancelled.id);
@@ -122,7 +122,7 @@ test('等待期间重新导入的登录态，开抢时能用上', async () => {
     });
     return { api, config: c };
   };
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(input());
   token = 'new';
 
@@ -140,7 +140,7 @@ test('重启时：建单中的任务不重跑，错过窗口的任务标失败',
   fs.writeFileSync(file, JSON.stringify(tasks));
 
   const { seen, getApi, notify } = fakeDeps();
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: file });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
   const byId = new Map(scheduler.list().map((t) => [t.id, t]));
 
   assert.equal(byId.get('creating')?.status, 'failed');
@@ -153,7 +153,7 @@ test('重启时：建单中的任务不重跑，错过窗口的任务标失败',
 
 test('挂一个已经开售的任务，立刻开抢', async () => {
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(input({ releaseAt: Date.now() - 3600_000 }));
 
   await until(() => task.status === 'success');
@@ -163,7 +163,7 @@ test('挂一个已经开售的任务，立刻开抢', async () => {
 test('任务文件整体替换：不留临时文件，内容完整、权限 0600', () => {
   const file = tasksFile();
   const { getApi, notify } = fakeDeps();
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: file });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
   const task = scheduler.create(input({ releaseAt: Date.now() + 3600_000 }));
   scheduler.cancel(task.id);
 
@@ -179,7 +179,7 @@ test('开抢前预检失败只提醒，不终止任务', async () => {
       throw new LoginExpiredError('x', ['FAIL_BIZ_SESSION_EXPIRED']);
     },
   });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(input({ releaseAt: Date.now() + 90_000 }));
 
   await until(() => seen.notices.length > 0);
@@ -224,7 +224,7 @@ test('捡漏：登录态失效暂停并通知，清掉 creatingAt，恢复后自
     } as unknown as Api,
     config,
   });
-  const scheduler = new Scheduler({
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0,
     getApi,
     notify: (title) => notices.push(title),
     tasksPath: tasksFile(),
@@ -260,7 +260,7 @@ test('捡漏：登录暂停期间可取消，取消后不再探测登录态', as
     } as unknown as Api,
     config,
   });
-  const scheduler = new Scheduler({ getApi, notify: () => {}, tasksPath: tasksFile(), loginRetryMs: 30 });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify: () => {}, tasksPath: tasksFile(), loginRetryMs: 30 });
   const task = scheduler.create(watchInput());
   await until(() => Boolean(task.loginPaused));
   scheduler.cancel(task.id);
@@ -288,7 +288,7 @@ test('捡漏：重启后 deadline 仍是 until，到点即失败，不随重启�
   };
   fs.writeFileSync(file, JSON.stringify([base]));
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records: notBookable }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: file });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
   const task = scheduler.list().find((t) => t.id === 'watch-restart')!;
   // 若 deadline 误用 releaseAt+timeoutMs（60s），这里会等到超时
   await until(() => task.status === 'failed', 5000);
@@ -315,7 +315,7 @@ test('捡漏：重启时已过 until 标失败，未到 until 继续跑', async 
     ]),
   );
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records: notBookable }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: file });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
   const byId = new Map(scheduler.list().map((t) => [t.id, t]));
   assert.equal(byId.get('watch-expired')?.status, 'failed');
   assert.match(byId.get('watch-expired')?.message ?? '', /错过了捡漏截止/);
@@ -330,7 +330,7 @@ test('捡漏：该时段已有本人订单时以成功结束', async () => {
     { name: 'B7', capacity: 6, rowList: [{ ...records[0].rowList[0], curUserOrder: { orderId: 'o1' } }] },
   ];
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records: own }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(watchInput());
   await until(() => task.status === 'success');
   assert.equal(task.message, '该时段已有你的订单，停止捡漏');
@@ -338,7 +338,7 @@ test('捡漏：该时段已有本人订单时以成功结束', async () => {
 
 test('捡漏：目标时段都已开始时失败', async () => {
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(watchInput({ date: '2020-01-01' }));
   await until(() => task.status === 'failed');
   assert.equal(task.message, '目标时段都已开始');
@@ -346,7 +346,7 @@ test('捡漏：目标时段都已开始时失败', async () => {
 
 test('捡漏：忽略 fast，间隔缺省 10 秒', async () => {
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const task = scheduler.create(watchInput({ intervalMs: undefined, fast: true }));
   assert.equal(task.mode, 'watch');
   assert.equal(task.fast, false);
@@ -367,7 +367,7 @@ test('老格式任务（无 mode）仍按定时抢场处理', async () => {
   };
   fs.writeFileSync(file, JSON.stringify([base]));
   const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
-  const scheduler = new Scheduler({ getApi, notify, tasksPath: file });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
   const task = scheduler.list()[0];
   assert.equal(task.mode, undefined);
   await until(() => task.status === 'success');

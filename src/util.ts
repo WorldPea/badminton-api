@@ -86,10 +86,13 @@ function pushWeChat(title: string, text: string): void {
     .catch((error: Error) => console.error(`微信推送失败：${error.message}`));
 }
 
-/** 捡漏默认截止：开场前 24 小时（全额退款线）还没过就停在那，否则盯到开场 */
+/** 捡漏默认在开场前多久停：全额退款线（开场前 24 小时）再提前 30 分钟，留时间问人组局，不成还能全额退 */
+export const WATCH_CUTOFF_BEFORE_START_MS = (24 * 60 + 30) * 60_000;
+
+/** 捡漏默认截止：开场前 24.5 小时还没过就停在那，否则盯到开场 */
 export function defaultWatchUntil(startMs: number, now = Date.now()): number {
-  const fullRefundLine = startMs - 24 * 3600_000;
-  return fullRefundLine > now ? fullRefundLine : startMs;
+  const cutoff = startMs - WATCH_CUTOFF_BEFORE_START_MS;
+  return cutoff > now ? cutoff : startMs;
 }
 
 export function beep(): void {

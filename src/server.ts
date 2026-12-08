@@ -20,7 +20,7 @@ import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, isBookable } from './select.ts';
-import { addDays, dateFromMs, defaultWatchUntil, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
+import { addDays, dateFromMs, defaultWatchUntil, WATCH_CUTOFF_BEFORE_START_MS, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
@@ -112,13 +112,19 @@ function bounded(value: unknown, fallback: number, min: number, max: number): nu
 }
 
 function planFromBody(body: Json, config: AppConfig): Plan {
-  const window = (body.window as [string, string] | undefined) ?? config.plan.windows[0];
-  if (!window.every((t) => /^([01]\d|2[0-3]):00$/.test(String(t)))) {
-    throw new Error(`时间窗口只能选整点，收到 ${window.join('-')}`);
+  // windows（多个窗口，按优先级）目前只开放给捡漏；其余仍是单个 window
+  const windows =
+    body.mode === 'watch' && Array.isArray(body.windows) && body.windows.length
+      ? (body.windows as [string, string][])
+      : [(body.window as [string, string] | undefined) ?? config.plan.windows[0]];
+  for (const window of windows) {
+    if (!window.every((t) => /^([01]\d|2[0-3]):00$/.test(String(t)))) {
+      throw new Error(`时间窗口只能选整点，收到 ${window.join('-')}`);
+    }
   }
   const courts = (body.courts as string[] | undefined) ?? config.plan.courts;
   return {
-    windows: [window],
+    windows,
     courts,
     courtsNeeded: Number(body.courtsNeeded ?? config.plan.courtsNeeded),
   };
@@ -318,12 +324,16 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
     if (body.mode === 'watch') {
       // 截止可以是 YYYY-MM-DDTHH:mm（可早于目标日期，如捡周六的场盯到周五晚），也兼容只给 HH:mm（目标日期当天）；
-      // 缺省 = 开场前 24 小时（全额退款线），已过就盯到开场
-      const startMs = epochOf(date, plan.windows[0][0], config.release.tzOffset);
+      // 缺省 = 每个窗口各自停在开场前 24.5 小时（全额退款线前留 30 分钟问人）；有窗口已过这条线就全部盯到开场
+      const starts = plan.windows.map(([start]) => epochOf(date, start, config.release.tzOffset));
       const untilText = body.until == null || body.until === '' ? null : String(body.until);
       let until: number;
+      let cutoffBeforeStartMs: number | undefined;
       if (untilText === null) {
-        until = defaultWatchUntil(startMs);
+        const lines = starts.map((s) => defaultWatchUntil(s));
+        const allBeforeLine = lines.every((line, i) => line < starts[i]);
+        until = Math.max(...lines);
+        if (allBeforeLine) cutoffBeforeStartMs = WATCH_CUTOFF_BEFORE_START_MS;
       } else if (/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
         until = epochOf(untilText.slice(0, 10), untilText.slice(11), config.release.tzOffset);
       } else if (/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
@@ -335,11 +345,14 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       const task = scheduler.create({
         mode: 'watch',
         until,
+        cutoffBeforeStartMs,
         date,
         plan,
         mobile,
         releaseAt: Date.now(),
-        releaseText: `捡漏至 ${formatMs(until, config.release.tzOffset).slice(5, 16)}`,
+        releaseText: cutoffBeforeStartMs
+          ? `各时段捡到全额退款线前 30 分钟（最晚 ${formatMs(until, config.release.tzOffset).slice(5, 16)}）`
+          : `捡漏至 ${formatMs(until, config.release.tzOffset).slice(5, 16)}`,
         confirm: Boolean(body.confirm),
         maxPrice,
         intervalMs: bounded(body.intervalMs, 10_000, 3000, 60_000),

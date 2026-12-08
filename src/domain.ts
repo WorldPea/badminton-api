@@ -336,6 +336,18 @@ export function paymentNote(placed: PlacedOrder, deadline: string): string {
   return `请在 ${deadline} 前到小程序支付，超时自动取消`;
 }
 
+/** 捡漏低频阶段的间隔 */
+export const WATCH_SLOW_INTERVAL_MS = 60_000;
+
+/**
+ * 捡漏高峰从哪一刻开始：退场集中在全额退款线（开场前 24 小时）之前，
+ * 取最早那个窗口的退款线再往前 12 小时；之前低频轮询。
+ */
+export function watchHotFrom(date: string, plan: Plan, tzOffset: string): number {
+  const earliest = Math.min(...plan.windows.map(([start]) => epochOf(date, start, tzOffset)));
+  return earliest - 36 * 3600_000;
+}
+
 /** 抢到后的通知：日期带星期、场地号、付款情况、订单号，方便直接转发组局和对账 */
 export function orderNotice(
   date: string,
@@ -398,8 +410,13 @@ export type GrabOptions = {
   stopIfOwnOrder?: boolean;
   /** 捡漏：每轮选场前剔除开始时刻已过的窗口；全部剔除完返回 all-started */
   pruneStarted?: boolean;
+  /** 配合 pruneStarted：窗口在开场前这么多毫秒就剔除（如 24 小时 = 各时段停在自己的全额退款线） */
+  pruneBeforeStartMs?: number;
   /** 捡漏：轮询间隔加 ±30% 抖动，出错退避上限放宽到不小于基础间隔 */
   jitter?: boolean;
+  /** 捡漏：这个时刻之前用 slowIntervalMs 低频轮询（离退场高峰还远，省请求防限流） */
+  slowUntil?: number;
+  slowIntervalMs?: number;
   /** 注入随机数（单测用），缺省 Math.random */
   random?: () => number;
   /** 注入时钟（单测用），缺省 Date.now */
@@ -445,7 +462,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     let plan = o.plan;
     if (o.pruneStarted) {
       const windows = o.plan.windows.filter(
-        ([start]) => epochOf(o.date, start, config.release.tzOffset) > now(),
+        ([start]) => epochOf(o.date, start, config.release.tzOffset) - (o.pruneBeforeStartMs ?? 0) > now(),
       );
       if (!windows.length) return { kind: 'all-started', attempts };
       plan = { ...o.plan, windows };
@@ -536,7 +553,9 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     const baseInterval =
       o.fast && o.burstUntil && now() < o.burstUntil
         ? Math.min(o.intervalMs, BURST_INTERVAL_MS)
-        : o.intervalMs;
+        : o.slowUntil && o.slowIntervalMs && now() < o.slowUntil
+          ? Math.max(o.intervalMs, o.slowIntervalMs)
+          : o.intervalMs;
     if (errors) {
       // 捡漏基础间隔（默认 10s）比 MAX_BACKOFF_MS 大，退避上限放宽到不小于基础间隔
       const cap = o.jitter ? Math.max(MAX_BACKOFF_MS, baseInterval) : MAX_BACKOFF_MS;

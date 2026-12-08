@@ -10,6 +10,7 @@ import {
   pagePlan,
   orderNotice,
   placeOrder,
+  watchHotFrom,
   type GrabOptions,
 } from './domain.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
@@ -649,4 +650,41 @@ test('orderNotice：带星期、场地号、储值卡付款和订单号', () => 
     title: '抢到并已付款',
     text: '12-15 周二 20:00-22:00 · B7｜已用储值卡支付 ¥220，余额 ¥3360.24｜订单 o-1',
   });
+});
+
+test('grab：捡漏按 pruneBeforeStartMs 剔除已过各自截止线的窗口，按优先级选剩下的', async () => {
+  const start = (t: string) => epochOf('2026-12-12', t, '+08:00');
+  // 现在 = 10:00 窗口的 24 小时线之后、11:00 窗口的 24 小时线之前
+  const now = start('10:30') - 24 * 3600_000;
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    const { api } = fakeApi({ matrixPrice: () => ({ records }) });
+    const result = await grab(api, config, options({
+      date: '2026-12-12',
+      plan: { windows: [['10:00', '11:00'], ['11:00', '12:00']], courts: ['B7'], courtsNeeded: 1 },
+      deadline: now + 2000,
+      pruneStarted: true,
+      pruneBeforeStartMs: 24 * 3600_000,
+    }));
+    assert.equal(result.kind, 'dry-run');
+    assert.deepEqual((result as any).selection.window, ['11:00', '12:00']);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('watchHotFrom：取最早窗口的全额退款线再往前 12 小时', () => {
+  const plan = { windows: [['14:00', '16:00'], ['10:00', '12:00']] as [string, string][], courts: ['B7'], courtsNeeded: 1 };
+  assert.equal(watchHotFrom('2026-12-12', plan, '+08:00'), Date.parse('2026-12-10T22:00:00+08:00'));
+});
+
+test('grab：slowUntil 之前用低频间隔，之后回到基础间隔', async () => {
+  const at: number[] = [];
+  const { api } = fakeApi({ matrixPrice: () => { at.push(Date.now()); return { records: [] }; } });
+  const t0 = Date.now();
+  await grab(api, config, options({ deadline: t0 + 400, intervalMs: 5, slowUntil: t0 + 150, slowIntervalMs: 60 }));
+  const gaps = at.slice(1).map((t, i) => t - at[i]);
+  assert.ok(gaps[0] >= 55, `低频阶段间隔应约 60ms，实际 ${gaps[0]}`);
+  assert.ok(gaps[gaps.length - 1] < 30, `高峰阶段应回到基础间隔，实际 ${gaps[gaps.length - 1]}`);
 });

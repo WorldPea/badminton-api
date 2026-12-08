@@ -2,7 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { BURST_WINDOW_MS, currentAccount, grab, orderNotice, OrderUnknownError, paymentNote, POLL_LEAD_MS, type GrabResult } from './domain.ts';
+import {
+  BURST_WINDOW_MS,
+  currentAccount,
+  grab,
+  orderNotice,
+  OrderUnknownError,
+  paymentNote,
+  POLL_LEAD_MS,
+  WATCH_SLOW_INTERVAL_MS,
+  watchHotFrom,
+  type GrabResult,
+} from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
@@ -24,6 +35,8 @@ export type Task = {
   mode?: 'release' | 'watch';
   /** 捡漏截止时刻（毫秒）；重启后也不会往后推 */
   until?: number;
+  /** 捡漏：每个窗口在自己开场前这么多毫秒停止捡（多窗口时各停在各自的全额退款线） */
+  cutoffBeforeStartMs?: number;
   /** 开抢时刻（毫秒）；早于创建时间就立刻跑；捡漏任务 = 创建时刻 */
   releaseAt: number;
   releaseText: string;
@@ -69,6 +82,7 @@ export type TaskInput = {
   mode?: 'release' | 'watch';
   /** 捡漏截止时刻（毫秒），watch 必传 */
   until?: number;
+  cutoffBeforeStartMs?: number;
   releaseAt: number;
   releaseText: string;
   confirm: boolean;
@@ -87,6 +101,8 @@ export type SchedulerDeps = {
   tasksPath?: string;
   /** 捡漏暂停后验证登录态的间隔（单测可注入），缺省 30 秒 */
   loginRetryMs?: number;
+  /** 捡漏低频阶段的间隔，0 = 不分阶段（单测用） */
+  watchSlowIntervalMs?: number;
 };
 
 export class Scheduler {
@@ -97,6 +113,7 @@ export class Scheduler {
   private notify: (title: string, text: string) => void;
   private tasksPath: string;
   private loginRetryMs: number;
+  private watchSlowIntervalMs: number;
 
   constructor(deps: SchedulerDeps) {
     this.getApi = deps.getApi;
@@ -104,6 +121,7 @@ export class Scheduler {
     this.notify = deps.notify ?? notify;
     this.tasksPath = deps.tasksPath ?? TASKS_PATH;
     this.loginRetryMs = deps.loginRetryMs ?? LOGIN_RETRY_MS;
+    this.watchSlowIntervalMs = deps.watchSlowIntervalMs ?? WATCH_SLOW_INTERVAL_MS;
     this.load();
     for (const task of this.tasks.values()) {
       if (task.status !== 'waiting' && task.status !== 'running') continue;
@@ -140,6 +158,7 @@ export class Scheduler {
       mobile: input.mobile,
       mode: watch ? 'watch' : 'release',
       until: watch ? input.until : undefined,
+      cutoffBeforeStartMs: watch ? input.cutoffBeforeStartMs : undefined,
       releaseAt: input.releaseAt,
       releaseText: input.releaseText,
       confirm: input.confirm,
@@ -155,7 +174,7 @@ export class Scheduler {
     this.tasks.set(task.id, task);
     this.note(
       task,
-      `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${
+      `任务创建：${task.date} ${windowsText(task.plan)}，${
         watch
           ? `捡漏${task.confirm ? '（命中自动建单）' : '（只探路不下单）'}`
           : task.confirm ? '到点自动建单' : '只探路不下单'
@@ -290,9 +309,20 @@ export class Scheduler {
     task: Task,
     watch: boolean,
   ): Promise<{ result: GrabResult; config: AppConfig; api: Api } | null> {
-    const window = task.plan.windows[0].join('-');
+    const window = windowsText(task.plan);
+    let pacingNoted = false;
     for (;;) {
       const { api, config } = this.getApi();
+      if (watch && !pacingNoted && this.watchSlowIntervalMs) {
+        pacingNoted = true;
+        const hotFrom = watchHotFrom(task.date, task.plan, config.release.tzOffset);
+        if (Date.now() < hotFrom) {
+          this.note(
+            task,
+            `${formatMs(hotFrom, config.release.tzOffset).slice(5, 16)} 前每 ${this.watchSlowIntervalMs / 1000} 秒轮询一次，之后每 ${task.intervalMs / 1000} 秒`,
+          );
+        }
+      }
       try {
         const result = await grab(api, config, {
           date: task.date,
@@ -306,7 +336,10 @@ export class Scheduler {
           burstUntil: !watch && task.fast ? task.releaseAt + BURST_WINDOW_MS : undefined,
           stopIfOwnOrder: watch || undefined,
           pruneStarted: watch || undefined,
+          pruneBeforeStartMs: watch ? task.cutoffBeforeStartMs : undefined,
           jitter: watch || undefined,
+          slowUntil: watch ? watchHotFrom(task.date, task.plan, config.release.tzOffset) : undefined,
+          slowIntervalMs: watch ? this.watchSlowIntervalMs : undefined,
           mobile: task.mobile,
           log: (text) => this.note(task, text),
           isAlive: () => this.alive(task),
@@ -427,7 +460,7 @@ export class Scheduler {
       const message = (error as Error).message;
       this.note(task, `预检失败：${message}；${PREFLIGHT_RETRY_MS / 1000} 秒后再试`);
       if (shouldNotify) {
-        this.notify('抢场预检失败', `${task.date} ${task.plan.windows[0].join('-')}：${message}`);
+        this.notify('抢场预检失败', `${task.date} ${windowsText(task.plan)}：${message}`);
       }
       return false;
     }
@@ -474,4 +507,9 @@ export class Scheduler {
     fs.writeFileSync(tmp, JSON.stringify(this.list(), null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, this.tasksPath);
   }
+}
+
+/** 多个窗口按优先级用 › 连起来 */
+function windowsText(plan: Plan): string {
+  return plan.windows.map((w) => w.join('-')).join(' › ');
 }

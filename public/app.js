@@ -620,7 +620,7 @@ function renderTasks(data) {
   box.innerHTML = tasks
     .map((task) => {
       const watch = task.mode === 'watch';
-      const window = (task.plan.windows[0] || []).join('-');
+      const window = task.plan.windows.map((w) => w.join('-')).join(' › ');
       // 完整优先级单独一行，标题只放日期、时段和块数，窄卡片里也不会从中间断开
       const courtsText = task.plan.courts.join(' › ');
       const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
@@ -731,14 +731,14 @@ const watchStartMs = () => Date.parse(`${$('task-date').value}T${$('from').value
 const toLocalInput = (ms) => new Date(ms + 8 * HOUR_MS).toISOString().slice(0, 16);
 
 /**
- * 捡漏截止默认 = 开场前 24 小时（全额退款线，之后抢到就退不了全款）；已过就盯到开场。
+ * 捡漏截止默认 = 开场前 24.5 小时：全额退款线（开场前 24 小时）前留 30 分钟问人组局；已过就盯到开场。
  * 手动改过就不再自动覆盖。
  */
 function syncWatchUntil() {
   if (state.watchUntilManual) return;
   const start = watchStartMs();
   if (!Number.isFinite(start)) return;
-  const line = start - 24 * HOUR_MS;
+  const line = start - 24.5 * HOUR_MS;
   $('watch-until').value = toLocalInput(line > Date.now() ? line : start);
 }
 
@@ -764,12 +764,18 @@ function updateWatchPreview() {
   const untilDate = until.slice(0, 10);
   const untilText = `${untilDate.slice(5)} ${weekday(untilDate)} ${until.slice(11)}`;
   const isPast = untilMs <= Date.now();
-  const pastRefundLine = untilMs > watchStartMs() - 24 * HOUR_MS;
-  el.classList.toggle('warn', isPast || pastRefundLine);
+  const refundLine = watchStartMs() - 24 * HOUR_MS;
+  const pastRefundLine = untilMs > refundLine;
+  const tightBuffer = !pastRefundLine && untilMs > refundLine - 0.5 * HOUR_MS;
+  el.classList.toggle('warn', isPast || pastRefundLine || tightBuffer);
   el.textContent = isPast
     ? `${prefix} · 截止 ${untilText} 已过，请改晚一点`
     : `${prefix} · 捡漏至 ${untilText}，每 ${interval} 秒轮询一次（±30% 抖动）` +
-      (pastRefundLine ? '｜已过开场前 24 小时，抢到后不能全额退款' : '｜截止前抢到仍可全额退款');
+      (pastRefundLine
+        ? '｜已过开场前 24 小时，抢到后不能全额退款'
+        : tightBuffer
+          ? '｜离全额退款线不足 30 分钟，抢到后可能来不及问人'
+          : '｜抢到后至少还有 30 分钟可全额退款');
 }
 
 async function addWatchTask() {
