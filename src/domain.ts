@@ -2,8 +2,8 @@ import type { Api, MatrixCourt, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
-import { select, type Cell, type Plan, type Selection } from './select.ts';
-import { money, sleep } from './util.ts';
+import { select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+import { epochOf, maskMobile, money, sleep } from './util.ts';
 
 /** CLI 和本地服务共用的订场流程，避免两处实现漂移 */
 
@@ -12,7 +12,7 @@ export const POLL_LEAD_MS = 1500;
 /** 极速模式在开售前后这段窗口内收紧轮询间隔，之后自动回落避免持续高频触发限流 */
 export const BURST_WINDOW_MS = 5_000;
 export const BURST_INTERVAL_MS = 150;
-/** 连续出错时的最长退避间隔 */
+/** 连续出错时的最长退避间隔；捡漏（jitter）模式下会放宽到不小于基础间隔，见 grab */
 const MAX_BACKOFF_MS = 2000;
 
 /** 校验时场次已被别人订走：可以回去重新选场 */
@@ -34,6 +34,96 @@ export async function fetchMatrix(
     date,
   });
   return data?.records ?? [];
+}
+
+/**
+ * 矩阵分页只取目标场地：reserve.matrix.price 不支持按场地/时段筛，但分页按场地切、
+ * 顺序固定（A1…A10,B1…B7,V1…V3，pageNo 从 0 开始）。整页约 114KB/972ms，
+ * 只取覆盖目标场地的 1~2 页能明显减小响应、加快轮询。
+ *
+ * 纯函数：把目标场地序号排序后分成连续段；段数 > 2 时反复合并间隔最小的相邻两段，
+ * 直到 ≤ 2 段；每段从 pageSize = 段长 开始递增，取第一个能整段覆盖的 (pageNo, pageSize)。
+ */
+export function pagePlan(positions: number[]): { pageNo: number; pageSize: number }[] {
+  const sorted = [...new Set(positions)].sort((a, b) => a - b);
+  if (!sorted.length) return [];
+
+  const runs: { start: number; end: number }[] = [];
+  for (const p of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && p === last.end + 1) last.end = p;
+    else runs.push({ start: p, end: p });
+  }
+  while (runs.length > 2) {
+    let best = 0;
+    let bestGap = Infinity;
+    for (let i = 0; i + 1 < runs.length; i++) {
+      const gap = runs[i + 1].start - runs[i].end - 1;
+      if (gap < bestGap) {
+        bestGap = gap;
+        best = i;
+      }
+    }
+    runs[best].end = runs[best + 1].end;
+    runs.splice(best + 1, 1);
+  }
+
+  return runs.map(({ start, end }) => {
+    for (let pageSize = end - start + 1; ; pageSize++) {
+      const pageNo = Math.floor(start / pageSize);
+      if (pageNo * pageSize + pageSize - 1 >= end) return { pageNo, pageSize };
+    }
+  });
+}
+
+/**
+ * 按任务复用的矩阵读取器：首轮取整页并记下场地名 → 序号索引，之后只取覆盖目标场地的
+ * 1~2 个分页（2 段并发）。分页结果缺目标场地时本轮退回整页并重建索引。
+ * 目标场地全都不在矩阵里时一直用整页。局限：分页模式下只看得到目标场地的数据，
+ * 「本人已有订单」检测（stopIfOwnOrder）也只能覆盖目标场地。
+ */
+export function createMatrixFetcher(
+  api: Api,
+  config: AppConfig,
+  date: string,
+  courts: string[],
+  log?: (text: string) => void,
+): () => Promise<MatrixCourt[]> {
+  let index: Map<string, number> | null = null;
+  let pages: { pageNo: number; pageSize: number }[] | null = null;
+
+  const full = async (): Promise<MatrixCourt[]> => {
+    const records = await fetchMatrix(api, config, date);
+    index = new Map(records.map((c, i) => [c.name, i]));
+    const positions = courts
+      .map((c) => index!.get(c))
+      .filter((p): p is number => p !== undefined);
+    pages = positions.length ? pagePlan(positions) : null;
+    return records;
+  };
+
+  return async () => {
+    if (!index || !pages) return full();
+    const parts = await Promise.all(
+      pages.map((p) =>
+        api.matrixPrice({
+          stadiumId: config.stadiumId,
+          propertyValueId: config.propertyValueId,
+          date,
+          pageNo: p.pageNo,
+          pageSize: p.pageSize,
+        }),
+      ),
+    );
+    const records = parts.flatMap((d) => d?.records ?? []);
+    const names = new Set(records.map((c) => c.name));
+    const missing = [...new Set(courts.filter((c) => index!.has(c) && !names.has(c)))];
+    if (missing.length) {
+      log?.(`分页结果缺少目标场地 ${missing.join('/')}，本轮退回整页并重建索引`);
+      return full();
+    }
+    return records;
+  };
 }
 
 export function pickSelection(records: MatrixCourt[], plan: Plan): Selection | null {
@@ -180,6 +270,16 @@ export type GrabOptions = {
   fast?: boolean;
   /** 极速突发轮询截止时刻（毫秒）；过期后回落到 intervalMs */
   burstUntil?: number;
+  /** 捡漏：目标场地 × 目标窗口上已有本人订单（curUserOrder 为真值）就停 */
+  stopIfOwnOrder?: boolean;
+  /** 捡漏：每轮选场前剔除开始时刻已过的窗口；全部剔除完返回 all-started */
+  pruneStarted?: boolean;
+  /** 捡漏：轮询间隔加 ±30% 抖动，出错退避上限放宽到不小于基础间隔 */
+  jitter?: boolean;
+  /** 注入随机数（单测用），缺省 Math.random */
+  random?: () => number;
+  /** 注入时钟（单测用），缺省 Date.now */
+  now?: () => number;
   log: (text: string) => void;
   /** 每轮开始前、发建单请求前检查；返回 false 就停 */
   isAlive?: () => boolean;
@@ -192,7 +292,7 @@ export type GrabOptions = {
 };
 
 export type GrabResult =
-  | { kind: 'not-on-sale' | 'not-enough' | 'cancelled'; attempts: number }
+  | { kind: 'not-on-sale' | 'not-enough' | 'cancelled' | 'already-booked' | 'all-started'; attempts: number }
   | { kind: 'over-price' | 'dry-run'; attempts: number; selection: Selection }
   | { kind: 'ordered'; attempts: number; selection: Selection; placed: PlacedOrder };
 
@@ -204,21 +304,60 @@ export type GrabResult =
  */
 export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise<GrabResult> {
   const alive = o.isAlive ?? (() => true);
+  const now = o.now ?? Date.now;
+  const random = o.random ?? Math.random;
+  // 首轮整页建索引，之后只取覆盖目标场地的分页；定时抢场、捡漏、CLI book 共用
+  const fetchRecords = createMatrixFetcher(api, config, o.date, o.plan.courts, o.log);
   let attempts = 0;
   let errors = 0;
   let onSale = false;
+  let ownOrderLogged = false;
 
   for (;;) {
     if (!alive()) return { kind: 'cancelled', attempts };
     attempts += 1;
 
+    // 捡漏：已经开打的时段不再订
+    let plan = o.plan;
+    if (o.pruneStarted) {
+      const windows = o.plan.windows.filter(
+        ([start]) => epochOf(o.date, start, config.release.tzOffset) > now(),
+      );
+      if (!windows.length) return { kind: 'all-started', attempts };
+      plan = { ...o.plan, windows };
+    }
+
     let selection: Selection | null = null;
     try {
-      const started = Date.now();
-      const records = await fetchMatrix(api, config, o.date);
-      o.onPolled?.(attempts, Date.now() - started);
+      const started = now();
+      const records = await fetchRecords();
+      o.onPolled?.(attempts, now() - started);
       onSale = records.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
-      selection = pickSelection(records, o.plan);
+      if (o.stopIfOwnOrder) {
+        // 分页模式下只看得到目标场地上的本人订单（已知局限）
+        const targets = new Set(plan.courts);
+        let ownHit = false;
+        for (const court of records) {
+          if (!targets.has(court.name)) continue;
+          for (const row of court.rowList) {
+            if (!row.curUserOrder) continue;
+            if (!ownOrderLogged) {
+              ownOrderLogged = true;
+              const json = JSON.stringify(row.curUserOrder).replace(/1[3-9]\d{9}/g, (m) => maskMobile(m));
+              o.log(`首次看到 curUserOrder（手机号已打码）：${json}`);
+            }
+            const s = toMinutes(row.startTime);
+            const e = toMinutes(row.endTime);
+            if (plan.windows.some(([ws, we]) => s < toMinutes(we) && e > toMinutes(ws))) {
+              ownHit = true;
+              break;
+            }
+          }
+          if (ownHit) break;
+        }
+        if (ownHit) return { kind: 'already-booked', attempts };
+      }
+      selection = pickSelection(records, plan);
       errors = 0;
     } catch (error) {
       if (error instanceof LoginExpiredError) throw error;
@@ -266,14 +405,20 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
       }
     }
 
-    if (Date.now() >= o.deadline) return { kind: onSale ? 'not-enough' : 'not-on-sale', attempts };
+    if (now() >= o.deadline) return { kind: onSale ? 'not-enough' : 'not-on-sale', attempts };
     if (attempts % 20 === 0 && errors === 0) {
       o.log(`第 ${attempts} 次轮询，还没凑够 ${o.plan.courtsNeeded} 块场`);
     }
     const baseInterval =
-      o.fast && o.burstUntil && Date.now() < o.burstUntil
+      o.fast && o.burstUntil && now() < o.burstUntil
         ? Math.min(o.intervalMs, BURST_INTERVAL_MS)
         : o.intervalMs;
-    await sleep(errors ? Math.min(baseInterval * 2 ** errors, MAX_BACKOFF_MS) : baseInterval);
+    if (errors) {
+      // 捡漏基础间隔（默认 10s）比 MAX_BACKOFF_MS 大，退避上限放宽到不小于基础间隔
+      const cap = o.jitter ? Math.max(MAX_BACKOFF_MS, baseInterval) : MAX_BACKOFF_MS;
+      await sleep(Math.min(baseInterval * 2 ** errors, cap));
+    } else {
+      await sleep(o.jitter ? baseInterval * (0.7 + 0.6 * random()) : baseInterval);
+    }
   }
 }

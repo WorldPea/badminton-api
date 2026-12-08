@@ -2,8 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Api, MatrixCourt, MatrixRow } from './api.ts';
 import type { AppConfig } from './config.ts';
-import { grab, OrderRefusedError, OrderUnknownError, type GrabOptions } from './domain.ts';
+import {
+  createMatrixFetcher,
+  grab,
+  OrderRefusedError,
+  OrderUnknownError,
+  pagePlan,
+  type GrabOptions,
+} from './domain.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
+import { epochOf } from './util.ts';
 
 const config: AppConfig = {
   stadiumId: 1,
@@ -260,4 +268,275 @@ test('极速模式建单遇系统超时（FAIL_SYS）绝不重试，按 OrderUnk
 
   await assert.rejects(grab(api, config, options({ confirm: true, fast: true })), OrderUnknownError);
   assert.equal(calls.createOrder, 1);
+});
+
+// ---------- 矩阵分页 ----------
+
+/** 能读到请求参数的矩阵 fake api（分页测试用） */
+function fakeMatrixApi(handler: (params: Record<string, unknown>, n: number) => unknown) {
+  const calls: Record<string, unknown>[] = [];
+  const api = new Proxy({} as Api, {
+    get(_t, name: string) {
+      return async (params: Record<string, unknown>) => {
+        calls.push({ method: name, ...params });
+        return handler(params, calls.length);
+      };
+    },
+  });
+  return { api, calls };
+}
+
+/** 真实顺序：A1…A10,B1…B7,V1…V3，共 20 块 */
+const COURT_NAMES = [
+  ...Array.from({ length: 10 }, (_, i) => `A${i + 1}`),
+  ...Array.from({ length: 7 }, (_, i) => `B${i + 1}`),
+  'V1',
+  'V2',
+  'V3',
+];
+const fullRecords = COURT_NAMES.map((name) => ({
+  name,
+  capacity: 8,
+  rowList: [row(name, '10:00', '11:00'), row(name, '11:00', '12:00')],
+}));
+
+/** 分页方案是否覆盖全部目标序号 */
+function covered(plan: { pageNo: number; pageSize: number }[], positions: number[]): boolean {
+  return positions.every((p) =>
+    plan.some(({ pageNo, pageSize }) => p >= pageNo * pageSize && p < (pageNo + 1) * pageSize),
+  );
+}
+
+test('pagePlan：默认优先级 6 块场拆 2 段，2 个请求覆盖全部', () => {
+  const plan = pagePlan([16, 15, 14, 6, 5, 4]);
+  assert.equal(plan.length, 2);
+  assert.ok(covered(plan, [4, 5, 6, 14, 15, 16]));
+  assert.deepEqual(plan, [
+    { pageNo: 1, pageSize: 4 },
+    { pageNo: 2, pageSize: 6 },
+  ]);
+});
+
+test('pagePlan：单连续段只需 1 个请求', () => {
+  const plan = pagePlan([10, 11, 12]);
+  assert.equal(plan.length, 1);
+  assert.ok(covered(plan, [10, 11, 12]));
+});
+
+test('pagePlan：3 段合并间隔最小的相邻两段成 2 段', () => {
+  // 段 [0,1] [5] [10,11]：间隔 3 和 4，合并前两段 → [0..5] [10..11]
+  const plan = pagePlan([0, 1, 5, 10, 11]);
+  assert.equal(plan.length, 2);
+  assert.ok(covered(plan, [0, 1, 5, 10, 11]));
+  assert.deepEqual(plan, [
+    { pageNo: 0, pageSize: 6 },
+    { pageNo: 5, pageSize: 2 },
+  ]);
+});
+
+test('pagePlan：单块场用 pageSize=1 只取那一块；空输入返回空', () => {
+  assert.deepEqual(pagePlan([16]), [{ pageNo: 16, pageSize: 1 }]);
+  assert.deepEqual(pagePlan([]), []);
+});
+
+test('createMatrixFetcher：首轮整页建索引，之后只取覆盖目标场地的分页', async () => {
+  const { api, calls } = fakeMatrixApi((params) => {
+    const pageNo = Number(params.pageNo ?? 0);
+    const pageSize = Number(params.pageSize ?? 200);
+    return { records: fullRecords.slice(pageNo * pageSize, pageNo * pageSize + pageSize) };
+  });
+  const fetchRecords = createMatrixFetcher(api, config, '2026-12-10', ['B7', 'B6', 'B5', 'A7', 'A6', 'A5']);
+
+  const first = await fetchRecords();
+  assert.equal(first.length, 20);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].pageSize ?? 200, 200);
+
+  const second = await fetchRecords();
+  assert.equal(calls.length, 3); // 2 段并发
+  assert.deepEqual(
+    calls.slice(1).map((c) => ({ pageNo: c.pageNo, pageSize: c.pageSize })),
+    pagePlan([4, 5, 6, 14, 15, 16]),
+  );
+  const names = second.map((c) => c.name);
+  for (const target of ['B7', 'B6', 'B5', 'A7', 'A6', 'A5']) assert.ok(names.includes(target));
+  assert.ok(second.length < 20);
+});
+
+test('createMatrixFetcher：分页缺目标场地时本轮退回整页并重建索引', async () => {
+  const logs: string[] = [];
+  const { api, calls } = fakeMatrixApi((params) => {
+    const pageNo = Number(params.pageNo ?? 0);
+    const pageSize = Number(params.pageSize ?? 200);
+    let slice = fullRecords.slice(pageNo * pageSize, pageNo * pageSize + pageSize);
+    if (pageSize < 200) slice = slice.filter((c) => c.name !== 'B6'); // 模拟分页丢场
+    return { records: slice };
+  });
+  const fetchRecords = createMatrixFetcher(api, config, '2026-12-10', ['B7', 'B6'], (t) => logs.push(t));
+
+  await fetchRecords(); // 首轮整页
+  const second = await fetchRecords();
+  assert.equal(second.length, 20); // 退回整页
+  assert.equal(calls.length, 3); // 1 整页 + 1 分页 + 1 整页回退
+  assert.ok(logs.some((t) => t.includes('B6') && t.includes('整页')));
+
+  await fetchRecords(); // 下一轮仍先试分页，再回退
+  assert.equal(calls.length, 5);
+});
+
+test('createMatrixFetcher：忽略矩阵里不存在的场地名；全都不存在就一直整页', async () => {
+  const { api, calls } = fakeMatrixApi((params) => {
+    const pageNo = Number(params.pageNo ?? 0);
+    const pageSize = Number(params.pageSize ?? 200);
+    return { records: fullRecords.slice(pageNo * pageSize, pageNo * pageSize + pageSize) };
+  });
+  const partial = createMatrixFetcher(api, config, '2026-12-10', ['B7', 'X9']);
+  await partial();
+  const got = await partial();
+  assert.deepEqual(got.map((c) => c.name), ['B7']);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].pageSize, 1);
+
+  const none = createMatrixFetcher(api, config, '2026-12-10', ['X9']);
+  await none();
+  await none();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].pageSize ?? 200, 200);
+});
+
+test('grab：第二轮起按分页读矩阵', async () => {
+  const { api, calls } = fakeMatrixApi((params, n) => {
+    const pageNo = Number(params.pageNo ?? 0);
+    const pageSize = Number(params.pageSize ?? 200);
+    const slice = fullRecords.slice(pageNo * pageSize, pageNo * pageSize + pageSize);
+    // 首轮全不可订，逼出第二轮
+    if (n === 1) {
+      return { records: slice.map((c) => ({ ...c, rowList: c.rowList.map((r) => ({ ...r, inventory: 0 })) })) };
+    }
+    return { records: slice };
+  });
+  const result = await grab(api, config, options({ intervalMs: 5 }));
+  assert.equal(result.kind, 'dry-run');
+  assert.equal(calls.length, 2); // 首轮整页 + 第二轮 1 个分页（B7,B6 连续）
+  assert.deepEqual({ pageNo: calls[1].pageNo, pageSize: calls[1].pageSize }, { pageNo: 5, pageSize: 3 });
+});
+
+// ---------- 捡漏（watch）专用行为 ----------
+
+const notBookable = [{ name: 'B7', capacity: 8, rowList: [{ ...row('B7', '10:00', '11:00'), inventory: 0 }] }];
+
+test('grab：捡漏时目标场地已有本人订单就立即停，日志手机号打码', async () => {
+  const logs: string[] = [];
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({
+      records: [
+        { name: 'B7', capacity: 8, rowList: [{ ...row('B7', '10:00', '11:00'), curUserOrder: { orderId: 'o1', contactMobile: '13800138000' } }] },
+      ],
+    }),
+  });
+  const result = await grab(api, config, options({ stopIfOwnOrder: true, log: (t) => logs.push(t) }));
+  assert.equal(result.kind, 'already-booked');
+  assert.equal(calls.matrixPrice, 1);
+  assert.ok(logs.some((t) => t.includes('138****8000')));
+  assert.ok(!logs.some((t) => t.includes('13800138000')));
+});
+
+test('grab：本人订单不在目标窗口内不触发停止', async () => {
+  const { api } = fakeApi({
+    matrixPrice: () => ({
+      records: [
+        {
+          name: 'B7',
+          capacity: 8,
+          rowList: [{ ...row('B7', '08:00', '09:00'), curUserOrder: { orderId: 'o1' } }, row('B7', '10:00', '11:00'), row('B7', '11:00', '12:00')],
+        },
+        { name: 'B6', capacity: 8, rowList: [row('B6', '10:00', '11:00'), row('B6', '11:00', '12:00')] },
+      ],
+    }),
+  });
+  const result = await grab(api, config, options({ stopIfOwnOrder: true }));
+  assert.equal(result.kind, 'dry-run');
+});
+
+test('grab：捡漏剔除已开始的窗口，只选还没开始的', async () => {
+  const date = '2026-12-10';
+  const bothWindows = [
+    { name: 'B7', capacity: 8, rowList: [row('B7', '10:00', '11:00'), row('B7', '11:00', '12:00'), row('B7', '14:00', '15:00'), row('B7', '15:00', '16:00')] },
+    { name: 'B6', capacity: 8, rowList: [row('B6', '10:00', '11:00'), row('B6', '11:00', '12:00'), row('B6', '14:00', '15:00'), row('B6', '15:00', '16:00')] },
+  ];
+  const { api } = fakeApi({ matrixPrice: () => ({ records: bothWindows }) });
+  const result = await grab(
+    api,
+    config,
+    options({
+      date,
+      now: () => epochOf(date, '11:00', '+08:00'),
+      pruneStarted: true,
+      plan: { windows: [['10:00', '12:00'], ['14:00', '16:00']], courts: ['B7', 'B6'], courtsNeeded: 2 },
+    }),
+  );
+  assert.equal(result.kind, 'dry-run');
+  if (result.kind === 'dry-run') assert.deepEqual(result.selection.window, ['14:00', '16:00']);
+});
+
+test('grab：捡漏时窗口全部已开始返回 all-started，不发请求', async () => {
+  const date = '2026-12-10';
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records }) });
+  const result = await grab(
+    api,
+    config,
+    options({
+      date,
+      now: () => epochOf(date, '16:00', '+08:00'),
+      pruneStarted: true,
+      plan: { windows: [['10:00', '12:00'], ['14:00', '16:00']], courts: ['B7', 'B6'], courtsNeeded: 2 },
+    }),
+  );
+  assert.equal(result.kind, 'all-started');
+  assert.equal(calls.matrixPrice, undefined);
+});
+
+test('grab：捡漏轮询间隔抖动落在 0.7~1.3 倍基础间隔，定时抢场不抖动', async () => {
+  const measure = async (jitter: boolean, random: () => number) => {
+    const stamps: number[] = [];
+    const { api } = fakeApi({ matrixPrice: () => ({ records: notBookable }) });
+    await grab(
+      api,
+      config,
+      options({
+        intervalMs: 200,
+        jitter,
+        random,
+        deadline: Date.now() + 10_000,
+        onPolled: () => stamps.push(Date.now()),
+        isAlive: () => stamps.length < 2,
+      }),
+    );
+    return stamps[1] - stamps[0];
+  };
+  const low = await measure(true, () => 0);
+  assert.ok(low >= 135 && low < 200, `0.7×200=140ms，实际 ${low}ms`);
+  const high = await measure(true, () => 1);
+  assert.ok(high >= 255 && high < 330, `1.3×200=260ms，实际 ${high}ms`);
+  const plain = await measure(false, () => 0);
+  assert.ok(plain >= 195 && plain < 260, `定时抢场应≈200ms，实际 ${plain}ms`);
+});
+
+test('grab：捡漏出错退避上限不小于基础间隔', async () => {
+  const { api } = fakeApi({
+    matrixPrice: (n) => {
+      if (n === 1) throw new TypeError('fetch failed');
+      return { records: notBookable };
+    },
+  });
+  const started = Date.now();
+  const result = await grab(
+    api,
+    config,
+    options({ intervalMs: 2100, jitter: true, deadline: started + 2050 }),
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(result.kind, 'not-enough');
+  // 若退避仍被 2000ms 封顶，这里会只有 ≈2000ms
+  assert.ok(elapsed >= 2095, `退避应 ≥ 基础间隔 2100ms，实际 ${elapsed}ms`);
 });

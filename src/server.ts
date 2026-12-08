@@ -20,7 +20,7 @@ import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, isBookable } from './select.ts';
-import { addDays, dateFromMs, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
+import { addDays, dateFromMs, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
@@ -309,13 +309,46 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     if (!plan.courts.length) throw new Error('场地列表为空');
     const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
     if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
+    const maxPrice = Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100);
+    const credentials = loadCredentials();
+    const warnings: string[] = [];
+
+    // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
+    if (body.mode === 'watch') {
+      // 截止缺省 = 目标日期上最晚开始的那个窗口的开始时刻
+      const latestStart = plan.windows.map((w) => w[0]).sort().pop() as string;
+      const untilText = String(body.until ?? latestStart);
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) throw new Error('截止时刻格式应为 HH:mm');
+      const until = epochOf(date, untilText, config.release.tzOffset);
+      if (until <= Date.now()) throw new Error('截止时刻必须晚于当前时间');
+      if (credentials?.updatedAt) {
+        const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
+        if (expiresAt < until) {
+          warnings.push(
+            `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于捡漏截止；捡漏期间登录态预计会失效，失效时任务会暂停并通知你重新导入（npm run token），恢复后自动继续`,
+          );
+        }
+      }
+      const task = scheduler.create({
+        mode: 'watch',
+        until,
+        warnings,
+        date,
+        plan,
+        mobile,
+        releaseAt: Date.now(),
+        releaseText: `捡漏至 ${formatMs(until, config.release.tzOffset).slice(5, 16)}`,
+        confirm: Boolean(body.confirm),
+        maxPrice,
+        intervalMs: bounded(body.intervalMs, 10_000, 3000, 60_000),
+      });
+      return { task };
+    }
 
     const daysBefore = Number(body.daysBefore ?? config.release.daysBefore);
     const at = String(body.at ?? config.release.time);
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
-    const credentials = loadCredentials();
-    const warnings: string[] = [];
     if (credentials?.updatedAt) {
       const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
       if (expiresAt < releaseAt) {
@@ -334,7 +367,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
       confirm: Boolean(body.confirm),
       fast: Boolean(body.fast),
-      maxPrice: Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100),
+      maxPrice,
       timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
       intervalMs: bounded(body.intervalMs, 300, 300, 5000),
     });

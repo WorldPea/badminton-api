@@ -66,6 +66,7 @@
             <div class="mode-tabs" role="tablist" aria-label="订场模式">
               <button type="button" class="mode-tab" data-mode-set="now" role="tab" aria-selected="true">立即抢场</button>
               <button type="button" class="mode-tab" data-mode-set="schedule" role="tab" aria-selected="false">定时抢场</button>
+              <button type="button" class="mode-tab" data-mode-set="watch" role="tab" aria-selected="false">捡漏</button>
             </div>
             <button type="button" id="save-defaults" class="small ghost" title="将当前窗口、场地顺位、块数、手机号和开售配置保存为默认值">存为默认</button>
           </div>
@@ -110,7 +111,7 @@
               <span class="field-label">目标日期</span>
               <div class="date-readonly" id="book-date-display">跟随左侧矩阵</div>
             </div>
-            <label class="schedule-only">目标日期
+            <label class="task-only">目标日期
               <input id="task-date" type="date" />
             </label>
             <label>预留手机号
@@ -132,6 +133,18 @@
               </div>
               <label>开售时刻
                 <input id="task-at" type="time" value="07:00" />
+              </label>
+            </div>
+
+            <div class="form-3 field-full watch-only">
+              <label>金额上限（元）
+                <input id="watch-max" type="number" min="0" value="500" />
+              </label>
+              <label>截止时刻
+                <input id="watch-until" type="time" />
+              </label>
+              <label>间隔（秒）
+                <input id="watch-interval" type="number" min="3" max="60" value="10" />
               </label>
             </div>
           </div>
@@ -157,12 +170,22 @@
               <button type="button" id="task-add" class="primary">挂任务</button>
             </div>
           </div>
+
+          <div class="watch-only">
+            <div class="hint task-release-preview" id="watch-preview"></div>
+            <div class="actions">
+              <div class="check-group">
+                <label class="check"><input id="watch-confirm" type="checkbox" /> 命中自动建单（不勾只探路）</label>
+              </div>
+              <button type="button" id="watch-add" class="primary">挂捡漏任务</button>
+            </div>
+          </div>
         </section>
 
         <section class="panel tasks-panel">
           <div class="panel-head">
             <h2>定时任务</h2>
-            <span class="hint" id="tasks-hint">由服务端到点执行，关掉页面也不影响</span>
+            <span class="hint" id="tasks-hint">由服务端执行（定时抢场 / 捡漏），关掉页面也不影响</span>
             <button type="button" id="tasks-clear-done" class="small ghost" hidden>清理已结束</button>
           </div>
           <div id="tasks" class="tasks"></div>

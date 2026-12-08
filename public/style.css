@@ -286,8 +286,13 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .mode-tab + .mode-tab { border-left: 1px solid var(--line-2); }
 .mode-tab:hover { color: var(--text); }
 .mode-tab[aria-selected="true"] { background: var(--panel-2); color: var(--text); font-weight: 650; }
-.book-panel[data-mode="now"] .schedule-only { display: none; }
-.book-panel[data-mode="schedule"] .now-only { display: none; }
+.book-panel[data-mode="now"] .schedule-only,
+.book-panel[data-mode="now"] .watch-only,
+.book-panel[data-mode="now"] .task-only { display: none; }
+.book-panel[data-mode="schedule"] .now-only,
+.book-panel[data-mode="schedule"] .watch-only { display: none; }
+.book-panel[data-mode="watch"] .now-only,
+.book-panel[data-mode="watch"] .schedule-only { display: none; }
 
 /* ---------- 表单 ---------- */
 .form {
@@ -570,6 +575,18 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .task:has(.task-status.failed) { border-left-color: var(--danger); }
 .task-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .task-title { font-size: 13px; font-weight: 650; font-family: var(--font-num); }
+.task-mode {
+  display: inline-block;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 650;
+  padding: 0 6px;
+  margin-right: 6px;
+  border-radius: var(--radius-s);
+  color: var(--info);
+  background: var(--info-fill);
+  vertical-align: 1px;
+}
 .task-meta { color: var(--muted); font-size: 12px; }
 .task [data-countdown] { font-family: var(--font-num); font-size: 15px; font-weight: 700; color: var(--text); }
 .task-status {

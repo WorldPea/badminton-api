@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { BURST_WINDOW_MS, grab, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, grab, OrderUnknownError, POLL_LEAD_MS, type GrabResult } from './domain.ts';
+import { LoginExpiredError } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
 
 /**
- * 定时抢场：到点在服务端自己跑，不依赖浏览器是否开着。
- * 任务落盘到 data/tasks.json，服务重启后会按 releaseAt 重新挂上。
+ * 定时抢场与捡漏：在服务端自己跑，不依赖浏览器是否开着。
+ * 任务落盘到 data/tasks.json，服务重启后定时抢场按 releaseAt、捡漏按 until 重新挂上。
  */
 
 export type TaskStatus = 'waiting' | 'running' | 'success' | 'failed' | 'cancelled';
@@ -19,7 +20,11 @@ export type Task = {
   date: string;
   plan: Plan;
   mobile: string;
-  /** 开抢时刻（毫秒）；早于创建时间就立刻跑 */
+  /** 任务模式：缺省视为 'release'（老 tasks.json 兼容）；watch = 捡漏，创建后立即低频轮询到 until */
+  mode?: 'release' | 'watch';
+  /** 捡漏截止时刻（毫秒）；重启后也不会往后推 */
+  until?: number;
+  /** 开抢时刻（毫秒）；早于创建时间就立刻跑；捡漏任务 = 创建时刻 */
   releaseAt: number;
   releaseText: string;
   /** false = 只探路不下单 */
@@ -32,6 +37,8 @@ export type Task = {
   status: TaskStatus;
   attempts: number;
   startedAt?: number;
+  /** 捡漏：登录态失效暂停中，等待重新导入（npm run token） */
+  loginPaused?: boolean;
   /** 建单请求发出的时刻；有这个值说明服务端可能已经建单，不能再跑 */
   creatingAt?: number;
   finishedAt?: number;
@@ -52,11 +59,16 @@ const WARMUP_LEAD_MS = 5_000;
 const WARMUP_MIN_LEAD_MS = 10_000;
 /** 等待期间多久检查一次任务是否被取消 */
 const CANCEL_CHECK_MS = 500;
+/** 捡漏暂停后多久验证一次登录态是否恢复 */
+const LOGIN_RETRY_MS = 30_000;
 
 export type TaskInput = {
   date: string;
   plan: Plan;
   mobile: string;
+  mode?: 'release' | 'watch';
+  /** 捡漏截止时刻（毫秒），watch 必传 */
+  until?: number;
   releaseAt: number;
   releaseText: string;
   confirm: boolean;
@@ -73,6 +85,8 @@ export type SchedulerDeps = {
   onEvent?: (text: string) => void;
   notify?: (title: string, text: string) => void;
   tasksPath?: string;
+  /** 捡漏暂停后验证登录态的间隔（单测可注入），缺省 30 秒 */
+  loginRetryMs?: number;
 };
 
 export class Scheduler {
@@ -82,18 +96,28 @@ export class Scheduler {
   private onEvent?: (text: string) => void;
   private notify: (title: string, text: string) => void;
   private tasksPath: string;
+  private loginRetryMs: number;
 
   constructor(deps: SchedulerDeps) {
     this.getApi = deps.getApi;
     this.onEvent = deps.onEvent;
     this.notify = deps.notify ?? notify;
     this.tasksPath = deps.tasksPath ?? TASKS_PATH;
+    this.loginRetryMs = deps.loginRetryMs ?? LOGIN_RETRY_MS;
     this.load();
     for (const task of this.tasks.values()) {
       if (task.status !== 'waiting' && task.status !== 'running') continue;
       if (task.creatingAt) {
         this.finish(task, 'failed', '服务重启时建单结果未知，请到小程序「我的 → 场馆订单」核对');
         this.notify('建单结果未知', `${task.date} 的抢场任务在建单时服务被重启，请到小程序核对`);
+      } else if (task.mode === 'watch') {
+        // 捡漏以 until 判断是否已错过，截止时间不随重启后移
+        if (Date.now() > (task.until ?? 0)) {
+          this.finish(task, 'failed', `服务停机错过了捡漏截止时刻（${task.releaseText}）`);
+        } else {
+          task.loginPaused = false;
+          this.launch(task);
+        }
       } else if (Date.now() > task.releaseAt + task.timeoutMs) {
         this.finish(task, 'failed', `服务停机错过了开抢窗口（${task.releaseText}）`);
       } else {
@@ -107,19 +131,23 @@ export class Scheduler {
   }
 
   create(input: TaskInput): Task {
+    const watch = input.mode === 'watch';
     const task: Task = {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       createdAt: Date.now(),
       date: input.date,
       plan: input.plan,
       mobile: input.mobile,
+      mode: watch ? 'watch' : 'release',
+      until: watch ? input.until : undefined,
       releaseAt: input.releaseAt,
       releaseText: input.releaseText,
       confirm: input.confirm,
-      fast: Boolean(input.fast),
+      // 极速模式对捡漏不可用
+      fast: watch ? false : Boolean(input.fast),
       maxPrice: input.maxPrice,
       timeoutMs: input.timeoutMs ?? 120_000,
-      intervalMs: input.intervalMs ?? 300,
+      intervalMs: input.intervalMs ?? (watch ? 10_000 : 300),
       status: 'waiting',
       attempts: 0,
       logs: [],
@@ -127,7 +155,11 @@ export class Scheduler {
     this.tasks.set(task.id, task);
     this.note(
       task,
-      `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${task.confirm ? '到点自动建单' : '只探路不下单'}${task.fast ? '（极速模式）' : ''}`,
+      `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${
+        watch
+          ? `捡漏${task.confirm ? '（命中自动建单）' : '（只探路不下单）'}`
+          : task.confirm ? '到点自动建单' : '只探路不下单'
+      }${task.fast ? '（极速模式）' : ''}`,
     );
     for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
     this.save();
@@ -171,56 +203,44 @@ export class Scheduler {
 
   private async run(task: Task): Promise<void> {
     try {
+      // 捡漏 releaseAt = 创建时刻，prepare() 会直接返回，跳过开售前预检与预热
       if (!(await this.prepare(task))) return;
 
-      // 登录态和配置在开抢前一刻才读，等待期间重新导入的登录态能用上
-      const { api, config } = this.getApi();
+      const watch = task.mode === 'watch';
       task.status = 'running';
       task.startedAt = Date.now();
-      this.note(task, '开抢');
+      this.note(task, watch ? '开始捡漏' : '开抢');
 
       const window = task.plan.windows[0].join('-');
-      const result = await grab(api, config, {
-        date: task.date,
-        plan: task.plan,
-        deadline: Math.max(task.releaseAt, Date.now()) + task.timeoutMs,
-        intervalMs: task.intervalMs,
-        maxPrice: task.maxPrice,
-        confirm: task.confirm,
-        fast: Boolean(task.fast),
-        burstUntil: task.fast ? task.releaseAt + BURST_WINDOW_MS : undefined,
-        mobile: task.mobile,
-        log: (text) => this.note(task, text),
-        isAlive: () => this.alive(task),
-        beforeCreate: () => {
-          task.creatingAt = Date.now();
-          this.save();
-        },
-        onSlotTaken: () => {
-          if (task.creatingAt) {
-            task.creatingAt = undefined;
-            this.save();
-          }
-        },
-        onHit: (selection, attempts) => {
-          task.attempts = attempts;
-          this.note(
-            task,
-            `命中 ${selection.window.join('-')}：${selection.plans.map((p) => p.court).join('/')}，合计 ${money(selection.totalPrice)}（第 ${attempts} 次）`,
-          );
-        },
-      });
+      const outcome = await this.grabWithPause(task, watch);
+      if (!outcome || !this.alive(task)) return;
+      const { result, config } = outcome;
       task.attempts = result.attempts;
-      if (!this.alive(task)) return;
 
       switch (result.kind) {
         case 'cancelled':
           return;
+        case 'already-booked':
+          this.finish(task, 'success', '该时段已有你的订单，停止捡漏');
+          return;
+        case 'all-started':
+          this.finish(task, 'failed', '目标时段都已开始');
+          return;
         case 'not-on-sale':
-          this.finish(task, 'failed', `${task.date} 还没开售（检查释放天数与时刻）`);
+          this.finish(
+            task,
+            'failed',
+            watch ? '截止前没捡到（目标日期还没开售）' : `${task.date} 还没开售（检查释放天数与时刻）`,
+          );
           return;
         case 'not-enough':
-          this.finish(task, 'failed', `轮询 ${result.attempts} 次没凑够 ${task.plan.courtsNeeded} 块场`);
+          this.finish(
+            task,
+            'failed',
+            watch
+              ? `截止前没捡到（轮询 ${result.attempts} 次）`
+              : `轮询 ${result.attempts} 次没凑够 ${task.plan.courtsNeeded} 块场`,
+          );
           return;
         case 'over-price':
           this.finish(task, 'failed', `合计 ${money(result.selection.totalPrice)} 超过上限 ${money(task.maxPrice)}，未下单`);
@@ -243,7 +263,7 @@ export class Scheduler {
             window: selection.window,
             courts: selection.plans.map((p) => p.court),
             reserveIds: placed.payload.reserveIds,
-            via: 'scheduler',
+            via: watch ? 'watch' : 'scheduler',
             taskId: task.id,
           });
           return;
@@ -254,6 +274,104 @@ export class Scheduler {
       const message = (error as Error).message;
       this.finish(task, 'failed', message);
       if (error instanceof OrderUnknownError) this.notify('建单结果未知', message);
+    }
+  }
+
+  /**
+   * 抢场主循环。登录态和配置在进 grab 前一刻才读，等待期间重新导入的登录态能用上。
+   * 捡漏遇 LoginExpiredError 不结束：清掉 creatingAt（建单被会话校验拒绝，订单未建成），
+   * 保持 running 并暂停等重新导入，恢复后重进 grab（deadline 仍是 until）。
+   * 定时抢场遇 LoginExpiredError 照旧抛出、任务失败。
+   */
+  private async grabWithPause(
+    task: Task,
+    watch: boolean,
+  ): Promise<{ result: GrabResult; config: AppConfig } | null> {
+    const window = task.plan.windows[0].join('-');
+    for (;;) {
+      const { api, config } = this.getApi();
+      try {
+        const result = await grab(api, config, {
+          date: task.date,
+          plan: task.plan,
+          // 捡漏的 deadline 固定用 until，不随重启/恢复后移
+          deadline: watch ? (task.until ?? 0) : Math.max(task.releaseAt, Date.now()) + task.timeoutMs,
+          intervalMs: task.intervalMs,
+          maxPrice: task.maxPrice,
+          confirm: task.confirm,
+          fast: !watch && Boolean(task.fast),
+          burstUntil: !watch && task.fast ? task.releaseAt + BURST_WINDOW_MS : undefined,
+          stopIfOwnOrder: watch || undefined,
+          pruneStarted: watch || undefined,
+          jitter: watch || undefined,
+          mobile: task.mobile,
+          log: (text) => this.note(task, text),
+          isAlive: () => this.alive(task),
+          beforeCreate: () => {
+            task.creatingAt = Date.now();
+            this.save();
+          },
+          onSlotTaken: () => {
+            if (task.creatingAt) {
+              task.creatingAt = undefined;
+              this.save();
+            }
+          },
+          onHit: (selection, attempts) => {
+            task.attempts = attempts;
+            this.note(
+              task,
+              `命中 ${selection.window.join('-')}：${selection.plans.map((p) => p.court).join('/')}，合计 ${money(selection.totalPrice)}（第 ${attempts} 次）`,
+            );
+          },
+          onPolled: watch
+            ? (attempts) => {
+                task.attempts = attempts;
+                if (attempts % 10 === 0) this.save();
+              }
+            : undefined,
+        });
+        return { result, config };
+      } catch (error) {
+        if (!(watch && error instanceof LoginExpiredError && this.alive(task))) throw error;
+        if (task.creatingAt) {
+          task.creatingAt = undefined;
+          this.save();
+        }
+        task.loginPaused = true;
+        this.note(task, '登录态失效，等待重新导入（npm run token）');
+        this.notify('捡漏暂停', `${task.date} ${window}：登录态失效，重新导入后自动继续（npm run token）`);
+        const recovered = await this.waitLogin(task);
+        if (!this.alive(task) || !recovered) return null;
+        task.loginPaused = false;
+        this.note(task, '登录态恢复，继续捡漏');
+      }
+    }
+  }
+
+  /**
+   * 捡漏暂停期间每 30 秒重新读凭证并验证登录态；恢复返回 true。
+   * 被取消返回 false；超过 until 以失败结束并返回 false。期间随时可取消。
+   */
+  private async waitLogin(task: Task): Promise<boolean> {
+    const until = task.until ?? 0;
+    for (;;) {
+      if (Date.now() >= until) {
+        this.finish(task, 'failed', '截止前登录态未恢复');
+        return false;
+      }
+      if (!(await this.sleepUntil(task, Math.min(Date.now() + this.loginRetryMs, until)))) return false;
+      if (Date.now() >= until) {
+        this.finish(task, 'failed', '截止前登录态未恢复');
+        return false;
+      }
+      try {
+        const { api, config } = this.getApi();
+        await api.stadiumDetail(config.stadiumId);
+        return true;
+      } catch {
+        this.note(task, `登录态仍未恢复，${Math.round(this.loginRetryMs / 1000)} 秒后再试`);
+      }
     }
   }
 

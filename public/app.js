@@ -11,6 +11,7 @@ const state = {
   courtPopoverOpen: false,
   dragCourt: null,
   taskDateManual: false,
+  watchUntilManual: false,
   orderLive: new Map(),
   ordersSeq: 0,
 };
@@ -177,14 +178,18 @@ function renderMatrix(data) {
   }
 }
 
-/** 切换订场模式：立即抢场 / 定时抢场 */
+/** 切换订场模式：立即抢场 / 定时抢场 / 捡漏 */
 function setBookMode(mode) {
-  state.mode = mode === 'schedule' ? 'schedule' : 'now';
+  state.mode = mode === 'schedule' || mode === 'watch' ? mode : 'now';
   $('book-panel').dataset.mode = state.mode;
   document.querySelectorAll('[data-mode-set]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.modeSet === state.mode));
   });
   setCourtPopover(false);
+  if (state.mode === 'watch') {
+    syncWatchUntil();
+    updateWatchPreview();
+  }
 }
 
 /** 分段按钮：每个窗口要几块场 */
@@ -454,7 +459,7 @@ const ORDER_STATUS = {
   CLOSED: { text: '已关闭', tone: 'muted' },
 };
 const REFUND_STATUS = { PROCESSING: '退款中', FULLY: '全额' };
-const ORDER_VIA = { web: '网页', scheduler: '定时任务', cli: '命令行' };
+const ORDER_VIA = { web: '网页', scheduler: '定时任务', watch: '捡漏任务', cli: '命令行' };
 
 function orderStatus(code) {
   return ORDER_STATUS[code] ?? { text: code || '未知', tone: 'muted' };
@@ -533,15 +538,41 @@ const TASK_STATUS = {
   failed: '失败',
   cancelled: '已取消',
 };
+const WATCH_STATUS = {
+  waiting: '等待中',
+  running: '捡漏中',
+  success: '成功',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+/** 任务状态文案：捡漏暂停等登录态时要能看出来 */
+function taskStatusText(task) {
+  if (task.mode === 'watch' && task.status === 'running' && task.loginPaused) return '等待登录态';
+  return (task.mode === 'watch' ? WATCH_STATUS : TASK_STATUS)[task.status] || task.status;
+}
+
+function leftText(left) {
+  const h = Math.floor(left / 3600000);
+  const m = Math.floor((left % 3600000) / 60000);
+  const sec = Math.floor((left % 60000) / 1000);
+  return h > 0 ? `${h} 小时 ${m} 分` : m > 0 ? `${m} 分 ${sec} 秒` : `${sec} 秒`;
+}
 
 function countdownText(task) {
   const now = Date.now();
+  if (task.mode === 'watch') {
+    if (task.status === 'running') {
+      if (task.loginPaused) return '登录态失效，等待重新导入（npm run token）';
+      const left = Math.max(0, (task.until || 0) - now);
+      return `已轮询 ${task.attempts || 0} 次 · 距截止 ${leftText(left)}`;
+    }
+    if (task.status === 'waiting') return '即将开始';
+    return task.message || '';
+  }
   if (task.status === 'waiting') {
     const left = Math.max(0, task.releaseAt - now);
-    const h = Math.floor(left / 3600000);
-    const m = Math.floor((left % 3600000) / 60000);
-    const sec = Math.floor((left % 60000) / 1000);
-    return h > 0 ? `还有 ${h} 小时 ${m} 分` : m > 0 ? `还有 ${m} 分 ${sec} 秒` : `还有 ${sec} 秒`;
+    return `还有 ${leftText(left)}`;
   }
   if (task.status === 'running') {
     const spent = Math.max(0, Math.round((now - (task.startedAt || now)) / 1000));
@@ -560,11 +591,12 @@ function renderTasks(data) {
     clearBtn.textContent = `清理已结束 (${finished.length})`;
   }
   if (!data.tasks.length) {
-    box.innerHTML = '<div class="hint">还没有任务。切到「定时抢场」填好日期与开售时刻即可挂上。</div>';
+    box.innerHTML = '<div class="hint">还没有任务。切到「定时抢场」或「捡漏」填好参数即可挂上。</div>';
     return;
   }
   box.innerHTML = data.tasks
     .map((task) => {
+      const watch = task.mode === 'watch';
       const window = (task.plan.windows[0] || []).join('-');
       const courtsText = task.plan.courts.slice(0, task.plan.courtsNeeded).join('/');
       const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
@@ -578,13 +610,17 @@ function renderTasks(data) {
       if (task.status !== 'waiting' && task.status !== 'running') {
         actions.push(`<button class="small" data-remove="${task.id}">移除</button>`);
       }
+      const statusKey = watch && task.status === 'running' && task.loginPaused ? 'waiting' : task.status;
+      const meta = watch
+        ? `${task.releaseText}｜${task.confirm ? '命中自动建单' : '只探路'}｜间隔 ${Math.round((task.intervalMs || 10000) / 1000)}s｜上限 ¥${(task.maxPrice / 100).toFixed(0)}`
+        : `开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}${task.fast ? '｜极速模式' : ''}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}`;
       return `<div class="task">
         <div class="task-head">
           <div>
-            <span class="task-title">${task.date} ${window} · ${courtsText} · ${task.plan.courtsNeeded} 块</span>
-            <div class="task-meta">开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}${task.fast ? '｜极速模式' : ''}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}</div>
+            <span class="task-title">${watch ? '<span class="task-mode">捡漏</span>' : ''}${task.date} ${window} · ${courtsText} · ${task.plan.courtsNeeded} 块</span>
+            <div class="task-meta">${meta}</div>
           </div>
-          <span class="task-status ${task.status}">${TASK_STATUS[task.status]}</span>
+          <span class="task-status ${statusKey}">${taskStatusText(task)}</span>
         </div>
         <div class="task-meta" data-countdown="${task.id}">${countdownText(task)}</div>
         <pre class="task-logs">${logs || '（暂无日志）'}</pre>
@@ -653,6 +689,61 @@ async function addTask() {
           : '任务已挂上，到点自动建单'
         : '任务已挂上，只探路',
     );
+    await loadTasks();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+/** 捡漏截止时刻默认 = 目标日期上窗口的开始时刻（单窗口表单即当前窗口）；手动改过就不再自动覆盖 */
+function syncWatchUntil() {
+  if (state.watchUntilManual) return;
+  $('watch-until').value = $('from').value;
+}
+
+/** 预览捡漏任务的截止与轮询间隔，截止已过时提醒 */
+function updateWatchPreview() {
+  const el = $('watch-preview');
+  if (!el) return;
+  const dateStr = $('task-date').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    el.textContent = '';
+    el.classList.remove('warn');
+    return;
+  }
+  const until = $('watch-until').value || $('from').value;
+  const untilMs = Date.parse(`${dateStr}T${until}:00+08:00`);
+  const interval = Math.max(3, Number($('watch-interval').value) || 10);
+  const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
+  const isPast = Number.isFinite(untilMs) && untilMs <= Date.now();
+  el.classList.toggle('warn', isPast);
+  el.textContent = isPast
+    ? `${prefix} · 截止 ${until} 已过，请改晚一点`
+    : `${prefix} · 捡漏至 ${until}，每 ${interval} 秒轮询一次（±30% 抖动）`;
+}
+
+async function addWatchTask() {
+  const date = $('task-date').value;
+  const until = $('watch-until').value;
+  const payload = {
+    mode: 'watch',
+    date,
+    window: [$('from').value, $('to').value],
+    courts: [...state.selectedCourts],
+    courtsNeeded: state.courtsNeeded,
+    mobile: $('mobile').value.trim(),
+    until,
+    intervalMs: Math.round(Number($('watch-interval').value) * 1000),
+    confirm: $('watch-confirm').checked,
+    maxPrice: Number($('watch-max').value),
+  };
+  if (!payload.date) return toast('先选目标日期');
+  if (!payload.courts.length) return toast('请至少选 1 块场地');
+  if (!until) return toast('先填截止时刻');
+  if (Date.parse(`${date}T${until}:00+08:00`) <= Date.now()) return toast('截止时刻必须晚于当前时间');
+  try {
+    const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
+    toast(data.task.confirm ? '捡漏任务已挂上，命中自动建单' : '捡漏任务已挂上，只探路');
     await loadTasks();
   } catch (error) {
     toast(error.message);
@@ -946,6 +1037,8 @@ async function refreshAll() {
       $('task-days').value = header.config.release.daysBefore;
       $('task-at').value = header.config.release.time.slice(0, 5);
       $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
+      $('watch-max').value = (header.config.maxPrice / 100).toFixed(0);
+      syncWatchUntil();
       if (!$('task-date').value) {
         $('task-date').value =
           nextUpcomingTargetDate(header.config.release.daysBefore, $('task-at').value) ||
@@ -956,6 +1049,7 @@ async function refreshAll() {
       state.initialized = true;
     }
     updateTaskReleasePreview();
+    updateWatchPreview();
 
     renderHeader();
     renderDates();
@@ -977,7 +1071,11 @@ function fillHours(id, first, last, value) {
 fillHours('from', 8, 22, '10:00');
 fillHours('to', 9, 23, '12:00');
 
-$('from').addEventListener('change', () => syncWindowBounds('from'));
+$('from').addEventListener('change', () => {
+  syncWindowBounds('from');
+  syncWatchUntil();
+  updateWatchPreview();
+});
 $('to').addEventListener('change', () => syncWindowBounds('to'));
 document.querySelectorAll('[data-mode-set]').forEach((btn) => {
   btn.onclick = () => setBookMode(btn.dataset.modeSet);
@@ -1017,13 +1115,21 @@ $('tasks-clear-done').onclick = clearFinishedTasks;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
 $('task-add').onclick = addTask;
+$('watch-add').onclick = addWatchTask;
+$('watch-until').addEventListener('input', () => {
+  state.watchUntilManual = true;
+  updateWatchPreview();
+});
+$('watch-interval').addEventListener('input', updateWatchPreview);
 $('task-date').addEventListener('input', () => {
   state.taskDateManual = true;
   updateTaskReleasePreview();
+  updateWatchPreview();
 });
 $('task-date').addEventListener('change', () => {
   state.taskDateManual = true;
   updateTaskReleasePreview();
+  updateWatchPreview();
 });
 $('task-days').addEventListener('input', () => syncTargetDateFromRelease());
 $('task-days').addEventListener('change', () => syncTargetDateFromRelease());
