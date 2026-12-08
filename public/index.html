@@ -121,9 +121,15 @@
               <label>金额上限（元）
                 <input id="task-max" type="number" min="0" value="500" />
               </label>
-              <label>提前几天开售
-                <input id="task-days" type="number" min="0" max="10" value="2" />
-              </label>
+              <div class="field">
+                <span class="field-label">提前天数
+                  <span class="days-presets">
+                    <button type="button" class="mini-pill" data-days-set="2" aria-pressed="true" title="普通会员 T+2">T+2</button>
+                    <button type="button" class="mini-pill" data-days-set="6" aria-pressed="false" title="VIP 会员 T+6">T+6</button>
+                  </span>
+                </span>
+                <input id="task-days" type="number" min="0" max="14" value="2" />
+              </div>
               <label>开售时刻
                 <input id="task-at" type="time" value="07:00" />
               </label>

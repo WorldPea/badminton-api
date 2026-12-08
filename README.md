@@ -90,7 +90,7 @@ Proxyman 开着的情况下 30 秒能搞定。
 
 - `windows`：按顺序尝试，第一个能凑够的窗口胜出
 - `courtsNeeded`：每个窗口要几块场，凑不够就不订
-- `release.daysBefore`：普通账户 2 天、会员窗口 7 天，按你的账号改
+- `release.daysBefore`：普通账户 2 天（T+2）、VIP 会员 6 天（T+6），按你的账号改
 - `maxPrice`：金额上限（分），超了直接放弃
 
 ### 3. 抢场

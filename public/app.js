@@ -10,6 +10,7 @@ const state = {
   availableCourts: [],
   courtPopoverOpen: false,
   dragCourt: null,
+  taskDateManual: false,
   orderLive: new Map(),
   ordersSeq: 0,
 };
@@ -851,6 +852,51 @@ async function loadOrders({ forceLive = false } = {}) {
   }
 }
 
+function addDaysStr(dateStr, deltaDays) {
+  const base = new Date(`${dateStr}T00:00:00+08:00`);
+  const next = new Date(base.getTime() + deltaDays * 86_400_000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${next.getFullYear()}-${p(next.getMonth() + 1)}-${p(next.getDate())}`;
+}
+
+/** 根据「提前几天开售」和「开售时刻」，计算下一次尚未开售的目标日期 */
+function nextUpcomingTargetDate(daysBefore, atHHMM) {
+  const today = state.header?.today;
+  if (!today) return '';
+  const days = Math.max(0, Number(daysBefore) || 0);
+  const at = atHHMM || '07:00';
+  const todayReleaseMs = Date.parse(`${today}T${at}:00+08:00`);
+  const releaseOffset = Number.isFinite(todayReleaseMs) && Date.now() < todayReleaseMs ? 0 : 1;
+  return addDaysStr(today, days + releaseOffset);
+}
+
+function syncDaysPresets() {
+  const days = Number($('task-days').value);
+  document.querySelectorAll('[data-days-set]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(Number(btn.dataset.daysSet) === days));
+  });
+}
+
+/** 联动：修改提前天数或开售时刻时，自动把目标日期推进到下一次未开售日期 */
+function syncTargetDateFromRelease({ force = false } = {}) {
+  const days = Math.max(0, Number($('task-days').value) || 0);
+  const at = $('task-at').value || '07:00';
+  syncDaysPresets();
+  const curDate = $('task-date').value;
+  let curReleaseMs = NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(curDate)) {
+    const relDate = addDaysStr(curDate, -days);
+    curReleaseMs = Date.parse(`${relDate}T${at}:00+08:00`);
+  }
+  // 未手动锁死未来日期，或当前日期按新提前天数算已经过期时，自动更新为下一次即将开售的目标日期
+  if (force || !state.taskDateManual || !Number.isFinite(curReleaseMs) || curReleaseMs <= Date.now()) {
+    const nextDate = nextUpcomingTargetDate(days, at);
+    if (nextDate) $('task-date').value = nextDate;
+    if (force) state.taskDateManual = false;
+  }
+  updateTaskReleasePreview();
+}
+
 /** 预览「定时抢场」实际对应的开售时刻，避免算错提前天数 */
 function updateTaskReleasePreview() {
   const el = $('task-release-preview');
@@ -858,17 +904,17 @@ function updateTaskReleasePreview() {
   const dateStr = $('task-date').value;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     el.textContent = '';
+    el.classList.remove('warn');
     return;
   }
   const days = Math.max(0, Number($('task-days').value) || 0);
   const at = $('task-at').value || '07:00';
-  const target = new Date(`${dateStr}T00:00:00+08:00`);
-  const release = new Date(target.getTime() - days * 86_400_000);
-  const p = (n) => String(n).padStart(2, '0');
-  const releaseDate = `${release.getFullYear()}-${p(release.getMonth() + 1)}-${p(release.getDate())}`;
+  const releaseDate = addDaysStr(dateStr, -days);
   const releaseMs = Date.parse(`${releaseDate}T${at}:00+08:00`);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
-  if (Number.isFinite(releaseMs) && releaseMs <= Date.now()) {
+  const isPast = Number.isFinite(releaseMs) && releaseMs <= Date.now();
+  el.classList.toggle('warn', isPast);
+  if (isPast) {
     el.textContent = `${prefix} · 开售时间 ${releaseDate.slice(5)} ${weekday(releaseDate)} ${at}（已开售，挂上即开抢）`;
   } else {
     el.textContent = `${prefix} · 将在 ${releaseDate.slice(5)} ${weekday(releaseDate)} ${at} 开售`;
@@ -897,12 +943,16 @@ async function refreshAll() {
       }
       setCourtsNeeded(plan.courtsNeeded);
 
-      if (!$('task-date').value) {
-        $('task-date').value = state.dates[state.dates.length - 1]?.date || header.today;
-      }
       $('task-days').value = header.config.release.daysBefore;
       $('task-at').value = header.config.release.time.slice(0, 5);
       $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
+      if (!$('task-date').value) {
+        $('task-date').value =
+          nextUpcomingTargetDate(header.config.release.daysBefore, $('task-at').value) ||
+          state.dates[state.dates.length - 1]?.date ||
+          header.today;
+      }
+      syncDaysPresets();
       state.initialized = true;
     }
     updateTaskReleasePreview();
@@ -967,10 +1017,24 @@ $('tasks-clear-done').onclick = clearFinishedTasks;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
 $('task-add').onclick = addTask;
-for (const id of ['task-date', 'task-days', 'task-at']) {
-  $(id).addEventListener('input', updateTaskReleasePreview);
-  $(id).addEventListener('change', updateTaskReleasePreview);
-}
+$('task-date').addEventListener('input', () => {
+  state.taskDateManual = true;
+  updateTaskReleasePreview();
+});
+$('task-date').addEventListener('change', () => {
+  state.taskDateManual = true;
+  updateTaskReleasePreview();
+});
+$('task-days').addEventListener('input', () => syncTargetDateFromRelease());
+$('task-days').addEventListener('change', () => syncTargetDateFromRelease());
+$('task-at').addEventListener('input', () => syncTargetDateFromRelease());
+$('task-at').addEventListener('change', () => syncTargetDateFromRelease());
+document.querySelectorAll('[data-days-set]').forEach((btn) => {
+  btn.onclick = () => {
+    $('task-days').value = btn.dataset.daysSet;
+    syncTargetDateFromRelease({ force: true });
+  };
+});
 
 refreshAll();
 setInterval(tickTasks, 1000);

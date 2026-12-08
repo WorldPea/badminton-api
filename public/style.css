@@ -509,7 +509,27 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .check-group { display: flex; flex-direction: column; gap: 4px; margin-right: auto; }
 .check-group .check { margin-right: 0; }
 .task-release-preview { margin: -2px 0 8px; font-family: var(--font-num); }
+.task-release-preview.warn { color: var(--warn); }
 .task-release-preview:empty { display: none; }
+.days-presets { display: inline-flex; gap: 3px; }
+.mini-pill {
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--muted);
+  border-radius: var(--radius-s);
+  padding: 0 5px;
+  height: 16px;
+  line-height: 14px;
+  font-family: var(--font-num);
+  font-size: 10px;
+}
+.mini-pill:hover { color: var(--text); border-color: var(--text); }
+.mini-pill[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
 .check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 12px; margin-right: auto; }
 .check input { width: auto; height: auto; accent-color: var(--accent); }
 
