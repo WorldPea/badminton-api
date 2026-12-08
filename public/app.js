@@ -105,6 +105,7 @@ function renderMatrix(data) {
         td.textContent = '·';
       } else if (cell.bookable) {
         td.className = 'cell ok';
+        td.dataset.tier = cell.price <= 6000 ? 1 : cell.price <= 9000 ? 2 : cell.price <= 13000 ? 3 : 4;
         td.textContent = cell.label;
       } else if (cell.onSale) {
         td.className = 'cell taken';
