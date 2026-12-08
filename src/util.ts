@@ -109,3 +109,8 @@ export function formatMs(ms: number, tzOffset = '+08:00'): string {
   const shifted = new Date(ms + sign * (hh * 60 + mm) * 60_000);
   return shifted.toISOString().replace('T', ' ').slice(0, 19);
 }
+
+/** 某个目标日期的开售时刻：提前 daysBefore 天的 at（按 tzOffset 解释） */
+export function releaseEpoch(date: string, daysBefore: number, at: string, tzOffset = '+08:00'): number {
+  return epochOf(addDays(date, -daysBefore), at, tzOffset);
+}

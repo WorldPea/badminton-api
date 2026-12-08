@@ -406,6 +406,18 @@ async function refreshAll() {
   }
 }
 
+/** 时间窗口只给整点：开始 08:00–22:00，结束 09:00–23:00（场馆营业 08:00–23:00） */
+function fillHours(id, first, last, value) {
+  const options = [];
+  for (let h = first; h <= last; h++) options.push(`<option>${String(h).padStart(2, '0')}:00</option>`);
+  $(id).innerHTML = options.join('');
+  $(id).value = value;
+}
+fillHours('from', 8, 22, '10:00');
+fillHours('to', 9, 23, '12:00');
+fillHours('task-from', 8, 22, '10:00');
+fillHours('task-to', 9, 23, '12:00');
+
 $('refresh').onclick = refreshAll;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;

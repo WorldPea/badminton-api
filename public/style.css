@@ -263,7 +263,7 @@ label {
   font-size: 12px;
   color: var(--muted);
 }
-input {
+input, select {
   font: inherit;
   font-family: var(--font-num);
   font-size: 13px;
@@ -276,8 +276,8 @@ input {
   width: 100%;
   min-width: 0;
 }
-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus); }
-input[type="date"], input[type="time"] { color-scheme: var(--scheme); }
+input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus); }
+input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .pair { display: flex; gap: 4px; }
 
 .actions { display: flex; gap: 8px; align-items: center; }

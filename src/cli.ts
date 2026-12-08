@@ -4,7 +4,7 @@ import fs from 'node:fs';
 // 会把这个进程的证书校验也关掉。脚本要带着登录态请求第三方域名，显式恢复校验。
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
-import { createApi, type MatrixCourt } from './api.ts';
+import { createApi } from './api.ts';
 import {
   appendOrderLog,
   loadConfig,
@@ -13,16 +13,15 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { fetchMatrix, placeOrder } from './domain.ts';
+import { fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
-import { availabilityGrid, select, type Plan, type Selection } from './select.ts';
+import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, restoreProxyState, switchToProxyman } from './proxy.ts';
 import { credentialsFromHar, exportProxymanHar, harLatestRequestTime } from './token.ts';
 import {
   addDays,
   beep,
   dateFromMs,
-  epochOf,
   fail,
   formatMs,
   log,
@@ -30,7 +29,7 @@ import {
   maskMobile,
   money,
   notify,
-  sleep,
+  releaseEpoch,
   table,
   todayInTz,
   waitUntil,
@@ -131,7 +130,11 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (error) {
-    if (error instanceof LoginExpiredError) fail(error.message);
+    if (error instanceof LoginExpiredError || error instanceof OrderRefusedError) fail(error.message);
+    if (error instanceof OrderUnknownError) {
+      notify('建单结果未知', error.message);
+      fail(error.message);
+    }
     throw error;
   }
 }
@@ -341,106 +344,81 @@ async function cmdBook(args: Args): Promise<void> {
     log(`登录态有效（${stadium.name}），连接预热 ${Date.now() - warmStart}ms`);
   });
 
-  const releaseDate = addDays(date, -daysBefore);
-  const releaseAt = epochOf(releaseDate, at, config.release.tzOffset);
+  const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
   console.log(`目标：${date}｜窗口 ${plan.windows.map((w) => w.join('-')).join(' > ')}｜场地 ${plan.courts.slice(0, plan.courtsNeeded).join('/')}｜${confirm ? '会建单' : 'dry-run'}${mobile ? `｜预留手机号 ${maskMobile(mobile)}` : ''}`);
 
-  if (!now && Date.now() < releaseAt - 400) {
+  if (!now && Date.now() < releaseAt - POLL_LEAD_MS) {
     log(`等待开售 ${formatMs(releaseAt, config.release.tzOffset)}（${Math.round((releaseAt - Date.now()) / 1000)}s）`);
-    await waitUntil(releaseAt - 400);
+    await waitUntil(releaseAt - POLL_LEAD_MS);
   }
 
-  const deadline = Date.now() + Math.max(timeoutMs, 0);
-  let attempt = 0;
-  let selection: Selection | null = null;
-  let lastRecords: MatrixCourt[] = [];
   const startedAt = Date.now();
-
-  while (true) {
-    attempt++;
-    const fetchStart = Date.now();
-    const records = await guard(() => fetchMatrix(api, config, date));
-    if (process.env.BADMINTON_DEBUG) {
-      log(`matrix 整包 ${Date.now() - fetchStart}ms（响应头 ${client.lastLatencyMs}ms）`);
-    }
-    lastRecords = records;
-    selection = records.length ? select(records, plan) : null;
-    if (selection) break;
-    if (Date.now() >= deadline) break;
-    if (attempt % 20 === 0) {
-      const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-      log(`第 ${attempt} 次轮询，还没有凑够 ${plan.courtsNeeded} 块场（剩 ${left}s）`);
-    }
-    await sleep(interval);
-  }
-
-  if (!selection) {
-    const onSale = lastRecords.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
-    if (!onSale) {
-      fail(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，会员窗口通常是提前 7 天 07:00。`);
-    }
-    notify('没抢到', `${date} ${plan.windows[0].join('-')} 没凑够 ${plan.courtsNeeded} 块场`);
-    fail(`轮询 ${attempt} 次（${((Date.now() - startedAt) / 1000).toFixed(1)}s）没凑够 ${plan.courtsNeeded} 块场`);
-  }
-
-  const elapsed = (Date.now() - startedAt) / 1000;
-  beep();
-  log(`命中（第 ${attempt} 次，${elapsed.toFixed(1)}s，最近一次请求 ${client.lastLatencyMs}ms）`);
-  printSelection(selection);
-
-  if (selection.totalPrice > maxPrice) {
-    fail(`合计 ${money(selection.totalPrice)} 超过上限 ${money(maxPrice)}，不建单`);
-  }
-  const cells = selection.plans.flatMap((p) => p.cells);
-
-  if (args.flags.get('print-payload')) {
-    const preview = buildOrderPayload({
-      stadiumId: config.stadiumId,
+  const result = await guard(() =>
+    grab(api, config, {
       date,
-      contactMobile: mobile || '13800000000',
-      cells,
-    });
-    console.log('\n订单请求体（手机号打码）：');
-    console.log(JSON.stringify({ ...preview.data, contactMobile: '***' }, null, 2));
-    console.log(`sign: ${preview.sign}（${preview.sign.length} 位十六进制）`);
-    console.log('（预览用固定手机号占位；真正发送时会重新取时间戳和 nonce）');
-  }
-
-  if (!confirm) {
-    console.log('\n干跑结束，没有下单。确认无误后加 --confirm 再来一次。');
-    return;
-  }
-  const reserveItemsCheck = cells.map((c) => ({
-    reserveId: c.reserveId,
-    commoditySkuId: c.sku,
-    pieceId: c.pieceId,
-    reservePrice: c.price,
-  }));
-
-  await guard(async () => {
-    const placed = await placeOrder(api, config, {
-      date,
-      cells,
+      plan,
+      deadline: (now ? Date.now() : Math.max(releaseAt, Date.now())) + Math.max(timeoutMs, 0),
+      intervalMs: interval,
+      maxPrice,
+      confirm,
       mobile,
       ignoreDiscounts: Boolean(args.flags.get('ignore-discounts')),
-      onStep: log,
-    });
+      log,
+      onPolled: (attempt, ms) => {
+        if (process.env.BADMINTON_DEBUG) {
+          log(`第 ${attempt} 次 matrix 整包 ${ms}ms（响应头 ${client.lastLatencyMs}ms）`);
+        }
+      },
+      onHit: (selection, attempt) => {
+        beep();
+        log(`命中（第 ${attempt} 次，${((Date.now() - startedAt) / 1000).toFixed(1)}s，最近一次请求 ${client.lastLatencyMs}ms）`);
+        printSelection(selection);
+        if (args.flags.get('print-payload')) {
+          const preview = buildOrderPayload({
+            stadiumId: config.stadiumId,
+            date,
+            contactMobile: mobile || '13800000000',
+            cells: selection.plans.flatMap((p) => p.cells),
+          });
+          console.log('\n订单请求体（手机号打码）：');
+          console.log(JSON.stringify({ ...preview.data, contactMobile: '***' }, null, 2));
+          console.log(`sign: ${preview.sign}（${preview.sign.length} 位十六进制）`);
+          console.log('（预览用固定手机号占位；真正发送时会重新取时间戳和 nonce）');
+        }
+      },
+    }),
+  );
 
-    appendOrderLog({
-      date,
-      orderId: placed.order.orderId,
-      status: placed.order.status,
-      price: placed.order.price,
-      window: selection!.window,
-      courts: selection!.plans.map((p) => p.court),
-      reserveIds: placed.payload.reserveIds,
-    });
-
-    console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
-    console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
-    notify('建单成功', `${date} ${selection!.window.join('-')} ${money(placed.order.price)}，15 分钟内去支付`);
-  });
+  switch (result.kind) {
+    case 'cancelled':
+      return;
+    case 'not-on-sale':
+      fail(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，会员窗口通常是提前 7 天 07:00。`);
+    case 'not-enough':
+      notify('没抢到', `${date} ${plan.windows[0].join('-')} 没凑够 ${plan.courtsNeeded} 块场`);
+      fail(`轮询 ${result.attempts} 次（${((Date.now() - startedAt) / 1000).toFixed(1)}s）没凑够 ${plan.courtsNeeded} 块场`);
+    case 'over-price':
+      fail(`合计 ${money(result.selection.totalPrice)} 超过上限 ${money(maxPrice)}，不建单`);
+    case 'dry-run':
+      console.log('\n干跑结束，没有下单。确认无误后加 --confirm 再来一次。');
+      return;
+    case 'ordered': {
+      const { placed, selection } = result;
+      appendOrderLog({
+        date,
+        orderId: placed.order.orderId,
+        status: placed.order.status,
+        price: placed.order.price,
+        window: selection.window,
+        courts: selection.plans.map((p) => p.court),
+        reserveIds: placed.payload.reserveIds,
+      });
+      console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
+      console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
+      notify('建单成功', `${date} ${selection.window.join('-')} ${money(placed.order.price)}，15 分钟内去支付`);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- order / count

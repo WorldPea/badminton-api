@@ -16,11 +16,11 @@ import {
   type AppConfig,
 } from './config.ts';
 import { fetchMatrix, pickSelection, placeOrder } from './domain.ts';
-import { releaseEpoch, Scheduler } from './scheduler.ts';
+import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, isBookable } from './select.ts';
-import { addDays, dateFromMs, formatMs, money, todayInTz } from './util.ts';
+import { addDays, dateFromMs, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
@@ -105,8 +105,17 @@ function grid(records: MatrixCourt[], courts?: string[]) {
   };
 }
 
+/** 接口参数限幅：非数字用默认值，超出范围截到边界 */
+function bounded(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value ?? fallback);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
 function planFromBody(body: Json, config: AppConfig): Plan {
   const window = (body.window as [string, string] | undefined) ?? config.plan.windows[0];
+  if (!window.every((t) => /^([01]\d|2[0-3]):00$/.test(String(t)))) {
+    throw new Error(`时间窗口只能选整点，收到 ${window.join('-')}`);
+  }
   const courts = (body.courts as string[] | undefined) ?? config.plan.courts;
   return {
     windows: [window],
@@ -300,7 +309,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
       if (expiresAt < releaseAt) {
         warnings.push(
-          `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于开售时间；请在那之前重新抓 token 并重挂任务`,
+          `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于开售时间；请在开售前 ${TOKEN_ESTIMATE_MINUTES / 60} 小时内重新抓 token（npm run token），已挂的任务开抢时会用上新登录态，开售前 5 分钟还会预检并提醒`,
         );
       }
     }
@@ -314,8 +323,8 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
       confirm: Boolean(body.confirm),
       maxPrice: Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100),
-      timeoutMs: Number(body.timeoutSeconds ?? 120) * 1000,
-      intervalMs: Number(body.intervalMs ?? 300),
+      timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
+      intervalMs: bounded(body.intervalMs, 300, 300, 5000),
     });
     return { task };
   },

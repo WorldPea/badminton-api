@@ -1,10 +1,24 @@
 import type { Api, MatrixCourt, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
+import { LoginExpiredError } from './mtop.ts';
 import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
 import { select, type Cell, type Plan, type Selection } from './select.ts';
-import { money } from './util.ts';
+import { money, sleep } from './util.ts';
 
 /** CLI 和本地服务共用的订场流程，避免两处实现漂移 */
+
+/** 提前多久开始轮询：本机时钟慢一点也不会错过开售；开售前的请求只会返回未开售，顺带把连接建好 */
+export const POLL_LEAD_MS = 1500;
+/** 连续出错时的最长退避间隔 */
+const MAX_BACKOFF_MS = 2000;
+
+/** 校验时场次已被别人订走：可以回去重新选场 */
+export class SlotTakenError extends Error {}
+/** 账户状态或优惠导致不能按本流程下单：重试没用 */
+export class OrderRefusedError extends Error {}
+/** 建单请求已经发出但没拿到结果：服务端可能已经建好单，绝不能重试 */
+export class OrderUnknownError extends Error {}
+class CancelledError extends Error {}
 
 export async function fetchMatrix(
   api: Api,
@@ -30,6 +44,8 @@ export type PlaceOrderOptions = {
   /** 账户有券时仍然按原价下单 */
   ignoreDiscounts?: boolean;
   onStep?: (message: string) => void;
+  /** 发建单请求之前的最后一刻调用；抛错就不发 */
+  beforeCreate?: () => void;
 };
 
 export type PlacedOrder = {
@@ -55,13 +71,13 @@ export async function placeOrder(
       reservePrice: c.price,
     })),
   });
-  if (!check.canReserve) throw new Error(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
+  if (!check.canReserve) throw new SlotTakenError(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
   step(`场次校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
 
   const skus = [...new Set(cells.map((c) => c.sku))];
   const condition = await api.conditionCheck({ commoditySkuIds: skus });
   if (!condition.isPass) {
-    throw new Error(
+    throw new OrderRefusedError(
       `下单前置校验没通过：${condition.notPassMsg ?? condition.notPassCode ?? '未知原因'}`,
     );
   }
@@ -73,7 +89,7 @@ export async function placeOrder(
     originalPrice: check.orderPrice.originPrice,
   });
   if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts) {
-    throw new Error('账户有可用优惠，本流程不会自动选券；要按原价下单请显式忽略优惠');
+    throw new OrderRefusedError('账户有可用优惠，本流程不会自动选券；要按原价下单请显式忽略优惠');
   }
 
   const payload = buildOrderPayload({
@@ -83,7 +99,17 @@ export async function placeOrder(
     cells,
   });
 
-  const result = await api.createOrder({ data: payload.data, sign: payload.sign });
+  options.beforeCreate?.();
+  let result;
+  try {
+    result = await api.createOrder({ data: payload.data, sign: payload.sign });
+  } catch (error) {
+    if (error instanceof LoginExpiredError) throw error;
+    throw new OrderUnknownError(
+      `建单请求已发出但没拿到结果（${(error as Error).message}），服务端可能已经建单，请到小程序「我的 → 场馆订单」核对`,
+      { cause: error },
+    );
+  }
   const order = result.order;
   step(`建单成功 ${order.orderId}（${order.status} ${money(order.price)}）`);
 
@@ -92,4 +118,105 @@ export async function placeOrder(
     payload,
     cancelAt: order.orderCancelTime || payload.timestamp + 15 * 60_000,
   };
+}
+
+export type GrabOptions = {
+  date: string;
+  plan: Plan;
+  /** 轮询到这个时刻为止（毫秒） */
+  deadline: number;
+  intervalMs: number;
+  maxPrice: number;
+  /** false = 只探路，命中后不下单 */
+  confirm: boolean;
+  mobile: string;
+  ignoreDiscounts?: boolean;
+  log: (text: string) => void;
+  /** 每轮开始前、发建单请求前检查；返回 false 就停 */
+  isAlive?: () => boolean;
+  /** 发建单请求前一刻调用，用来落盘「建单中」 */
+  beforeCreate?: () => void;
+  onHit?: (selection: Selection, attempts: number) => void;
+  onPolled?: (attempts: number, ms: number) => void;
+};
+
+export type GrabResult =
+  | { kind: 'not-on-sale' | 'not-enough' | 'cancelled'; attempts: number }
+  | { kind: 'over-price' | 'dry-run'; attempts: number; selection: Selection }
+  | { kind: 'ordered'; attempts: number; selection: Selection; placed: PlacedOrder };
+
+/**
+ * 抢场主循环：轮询矩阵 → 选场 → 校验 → 建单。
+ * - 查询出错（超时、限流、非 JSON）退避后继续，登录态失效立刻抛出；
+ * - 校验时场被抢走，回去重新选场；
+ * - 建单请求一旦发出，出任何错都不重试（OrderUnknownError）。
+ */
+export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise<GrabResult> {
+  const alive = o.isAlive ?? (() => true);
+  let attempts = 0;
+  let errors = 0;
+  let onSale = false;
+
+  for (;;) {
+    if (!alive()) return { kind: 'cancelled', attempts };
+    attempts += 1;
+
+    let selection: Selection | null = null;
+    try {
+      const started = Date.now();
+      const records = await fetchMatrix(api, config, o.date);
+      o.onPolled?.(attempts, Date.now() - started);
+      onSale = records.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
+      selection = pickSelection(records, o.plan);
+      errors = 0;
+    } catch (error) {
+      if (error instanceof LoginExpiredError) throw error;
+      errors += 1;
+      if (errors === 1 || errors % 10 === 0) {
+        o.log(`第 ${attempts} 次查询出错（连续 ${errors} 次）：${(error as Error).message}`);
+      }
+    }
+
+    if (selection) {
+      o.onHit?.(selection, attempts);
+      if (selection.totalPrice > o.maxPrice) return { kind: 'over-price', attempts, selection };
+      if (!o.confirm) return { kind: 'dry-run', attempts, selection };
+      if (!alive()) return { kind: 'cancelled', attempts };
+      try {
+        const placed = await placeOrder(api, config, {
+          date: o.date,
+          cells: selection.plans.flatMap((p) => p.cells),
+          mobile: o.mobile,
+          ignoreDiscounts: o.ignoreDiscounts,
+          onStep: o.log,
+          beforeCreate: () => {
+            if (!alive()) throw new CancelledError();
+            o.beforeCreate?.();
+          },
+        });
+        return { kind: 'ordered', attempts, selection, placed };
+      } catch (error) {
+        if (error instanceof CancelledError) return { kind: 'cancelled', attempts };
+        if (
+          error instanceof LoginExpiredError ||
+          error instanceof OrderRefusedError ||
+          error instanceof OrderUnknownError
+        ) {
+          throw error;
+        }
+        if (error instanceof SlotTakenError) {
+          o.log(`${error.message}，重新选场`);
+        } else {
+          errors += 1;
+          o.log(`建单前的校验出错：${(error as Error).message}，重试`);
+        }
+      }
+    }
+
+    if (Date.now() >= o.deadline) return { kind: onSale ? 'not-enough' : 'not-on-sale', attempts };
+    if (attempts % 20 === 0 && errors === 0) {
+      o.log(`第 ${attempts} 次轮询，还没凑够 ${o.plan.courtsNeeded} 块场`);
+    }
+    await sleep(errors ? Math.min(o.intervalMs * 2 ** errors, MAX_BACKOFF_MS) : o.intervalMs);
+  }
 }
