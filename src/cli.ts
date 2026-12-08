@@ -13,7 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { BURST_WINDOW_MS, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -430,6 +430,7 @@ async function cmdBook(args: Args): Promise<void> {
         courts: selection.plans.map((p) => p.court),
         reserveIds: placed.payload.reserveIds,
         via: 'cli',
+        account: await currentAccount(api),
       });
       console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
       console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);

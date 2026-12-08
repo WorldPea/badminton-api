@@ -853,12 +853,32 @@ async function refundOrder(orderId) {
 
 async function loadOrders({ forceLive = false } = {}) {
   const seq = ++state.ordersSeq;
-  const data = await api('/api/orders');
+  const res = await api('/api/orders');
   if (seq !== state.ordersSeq) return;
   const box = $('orders');
   const hint = $('orders-hint');
+  // 只展示当前登录账号的订单并同步状态；其他账号的单折叠起来，只显示下单时记录的信息
+  const account = res.account || '';
+  const data = account ? res.orders.filter((o) => o.account === account) : res.orders;
+  const others = res.orders.filter((o) => !data.includes(o));
+  $('orders-account').textContent = account ? `当前账号 ${account}` : '';
+  const othersHtml = others.length
+    ? `<details class="orders-other"><summary>其他账号 ${others.length} 笔（不同步状态）</summary>${others
+        .map((o) => {
+          const via = ORDER_VIA[o.via];
+          const slotText = `${o.date.slice(5)} ${weekday(o.date)} ${(o.window || []).join('-')} · ${(o.courts || []).join('/')}`;
+          return `<div class="order-row">
+        <span class="o-slot"><span class="o-slot-main" title="${slotText}">${slotText}</span><code title="${o.orderId}">${o.orderId}</code></span>
+        <span class="o-created">${o.at ? `建单 ${shortTime(Date.parse(o.at))}` : ''}${via ? ` · ${via}` : ''}</span>
+        <span class="o-price">${money(o.price)}</span>
+        <span class="o-status"><span class="chip">${o.account || '账号未知'}</span></span>
+        <span class="o-actions"></span>
+      </div>`;
+        })
+        .join('')}</details>`
+    : '';
   if (!data.length) {
-    box.textContent = '还没有通过脚本下过的单';
+    box.innerHTML = `<div class="hint">当前账号还没有通过脚本下过的单</div>${othersHtml}`;
     if (hint) hint.textContent = 'data/orders.jsonl';
     return;
   }
@@ -874,7 +894,7 @@ async function loadOrders({ forceLive = false } = {}) {
         <span class="o-actions"><button class="small" data-id="${o.orderId}">刷新</button><button class="small danger" data-refund="${o.orderId}">退款</button></span>
       </div>`;
     })
-    .join('');
+    .join('') + othersHtml;
 
   box.querySelectorAll('button[data-id]').forEach((btn) => {
     btn.onclick = async () => {

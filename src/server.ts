@@ -15,7 +15,7 @@ import {
   DATA_DIR,
   type AppConfig,
 } from './config.ts';
-import { fetchMatrix, pickSelection, placeOrder } from './domain.ts';
+import { currentAccount, fetchMatrix, pickSelection, placeOrder } from './domain.ts';
 import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
@@ -235,6 +235,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       courts: selection.plans.map((p) => p.court),
       reserveIds: placed.payload.reserveIds,
       via: 'web',
+      account: await currentAccount(api),
     });
 
     return {
@@ -290,7 +291,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     return api.orderById(id);
   },
 
-  'GET /api/orders': async () => readOrderLog(),
+  'GET /api/orders': async () => ({ account: await accountOfCredentials(), orders: readOrderLog() }),
 
   'GET /api/tasks': async () => {
     const config = loadConfig();
@@ -409,6 +410,18 @@ function tailWatch(): string[] {
   const file = path.join(DATA_DIR, 'token-life.log');
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, 'utf8').trim().split('\n').slice(-6);
+}
+
+/** 当前登录态对应的账号；按凭证缓存，换 token 后才重新查 */
+let accountCache: { key: string; account?: string } | null = null;
+async function accountOfCredentials(): Promise<string | undefined> {
+  const credentials = loadCredentials();
+  if (!credentials) return undefined;
+  const key = credentials.xCentreToken;
+  if (accountCache?.key !== key || !accountCache.account) {
+    accountCache = { key, account: await currentAccount(client().api) };
+  }
+  return accountCache.account;
 }
 
 function readOrderLog(): Json[] {

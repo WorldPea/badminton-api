@@ -265,6 +265,12 @@ export function createApi(mtop: MtopClient) {
       return data;
     },
 
+    /** 当前登录账号的资料；mobile 是账号绑定手机号，用来区分订单属于哪个账号 */
+    async myInfo(): Promise<{ mobile?: string }> {
+      const { data } = await call<{ mobile?: string }>(`${PREFIX}user.my.info`, '1.0', {});
+      return data ?? {};
+    },
+
     async orderById(orderId: string): Promise<{ order: OrderInfo }> {
       const { data } = await call<{ order: OrderInfo }>(`${PREFIX}trade.order.queryById`, '1.0', {
         orderId,

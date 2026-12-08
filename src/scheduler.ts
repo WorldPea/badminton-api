@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { BURST_WINDOW_MS, grab, OrderUnknownError, POLL_LEAD_MS, type GrabResult } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, grab, OrderUnknownError, POLL_LEAD_MS, type GrabResult } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
@@ -214,7 +214,7 @@ export class Scheduler {
       const window = task.plan.windows[0].join('-');
       const outcome = await this.grabWithPause(task, watch);
       if (!outcome || !this.alive(task)) return;
-      const { result, config } = outcome;
+      const { result, config, api } = outcome;
       task.attempts = result.attempts;
 
       switch (result.kind) {
@@ -265,6 +265,7 @@ export class Scheduler {
             reserveIds: placed.payload.reserveIds,
             via: watch ? 'watch' : 'scheduler',
             taskId: task.id,
+            account: await currentAccount(api),
           });
           return;
         }
@@ -286,7 +287,7 @@ export class Scheduler {
   private async grabWithPause(
     task: Task,
     watch: boolean,
-  ): Promise<{ result: GrabResult; config: AppConfig } | null> {
+  ): Promise<{ result: GrabResult; config: AppConfig; api: Api } | null> {
     const window = task.plan.windows[0].join('-');
     for (;;) {
       const { api, config } = this.getApi();
@@ -331,7 +332,7 @@ export class Scheduler {
               }
             : undefined,
         });
-        return { result, config };
+        return { result, config, api };
       } catch (error) {
         if (!(watch && error instanceof LoginExpiredError && this.alive(task))) throw error;
         if (task.creatingAt) {

@@ -126,6 +126,16 @@ export function createMatrixFetcher(
   };
 }
 
+/** 当前登录账号的标识（打码手机号，如 186****1234）；查不到返回 undefined，不影响下单记录 */
+export async function currentAccount(api: Api): Promise<string | undefined> {
+  try {
+    const { mobile } = await api.myInfo();
+    return mobile ? maskMobile(mobile) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function pickSelection(records: MatrixCourt[], plan: Plan): Selection | null {
   return records.length ? select(records, plan) : null;
 }
