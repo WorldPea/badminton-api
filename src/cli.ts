@@ -13,7 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -436,7 +436,8 @@ async function cmdBook(args: Args): Promise<void> {
       console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
       const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
       console.log(`  ${note}`);
-      notify(placed.cardPay?.paid ? '抢到并已付款' : '建单成功', `${date} ${selection.window.join('-')}｜${note}`);
+      const notice = orderNotice(date, selection, placed, formatMs(placed.cancelAt, config.release.tzOffset));
+      notify(notice.title, notice.text);
     }
   }
 }

@@ -336,6 +336,21 @@ export function paymentNote(placed: PlacedOrder, deadline: string): string {
   return `请在 ${deadline} 前到小程序支付，超时自动取消`;
 }
 
+/** 抢到后的通知：日期带星期、场地号、付款情况、订单号，方便直接转发组局和对账 */
+export function orderNotice(
+  date: string,
+  selection: Selection,
+  placed: PlacedOrder,
+  deadline: string,
+): { title: string; text: string } {
+  const week = '日一二三四五六'[new Date(`${date}T00:00:00Z`).getUTCDay()];
+  const courts = selection.plans.map((p) => p.court).join('、');
+  return {
+    title: placed.cardPay?.paid ? '抢到并已付款' : '建单成功',
+    text: `${date.slice(5)} 周${week} ${selection.window.join('-')} · ${courts}｜${paymentNote(placed, deadline)}｜订单 ${placed.order.orderId}`,
+  };
+}
+
 /** 建单后立刻用储值卡付款。只调一次、失败不重试也不抛错：订单已建好，最坏情况是退回手动支付 */
 async function payByCard(
   api: Api,

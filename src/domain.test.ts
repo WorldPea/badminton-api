@@ -8,6 +8,7 @@ import {
   OrderRefusedError,
   OrderUnknownError,
   pagePlan,
+  orderNotice,
   placeOrder,
   type GrabOptions,
 } from './domain.ts';
@@ -639,4 +640,13 @@ test('储值卡：未开启 cardPay 时不调优惠计算', async () => {
   const placed = await placeOrder(api, config, { date: '2026-12-15', cells: cardCells, mobile: '', fast: true });
   assert.equal(args.optimumDiscount, undefined);
   assert.equal(placed.cardPay, undefined);
+});
+
+test('orderNotice：带星期、场地号、储值卡付款和订单号', () => {
+  const selection = { window: ['20:00', '22:00'], plans: [{ court: 'B7', cells: [] }], totalPrice: 25000 } as any;
+  const placed = { order: { orderId: 'o-1' }, payload: {}, cancelAt: 0, cardPay: { paid: true, payment: 22000, balance: 336024 } } as any;
+  assert.deepEqual(orderNotice('2026-12-15', selection, placed, '07:15'), {
+    title: '抢到并已付款',
+    text: '12-15 周二 20:00-22:00 · B7｜已用储值卡支付 ¥220，余额 ¥3360.24｜订单 o-1',
+  });
 });

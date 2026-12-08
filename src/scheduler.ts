@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { BURST_WINDOW_MS, currentAccount, grab, OrderUnknownError, paymentNote, POLL_LEAD_MS, type GrabResult } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, grab, orderNotice, OrderUnknownError, paymentNote, POLL_LEAD_MS, type GrabResult } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
@@ -255,7 +255,8 @@ export class Scheduler {
           this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`);
           const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
           this.note(task, note);
-          this.notify(placed.cardPay?.paid ? '抢到并已付款' : '建单成功', `${task.date} ${window}｜${note}`);
+          const notice = orderNotice(task.date, selection, placed, formatMs(placed.cancelAt, config.release.tzOffset));
+          this.notify(notice.title, notice.text);
           appendOrderLog({
             date: task.date,
             orderId: placed.order.orderId,
