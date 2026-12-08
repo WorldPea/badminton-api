@@ -638,13 +638,14 @@ function renderTasks(data) {
         ? [task.releaseText, task.confirm ? '命中自动建单' : '只探路', `间隔 ${Math.round((task.intervalMs || 10000) / 1000)}s`]
         : [`开售 ${task.releaseText}`, task.confirm ? '到点自动建单' : '只探路', ...(task.fast ? ['极速模式'] : [])];
       metaParts.push(`上限 ¥${(task.maxPrice / 100).toFixed(0)}`);
-      const meta = metaParts.map((part) => `<span class="nw">${part}</span>`).join('｜');
+      // 分隔符由样式加在每段前面，换到新行时行首那个会被裁掉，行尾也不留「｜」
+      const meta = metaParts.map((part) => `<span class="nw">${part}</span>`).join('');
       return `<div class="task">
         <div class="task-head">
           <div>
             <span class="task-title">${watch ? '<span class="task-mode">捡漏</span>' : ''}<span class="nw">${task.date.slice(5)} ${weekday(task.date)}</span> <span class="nw">${window} · ${task.plan.courtsNeeded} 块</span></span>
             <div class="task-meta">场地 ${courtsText}</div>
-            <div class="task-meta">${meta}</div>
+            <div class="task-meta task-parts"><div>${meta}</div></div>
           </div>
           <span class="task-status ${statusKey}">${taskStatusText(task)}</span>
         </div>

@@ -589,6 +589,10 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .task-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .task-title { font-size: 13px; font-weight: 650; font-family: var(--font-num); }
 .task-title .nw, .task-meta .nw { white-space: nowrap; }
+/* 每段前面都有「｜」，整体左移一个分隔符宽度并裁掉，于是每行行首的分隔符看不见 */
+.task-parts { overflow: hidden; }
+.task-parts > div { display: flex; flex-wrap: wrap; margin-left: -1em; }
+.task-parts .nw::before { content: '｜'; display: inline-block; width: 1em; text-align: center; }
 .task-mode {
   display: inline-block;
   font-family: var(--font-ui);
