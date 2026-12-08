@@ -16,6 +16,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { fetchMatrix, pickSelection, placeOrder } from './domain.ts';
+import { releaseEpoch, Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, isBookable } from './select.ts';
@@ -108,6 +109,11 @@ function planFromBody(body: Json, config: AppConfig): Plan {
     courtsNeeded: Number(body.courtsNeeded ?? config.plan.courtsNeeded),
   };
 }
+
+const scheduler = new Scheduler({
+  getApi: () => ({ api: client().api, config: loadConfig() }),
+  onEvent: (line) => console.log(`[task] ${line}`),
+});
 
 const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
   'GET /api/state': async () => {
@@ -258,6 +264,52 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
   },
 
   'GET /api/orders': async () => readOrderLog(),
+
+  'GET /api/tasks': async () => {
+    const config = loadConfig();
+    return {
+      now: Date.now(),
+      tzOffset: config.release.tzOffset,
+      tasks: scheduler.list(),
+    };
+  },
+
+  'POST /api/task': async (body) => {
+    const config = loadConfig();
+    const date = String(body.date ?? '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('日期格式不对');
+    const plan = planFromBody(body, config);
+    if (!plan.courts.length) throw new Error('场地列表为空');
+    const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
+    if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
+
+    const daysBefore = Number(body.daysBefore ?? config.release.daysBefore);
+    const at = String(body.at ?? config.release.time);
+    const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
+
+    const task = scheduler.create({
+      date,
+      plan,
+      mobile,
+      releaseAt,
+      releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
+      confirm: Boolean(body.confirm),
+      maxPrice: Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100),
+      timeoutMs: Number(body.timeoutSeconds ?? 120) * 1000,
+      intervalMs: Number(body.intervalMs ?? 300),
+    });
+    return { task };
+  },
+
+  'POST /api/task/cancel': async (body) => {
+    const task = scheduler.cancel(String(body.id ?? ''));
+    return { task };
+  },
+
+  'POST /api/task/remove': async (body) => {
+    scheduler.remove(String(body.id ?? ''));
+    return { ok: true };
+  },
 
   'POST /api/config': async (body) => {
     const config = loadConfig();

@@ -62,6 +62,44 @@
       </section>
 
       <section class="card">
+        <div class="card-head"><h2>定时抢场</h2><span class="hint">由服务端到点执行，关掉页面也不影响</span></div>
+        <div class="form">
+          <label>目标日期
+            <input id="task-date" type="date" />
+          </label>
+          <label>窗口
+            <span class="pair">
+              <input id="task-from" type="time" value="10:00" />
+              <input id="task-to" type="time" value="12:00" />
+            </span>
+          </label>
+          <label>场地优先级
+            <input id="task-courts" type="text" placeholder="B7,B6,B5" />
+          </label>
+          <label>每个窗口要几块场
+            <input id="task-needed" type="number" min="1" max="6" value="2" />
+          </label>
+          <label>预留手机号
+            <input id="task-mobile" type="tel" />
+          </label>
+          <label>提前几天开售
+            <input id="task-days" type="number" min="0" max="10" value="2" />
+          </label>
+          <label>开售时刻
+            <input id="task-at" type="time" value="07:00" />
+          </label>
+          <label>金额上限（元）
+            <input id="task-max" type="number" min="0" value="500" />
+          </label>
+        </div>
+        <div class="actions">
+          <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
+          <button id="task-add" class="primary">挂任务</button>
+        </div>
+        <div id="tasks" class="tasks"></div>
+      </section>
+
+      <section class="card">
         <div class="card-head"><h2>最近订单</h2><span class="hint">data/orders.jsonl</span></div>
         <div id="orders" class="orders"></div>
       </section>

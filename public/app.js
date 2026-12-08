@@ -216,6 +216,122 @@ async function queryOrder(orderId) {
   }
 }
 
+const TASK_STATUS = {
+  waiting: '等待开抢',
+  running: '抢场中',
+  success: '成功',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+function countdownText(task) {
+  const now = Date.now();
+  if (task.status === 'waiting') {
+    const left = Math.max(0, task.releaseAt - now);
+    const h = Math.floor(left / 3600000);
+    const m = Math.floor((left % 3600000) / 60000);
+    const sec = Math.floor((left % 60000) / 1000);
+    return h > 0 ? `还有 ${h} 小时 ${m} 分` : m > 0 ? `还有 ${m} 分 ${sec} 秒` : `还有 ${sec} 秒`;
+  }
+  if (task.status === 'running') {
+    const spent = Math.max(0, Math.round((now - (task.startedAt || now)) / 1000));
+    return `已开抢 ${spent} 秒`;
+  }
+  return task.message || '';
+}
+
+function renderTasks(data) {
+  state.tasks = data.tasks;
+  const box = $('tasks');
+  if (!data.tasks.length) {
+    box.innerHTML = '<div class="hint">还没有任务。填好日期和窗口，勾「到点自动建单」再挂。</div>';
+    return;
+  }
+  box.innerHTML = data.tasks
+    .map((task) => {
+      const window = (task.plan.windows[0] || []).join('-');
+      const courtsText = task.plan.courts.slice(0, task.plan.courtsNeeded).join('/');
+      const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
+      const actions = [];
+      if (task.status === 'waiting' || task.status === 'running') {
+        actions.push(`<button class="small" data-cancel="${task.id}">取消</button>`);
+      }
+      if (task.orderId) {
+        actions.push(`<button class="small" data-order="${task.orderId}">查订单</button>`);
+      }
+      if (task.status !== 'waiting' && task.status !== 'running') {
+        actions.push(`<button class="small" data-remove="${task.id}">移除</button>`);
+      }
+      return `<div class="task">
+        <div class="task-head">
+          <div>
+            <span class="task-title">${task.date} ${window} · ${courtsText} · ${task.plan.courtsNeeded} 块</span>
+            <div class="task-meta">开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}</div>
+          </div>
+          <span class="task-status ${task.status}">${TASK_STATUS[task.status]}</span>
+        </div>
+        <div class="task-meta" data-countdown="${task.id}">${countdownText(task)}</div>
+        <pre class="task-logs">${logs || '（暂无日志）'}</pre>
+        <div class="task-actions">${actions.join('')}</div>
+      </div>`;
+    })
+    .join('');
+
+  box.querySelectorAll('[data-cancel]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('取消这个抢场任务？')) return;
+      await api('/api/task/cancel', { method: 'POST', body: JSON.stringify({ id: btn.dataset.cancel }) });
+      loadTasks();
+    };
+  });
+  box.querySelectorAll('[data-remove]').forEach((btn) => {
+    btn.onclick = async () => {
+      await api('/api/task/remove', { method: 'POST', body: JSON.stringify({ id: btn.dataset.remove }) });
+      loadTasks();
+    };
+  });
+  box.querySelectorAll('[data-order]').forEach((btn) => {
+    btn.onclick = () => queryOrder(btn.dataset.order);
+  });
+}
+
+function tickTasks() {
+  for (const task of state.tasks || []) {
+    const el = document.querySelector(`[data-countdown="${task.id}"]`);
+    if (el) el.textContent = countdownText(task);
+  }
+}
+
+async function loadTasks() {
+  try {
+    renderTasks(await api('/api/tasks'));
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function addTask() {
+  const payload = {
+    date: $('task-date').value,
+    window: [$('task-from').value, $('task-to').value],
+    courts: $('task-courts').value.split(',').map((c) => c.trim()).filter(Boolean),
+    courtsNeeded: Number($('task-needed').value),
+    mobile: $('task-mobile').value.trim(),
+    daysBefore: Number($('task-days').value),
+    at: `${$('task-at').value}:00`,
+    confirm: $('task-confirm').checked,
+    maxPrice: Number($('task-max').value),
+  };
+  if (!payload.date) return toast('先选目标日期');
+  try {
+    const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
+    toast(data.task.confirm ? '任务已挂上，到点自动建单' : '任务已挂上，只探路');
+    await loadTasks();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 async function loadOrders() {
   const data = await api('/api/orders');
   const box = $('orders');
@@ -258,10 +374,22 @@ async function refreshAll() {
     }
     $('needed').value = plan.courtsNeeded;
 
+    const plan2 = header.config.plan;
+    if (!$('task-date').value) {
+      $('task-date').value = state.dates[state.dates.length - 1]?.date || header.today;
+    }
+    if (!$('task-courts').value) $('task-courts').value = plan2.courts.join(',');
+    if (!$('task-mobile').value) $('task-mobile').value = header.config.contactMobile || '';
+    $('task-needed').value = plan2.courtsNeeded;
+    $('task-days').value = header.config.release.daysBefore;
+    $('task-at').value = header.config.release.time.slice(0, 5);
+    $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
+
     renderHeader();
     renderDates();
     await loadMatrix();
     await loadOrders();
+    await loadTasks();
   } catch (error) {
     $('stadium').textContent = '加载失败';
     $('stadium-meta').textContent = error.message;
@@ -272,8 +400,15 @@ async function refreshAll() {
 $('refresh').onclick = refreshAll;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
+$('task-add').onclick = addTask;
 
 refreshAll();
+setInterval(tickTasks, 1000);
+setInterval(() => {
+  if (document.hidden) return;
+  loadTasks().catch(() => {});
+}, 15_000);
+
 setInterval(() => {
   api('/api/state')
     .then((header) => {
