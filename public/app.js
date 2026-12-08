@@ -4,6 +4,12 @@ const state = {
   config: null,
   countdown: null,
   initialized: false,
+  mode: 'now',
+  courtsNeeded: 2,
+  selectedCourts: [],
+  availableCourts: [],
+  courtPopoverOpen: false,
+  dragCourt: null,
   orderLive: new Map(),
   ordersSeq: 0,
 };
@@ -84,6 +90,12 @@ function renderHeader() {
   }
 }
 
+function renderBookDate() {
+  const el = $('book-date-display');
+  if (!el) return;
+  el.textContent = state.date ? `${state.date.slice(5)} ${weekday(state.date)} · 跟随矩阵` : '跟随左侧矩阵';
+}
+
 function renderDates() {
   const box = $('dates');
   box.innerHTML = '';
@@ -100,6 +112,7 @@ function renderDates() {
     };
     box.appendChild(btn);
   }
+  renderBookDate();
 }
 
 async function loadMatrix() {
@@ -155,27 +168,218 @@ function renderMatrix(data) {
   $('matrix-hint').textContent = s.onSale
     ? `${data.date}｜${s.bookable}/${s.cells} 格可订 · 点击可订格快速填入抢场`
     : `${data.date}｜还没开售`;
+
+  const courts = data.rows.map((r) => r.court);
+  if (courts.length) {
+    state.availableCourts = courts;
+    renderCourtPicker();
+  }
 }
 
-/** 点击矩阵可订格，快速把该时段与场地置顶填入右侧「抢场」表单 */
+/** 切换订场模式：立即抢场 / 定时抢场 */
+function setBookMode(mode) {
+  state.mode = mode === 'schedule' ? 'schedule' : 'now';
+  $('book-panel').dataset.mode = state.mode;
+  document.querySelectorAll('[data-mode-set]').forEach((btn) => {
+    btn.setAttribute('aria-selected', String(btn.dataset.modeSet === state.mode));
+  });
+  setCourtPopover(false);
+}
+
+/** 分段按钮：每个窗口要几块场 */
+function setCourtsNeeded(n) {
+  const val = Math.min(4, Math.max(1, Number(n) || 2));
+  state.courtsNeeded = val;
+  document.querySelectorAll('#needed-seg [data-needed]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(Number(btn.dataset.needed) === val));
+  });
+}
+
+/** 窗口时间防倒挂：开始 >= 结束时自动顺延/回退 2 小时 */
+function syncWindowBounds(changed) {
+  const fromEl = $('from');
+  const toEl = $('to');
+  const fromH = Number(fromEl.value.slice(0, 2));
+  const toH = Number(toEl.value.slice(0, 2));
+  if (toH > fromH) return;
+  if (changed === 'from') {
+    toEl.value = `${String(Math.min(23, fromH + 2)).padStart(2, '0')}:00`;
+  } else {
+    fromEl.value = `${String(Math.max(8, toH - 2)).padStart(2, '0')}:00`;
+  }
+}
+
+function parseCourtKey(name) {
+  const m = String(name).match(/^([A-Za-z]+)(\d+)$/);
+  return m ? { group: m[1].toUpperCase(), num: Number(m[2]) } : { group: '其他', num: Number.MAX_SAFE_INTEGER };
+}
+
+function setCourtPopover(open) {
+  state.courtPopoverOpen = Boolean(open);
+  $('court-picker').classList.toggle('open', state.courtPopoverOpen);
+  $('court-popover').hidden = !state.courtPopoverOpen;
+  $('court-trigger').setAttribute('aria-expanded', String(state.courtPopoverOpen));
+}
+
+function setSelectedCourts(courts) {
+  state.selectedCourts = [...new Set(courts.map((c) => String(c).trim()).filter(Boolean))];
+  renderCourtPicker();
+}
+
+function toggleCourt(court) {
+  if (state.selectedCourts.includes(court)) {
+    setSelectedCourts(state.selectedCourts.filter((c) => c !== court));
+  } else {
+    setSelectedCourts([...state.selectedCourts, court]);
+  }
+}
+
+function moveCourt(fromCourt, toCourt) {
+  if (!fromCourt || !toCourt || fromCourt === toCourt) return;
+  const list = [...state.selectedCourts];
+  const fromIdx = list.indexOf(fromCourt);
+  const toIdx = list.indexOf(toCourt);
+  if (fromIdx < 0 || toIdx < 0) return;
+  list.splice(fromIdx, 1);
+  list.splice(toIdx, 0, fromCourt);
+  setSelectedCourts(list);
+}
+
+/** 渲染场地优先级有序标签与分组下拉选择面板 */
+function renderCourtPicker() {
+  const chipsEl = $('court-chips');
+  if (!chipsEl) return;
+
+  if (!state.selectedCourts.length) {
+    chipsEl.innerHTML = '<span class="c-placeholder">点击按顺位选择场地…</span>';
+  } else {
+    chipsEl.innerHTML = state.selectedCourts
+      .map(
+        (c, idx) =>
+          `<span class="c-chip" draggable="true" data-court="${c}"><b class="c-rank">${idx + 1}</b>${c}<button type="button" class="c-del" data-del="${c}" aria-label="移除 ${c}">×</button></span>`,
+      )
+      .join('');
+    chipsEl.querySelectorAll('.c-del').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        toggleCourt(btn.dataset.del);
+      };
+    });
+    chipsEl.querySelectorAll('.c-chip').forEach((chip) => {
+      chip.ondragstart = (e) => {
+        state.dragCourt = chip.dataset.court;
+        chip.classList.add('dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', chip.dataset.court);
+      };
+      chip.ondragover = (e) => {
+        e.preventDefault();
+        if (state.dragCourt && state.dragCourt !== chip.dataset.court) {
+          chip.classList.add('drag-over');
+        }
+      };
+      chip.ondragleave = () => chip.classList.remove('drag-over');
+      chip.ondrop = (e) => {
+        e.preventDefault();
+        chip.classList.remove('drag-over');
+        moveCourt(state.dragCourt, chip.dataset.court);
+      };
+      chip.ondragend = () => {
+        state.dragCourt = null;
+        chip.classList.remove('dragging');
+      };
+    });
+  }
+
+  const groupsEl = $('court-groups');
+  const pool = [...new Set([...state.availableCourts, ...state.selectedCourts])];
+  const byGroup = new Map();
+  for (const name of pool) {
+    const { group } = parseCourtKey(name);
+    if (!byGroup.has(group)) byGroup.set(group, []);
+    byGroup.get(group).push(name);
+  }
+  const groupOrder = [...byGroup.keys()].sort((a, b) => {
+    const pref = { A: 1, B: 2, V: 3 };
+    return (pref[a] ?? 9) - (pref[b] ?? 9) || a.localeCompare(b);
+  });
+
+  if (!groupOrder.length) {
+    groupsEl.innerHTML = '<div class="hint">场次矩阵加载后自动列出全部场地</div>';
+    return;
+  }
+
+  groupsEl.innerHTML = groupOrder
+    .map((group) => {
+      const items = byGroup
+        .get(group)
+        .sort((a, b) => parseCourtKey(a).num - parseCourtKey(b).num || a.localeCompare(b));
+      const buttons = items
+        .map((c) => {
+          const rank = state.selectedCourts.indexOf(c) + 1;
+          return `<button type="button" class="court-opt${rank ? ' selected' : ''}" data-opt="${c}">${
+            rank ? `<b class="c-rank">${rank}</b>` : ''
+          }${c}</button>`;
+        })
+        .join('');
+      return `<div><div class="court-group-title">${group === '其他' ? group : `${group} 区`}</div><div class="court-grid">${buttons}</div></div>`;
+    })
+    .join('');
+
+  groupsEl.querySelectorAll('[data-opt]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      toggleCourt(btn.dataset.opt);
+    };
+  });
+}
+
+/** 点击矩阵可订格，快速把该时段与场地置顶填入右侧「订场」表单 */
 function pickCellIntoForm(court, cell) {
   const fromEl = $('from');
   const toEl = $('to');
   if ([...fromEl.options].some((o) => o.value === cell.startTime)) fromEl.value = cell.startTime;
   if ([...toEl.options].some((o) => o.value === cell.endTime)) toEl.value = cell.endTime;
-  const existing = $('courts').value.split(',').map((c) => c.trim()).filter(Boolean);
-  $('courts').value = [court, ...existing.filter((c) => c !== court)].join(',');
-  toast(`已填入抢场：${court} ${cell.startTime}-${cell.endTime}`);
+  setSelectedCourts([court, ...state.selectedCourts.filter((c) => c !== court)]);
+  toast(`已填入：${court} ${cell.startTime}-${cell.endTime}`);
 }
 
 function formPayload() {
   return {
     date: state.date,
     window: [$('from').value, $('to').value],
-    courts: $('courts').value.split(',').map((c) => c.trim()).filter(Boolean),
-    courtsNeeded: Number($('needed').value),
+    courts: [...state.selectedCourts],
+    courtsNeeded: state.courtsNeeded,
     mobile: $('mobile').value.trim(),
   };
+}
+
+/** 保存当前常用参数为默认配置（写入 data/config.json） */
+async function saveDefaults() {
+  if (!state.selectedCourts.length) return toast('请至少选 1 块场地');
+  const mobile = $('mobile').value.trim();
+  if (mobile && !/^1[3-9]\d{9}$/.test(mobile)) return toast('手机号格式不对');
+  const mainWin = [$('from').value, $('to').value];
+  const restWins = (state.config?.plan?.windows || [])
+    .slice(1)
+    .filter((w) => w[0] !== mainWin[0] || w[1] !== mainWin[1]);
+  try {
+    const res = await api('/api/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        contactMobile: mobile,
+        windows: [mainWin, ...restWins],
+        courts: [...state.selectedCourts],
+        courtsNeeded: state.courtsNeeded,
+        daysBefore: Number($('task-days').value),
+        time: `${$('task-at').value || '07:00'}:00`,
+      }),
+    });
+    state.config = res.config;
+    toast('已保存为默认配置');
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 function renderSelection(selection) {
@@ -188,11 +392,13 @@ function renderSelection(selection) {
 }
 
 async function onPreview() {
+  const payload = formPayload();
+  if (!payload.courts.length) return toast('请至少选 1 块场地');
   const box = $('result');
   box.className = 'result';
   box.textContent = '试算中…';
   try {
-    const data = await api('/api/preview', { method: 'POST', body: JSON.stringify(formPayload()) });
+    const data = await api('/api/preview', { method: 'POST', body: JSON.stringify(payload) });
     box.innerHTML = renderSelection(data.selection);
   } catch (error) {
     box.className = 'result err';
@@ -202,8 +408,9 @@ async function onPreview() {
 
 async function onBook() {
   const payload = formPayload();
+  if (!payload.courts.length) return toast('请至少选 1 块场地');
   if (!/^1[3-9]\d{9}$/.test(payload.mobile)) return toast('手机号看起来不对');
-  if (!confirm(`按 ${payload.window.join('-')} 建单？\n建好是未支付状态，15 分钟内不付会自动取消。`)) return;
+  if (!confirm(`按 ${payload.date.slice(5)} ${weekday(payload.date)} ${payload.window.join('-')} 建单？\n建好是未支付状态，15 分钟内不付会自动取消。`)) return;
 
   const box = $('result');
   box.className = 'result';
@@ -345,8 +552,14 @@ function countdownText(task) {
 function renderTasks(data) {
   state.tasks = data.tasks;
   const box = $('tasks');
+  const clearBtn = $('tasks-clear-done');
+  const finished = data.tasks.filter((t) => t.status !== 'waiting' && t.status !== 'running');
+  if (clearBtn) {
+    clearBtn.hidden = finished.length === 0;
+    clearBtn.textContent = `清理已结束 (${finished.length})`;
+  }
   if (!data.tasks.length) {
-    box.innerHTML = '<div class="hint">还没有任务。填好日期和窗口，勾「到点自动建单」再挂。</div>';
+    box.innerHTML = '<div class="hint">还没有任务。切到「定时抢场」填好日期与开售时刻即可挂上。</div>';
     return;
   }
   box.innerHTML = data.tasks
@@ -418,10 +631,10 @@ async function loadTasks() {
 async function addTask() {
   const payload = {
     date: $('task-date').value,
-    window: [$('task-from').value, $('task-to').value],
-    courts: $('task-courts').value.split(',').map((c) => c.trim()).filter(Boolean),
-    courtsNeeded: Number($('task-needed').value),
-    mobile: $('task-mobile').value.trim(),
+    window: [$('from').value, $('to').value],
+    courts: [...state.selectedCourts],
+    courtsNeeded: state.courtsNeeded,
+    mobile: $('mobile').value.trim(),
     daysBefore: Number($('task-days').value),
     at: `${$('task-at').value}:00`,
     confirm: $('task-confirm').checked,
@@ -429,6 +642,7 @@ async function addTask() {
     maxPrice: Number($('task-max').value),
   };
   if (!payload.date) return toast('先选目标日期');
+  if (!payload.courts.length) return toast('请至少选 1 块场地');
   try {
     const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
     toast(
@@ -438,6 +652,20 @@ async function addTask() {
           : '任务已挂上，到点自动建单'
         : '任务已挂上，只探路',
     );
+    await loadTasks();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function clearFinishedTasks() {
+  const finished = (state.tasks || []).filter((t) => t.status !== 'waiting' && t.status !== 'running');
+  if (!finished.length) return;
+  try {
+    await Promise.all(
+      finished.map((t) => api('/api/task/remove', { method: 'POST', body: JSON.stringify({ id: t.id }) })),
+    );
+    toast(`已清理 ${finished.length} 条已结束任务`);
     await loadTasks();
   } catch (error) {
     toast(error.message);
@@ -661,20 +889,17 @@ async function refreshAll() {
 
     if (!state.initialized) {
       const plan = header.config.plan;
-      if (!$('courts').value) $('courts').value = plan.courts.join(',');
+      setSelectedCourts(plan.courts || []);
       if (!$('mobile').value) $('mobile').value = header.config.contactMobile || '';
       if (plan.windows[0]) {
         $('from').value = plan.windows[0][0];
         $('to').value = plan.windows[0][1];
       }
-      $('needed').value = plan.courtsNeeded;
+      setCourtsNeeded(plan.courtsNeeded);
 
       if (!$('task-date').value) {
         $('task-date').value = state.dates[state.dates.length - 1]?.date || header.today;
       }
-      if (!$('task-courts').value) $('task-courts').value = plan.courts.join(',');
-      if (!$('task-mobile').value) $('task-mobile').value = header.config.contactMobile || '';
-      $('task-needed').value = plan.courtsNeeded;
       $('task-days').value = header.config.release.daysBefore;
       $('task-at').value = header.config.release.time.slice(0, 5);
       $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
@@ -701,11 +926,44 @@ function fillHours(id, first, last, value) {
 }
 fillHours('from', 8, 22, '10:00');
 fillHours('to', 9, 23, '12:00');
-fillHours('task-from', 8, 22, '10:00');
-fillHours('task-to', 9, 23, '12:00');
+
+$('from').addEventListener('change', () => syncWindowBounds('from'));
+$('to').addEventListener('change', () => syncWindowBounds('to'));
+document.querySelectorAll('[data-mode-set]').forEach((btn) => {
+  btn.onclick = () => setBookMode(btn.dataset.modeSet);
+});
+document.querySelectorAll('#needed-seg [data-needed]').forEach((btn) => {
+  btn.onclick = () => setCourtsNeeded(btn.dataset.needed);
+});
+$('court-trigger').onclick = () => setCourtPopover(!state.courtPopoverOpen);
+$('court-trigger').onkeydown = (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    setCourtPopover(!state.courtPopoverOpen);
+  }
+};
+$('courts-reset').onclick = (e) => {
+  e.stopPropagation();
+  setSelectedCourts(state.config?.plan?.courts || []);
+  toast('已恢复默认场地顺位');
+};
+$('courts-clear').onclick = (e) => {
+  e.stopPropagation();
+  setSelectedCourts([]);
+};
+document.addEventListener('click', (e) => {
+  if (state.courtPopoverOpen && !$('court-picker').contains(e.target)) {
+    setCourtPopover(false);
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.courtPopoverOpen) setCourtPopover(false);
+});
 
 $('refresh').onclick = refreshAll;
 $('orders-refresh').onclick = () => loadOrders({ forceLive: true });
+$('save-defaults').onclick = saveDefaults;
+$('tasks-clear-done').onclick = clearFinishedTasks;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
 $('task-add').onclick = addTask;

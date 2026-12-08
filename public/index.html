@@ -61,8 +61,15 @@
       </main>
 
       <aside class="col-side">
-        <section class="panel">
-          <div class="panel-head"><h2>抢场</h2><span class="hint">试算只读，下单才会建单</span></div>
+        <section class="panel book-panel" data-mode="now" id="book-panel">
+          <div class="panel-head book-head">
+            <div class="mode-tabs" role="tablist" aria-label="订场模式">
+              <button type="button" class="mode-tab" data-mode-set="now" role="tab" aria-selected="true">立即抢场</button>
+              <button type="button" class="mode-tab" data-mode-set="schedule" role="tab" aria-selected="false">定时抢场</button>
+            </div>
+            <button type="button" id="save-defaults" class="small ghost" title="将当前窗口、场地顺位、块数、手机号和开售配置保存为默认值">存为默认</button>
+          </div>
+
           <div class="form">
             <label>窗口
               <span class="pair">
@@ -71,62 +78,86 @@
               </span>
             </label>
             <label>每个窗口要几块场
-              <input id="needed" type="number" min="1" max="6" value="2" />
+              <span class="seg" id="needed-seg" role="group" aria-label="每个窗口要几块场">
+                <button type="button" data-needed="1" aria-pressed="false">1</button>
+                <button type="button" data-needed="2" aria-pressed="true">2</button>
+                <button type="button" data-needed="3" aria-pressed="false">3</button>
+                <button type="button" data-needed="4" aria-pressed="false">4</button>
+              </span>
             </label>
-            <label>场地优先级
-              <input id="courts" type="text" placeholder="B7,B6,B5,A7" />
+
+            <div class="field field-full">
+              <span class="field-label">场地优先级 <span class="hint">按顺位选取，点击展开可按序点选或拖拽调序</span></span>
+              <div class="court-picker" id="court-picker">
+                <div class="court-trigger" id="court-trigger" tabindex="0" role="button" aria-expanded="false" aria-haspopup="listbox">
+                  <div class="court-chips" id="court-chips"></div>
+                  <span class="court-caret" aria-hidden="true">▾</span>
+                </div>
+                <div class="court-popover" id="court-popover" hidden>
+                  <div class="court-pop-head">
+                    <span class="hint">按点击顺序编号</span>
+                    <div class="court-pop-ops">
+                      <button type="button" class="small ghost" id="courts-reset">恢复默认</button>
+                      <button type="button" class="small ghost" id="courts-clear">清空</button>
+                    </div>
+                  </div>
+                  <div class="court-groups" id="court-groups"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="field now-only">
+              <span class="field-label">目标日期</span>
+              <div class="date-readonly" id="book-date-display">跟随左侧矩阵</div>
+            </div>
+            <label class="schedule-only">目标日期
+              <input id="task-date" type="date" />
             </label>
             <label>预留手机号
               <input id="mobile" type="tel" placeholder="13800138000" />
             </label>
-          </div>
-          <div class="actions">
-            <button id="preview" class="primary">试算</button>
-            <button id="book" class="danger">下单（建未支付单）</button>
-          </div>
-          <div id="result" class="result"></div>
-        </section>
 
-        <section class="panel">
-          <div class="panel-head"><h2>定时抢场</h2><span class="hint">由服务端到点执行，关掉页面也不影响</span></div>
-          <div class="form">
-            <label>目标日期
-              <input id="task-date" type="date" />
-            </label>
-            <label>窗口
-              <span class="pair">
-                <select id="task-from"></select>
-                <select id="task-to"></select>
-              </span>
-            </label>
-            <label>场地优先级
-              <input id="task-courts" type="text" placeholder="B7,B6,B5" />
-            </label>
-            <label>每个窗口要几块场
-              <input id="task-needed" type="number" min="1" max="6" value="2" />
-            </label>
-            <label>预留手机号
-              <input id="task-mobile" type="tel" />
-            </label>
-            <label>金额上限（元）
-              <input id="task-max" type="number" min="0" value="500" />
-            </label>
-            <label>提前几天开售
-              <input id="task-days" type="number" min="0" max="10" value="2" />
-            </label>
-            <label>开售时刻
-              <input id="task-at" type="time" value="07:00" />
-            </label>
-          </div>
-          <div class="hint task-release-preview" id="task-release-preview"></div>
-          <div class="actions">
-            <div class="check-group">
-              <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
-              <label class="check" title="跳过 3 项前置校验直接建单，并在开售前后 5 秒以 150ms 高频轮询；账户有券时不自动拦截">
-                <input id="task-fast" type="checkbox" /> 极速模式（跳过前置校验）
+            <div class="form-3 field-full schedule-only">
+              <label>金额上限（元）
+                <input id="task-max" type="number" min="0" value="500" />
+              </label>
+              <label>提前几天开售
+                <input id="task-days" type="number" min="0" max="10" value="2" />
+              </label>
+              <label>开售时刻
+                <input id="task-at" type="time" value="07:00" />
               </label>
             </div>
-            <button id="task-add" class="primary">挂任务</button>
+          </div>
+
+          <div class="now-only">
+            <div class="actions">
+              <button type="button" id="preview" class="primary">试算</button>
+              <button type="button" id="book" class="danger">下单（建未支付单）</button>
+              <span class="hint now-tip">试算只读，下单才会建单</span>
+            </div>
+            <div id="result" class="result"></div>
+          </div>
+
+          <div class="schedule-only">
+            <div class="hint task-release-preview" id="task-release-preview"></div>
+            <div class="actions">
+              <div class="check-group">
+                <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
+                <label class="check" title="跳过 3 项前置校验直接建单，并在开售前后 5 秒以 150ms 高频轮询；账户有券时不自动拦截">
+                  <input id="task-fast" type="checkbox" /> 极速模式（跳过前置校验）
+                </label>
+              </div>
+              <button type="button" id="task-add" class="primary">挂任务</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel tasks-panel">
+          <div class="panel-head">
+            <h2>定时任务</h2>
+            <span class="hint" id="tasks-hint">由服务端到点执行，关掉页面也不影响</span>
+            <button type="button" id="tasks-clear-done" class="small ghost" hidden>清理已结束</button>
           </div>
           <div id="tasks" class="tasks"></div>
         </section>
