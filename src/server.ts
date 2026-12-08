@@ -27,8 +27,8 @@ const PUBLIC_DIR = path.join(root, 'public');
 
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || 8790;
 /**
- * 登录态寿命没有测准：13:52 仍可用、13:57 起失效，但同一时段小程序跳回了登录页，
- * 分不清是自然到期还是人为退出。按 2 小时做一个保守估算，只用于"任务可能提前失效"的提醒。
+ * 登录态寿命没有测准（已观察到至少 5.5 小时，见 data/token-life*.log），这里的 2 小时只作页面展示用。
+ * 挂任务时不再按它预估过期并告警：定时抢场开售前 5 分钟会真实预检，捡漏遇失效会暂停等重新导入。
  */
 const TOKEN_ESTIMATE_MINUTES = 120;
 const HOST = '127.0.0.1';
@@ -311,8 +311,6 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
     if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
     const maxPrice = Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100);
-    const credentials = loadCredentials();
-    const warnings: string[] = [];
 
     // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
     if (body.mode === 'watch') {
@@ -322,18 +320,9 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) throw new Error('截止时刻格式应为 HH:mm');
       const until = epochOf(date, untilText, config.release.tzOffset);
       if (until <= Date.now()) throw new Error('截止时刻必须晚于当前时间');
-      if (credentials?.updatedAt) {
-        const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
-        if (expiresAt < until) {
-          warnings.push(
-            `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于捡漏截止；捡漏期间登录态预计会失效，失效时任务会暂停并通知你重新导入（npm run token），恢复后自动继续`,
-          );
-        }
-      }
       const task = scheduler.create({
         mode: 'watch',
         until,
-        warnings,
         date,
         plan,
         mobile,
@@ -350,17 +339,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const at = String(body.at ?? config.release.time);
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
-    if (credentials?.updatedAt) {
-      const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
-      if (expiresAt < releaseAt) {
-        warnings.push(
-          `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于开售时间；请在开售前 ${TOKEN_ESTIMATE_MINUTES / 60} 小时内重新抓 token（npm run token），已挂的任务开抢时会用上新登录态，开售前 5 分钟还会预检并提醒`,
-        );
-      }
-    }
-
     const task = scheduler.create({
-      warnings,
       date,
       plan,
       mobile,
