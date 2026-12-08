@@ -16,7 +16,8 @@ import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
 import { fetchMatrix, placeOrder } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, select, type Plan, type Selection } from './select.ts';
-import { credentialsFromHar, exportProxymanHar } from './token.ts';
+import { formatProxyState, restoreProxyState, switchToProxyman } from './proxy.ts';
+import { credentialsFromHar, exportProxymanHar, harLatestRequestTime } from './token.ts';
 import {
   addDays,
   beep,
@@ -40,6 +41,7 @@ const USAGE = `badminton-api — 乐动力订场客户端
   npm run doctor                     体检：配置、登录态、场馆、最近 7 天
   npm run token                      从 Proxyman 导最近一条 h5api 请求，刷新登录态
   npm run token -- --from-har a.har  用自己导出的 HAR
+  npm run token -- --proxy           自动切系统代理到 Proxyman，抓到新请求后还原
   npm run matrix -- --date 2026-12-19 [--json]
   npm run book -- --date 2026-12-19 [--confirm] [--now] ...
   npm run order -- --id <orderId>
@@ -202,23 +204,64 @@ async function cmdDoctor(): Promise<void> {
 
 // ---------------------------------------------------------------- token
 
+async function captureWithProxy(args: Args): Promise<Credentials> {
+  const timeoutMs = flagNumber(args, 'timeout', 120) * 1000;
+  const switched = await switchToProxyman();
+  log(`系统代理已切到 Proxyman（端口 ${switched.port}）`);
+  log(`请在 ${Math.round(timeoutMs / 1000)} 秒内把小程序切个页面（旧的长连接不会走新代理）`);
+
+  const onExit = () => {
+    restoreProxyState(switched.previous);
+    process.exit(130);
+  };
+  process.once('SIGINT', onExit);
+
+  try {
+    const since = new Date().toISOString();
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const file = exportProxymanHar();
+      const latest = harLatestRequestTime(file);
+      if (latest && latest > since) {
+        const credentials = credentialsFromHar(file);
+        fs.unlinkSync(file);
+        return credentials;
+      }
+      fs.unlinkSync(file);
+      process.stdout.write('.');
+    }
+    throw new Error(
+      `${Math.round(timeoutMs / 1000)} 秒内没抓到新请求。确认微信里小程序能打开，并切换一下页面再试。`,
+    );
+  } finally {
+    process.removeListener('SIGINT', onExit);
+    restoreProxyState(switched.previous);
+    log(`系统代理已还原：${formatProxyState(switched.previous)}`);
+  }
+}
+
 async function cmdToken(args: Args): Promise<void> {
   const given = flagString(args, 'from-har');
-  let har = given;
-  if (!har) {
-    log('从 Proxyman 导出 h5api 请求…');
-    har = exportProxymanHar();
-  }
-
   let credentials: Credentials;
-  try {
-    credentials = credentialsFromHar(har);
-  } finally {
-    if (!given) {
-      try {
-        fs.unlinkSync(har);
-      } catch {
-        /* ignore */
+
+  if (args.flags.get('proxy')) {
+    credentials = await captureWithProxy(args);
+  } else {
+    let har = given;
+    if (!har) {
+      log('从 Proxyman 导出 h5api 请求…');
+      har = exportProxymanHar();
+    }
+    try {
+      credentials = credentialsFromHar(har);
+    } finally {
+      if (!given) {
+        try {
+          fs.unlinkSync(har);
+        } catch {
+          /* ignore */
+        }
       }
     }
   }

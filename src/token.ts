@@ -25,6 +25,17 @@ export function exportProxymanHar(domain = HOST): string {
   return out;
 }
 
+/** HAR 里最新一条 h5api 请求的时间（ISO），用来判断这次导出有没有新鲜请求 */
+export function harLatestRequestTime(file: string): string | null {
+  const har = JSON.parse(fs.readFileSync(file, 'utf8')) as { log?: { entries?: HarEntry[] } };
+  const times = (har?.log?.entries ?? [])
+    .filter((e) => (e.request?.url ?? '').includes(`${HOST}/h5/`))
+    .map((e) => e.startedDateTime ?? '')
+    .filter(Boolean)
+    .sort();
+  return times.length ? times[times.length - 1] : null;
+}
+
 export function credentialsFromHar(file: string): Credentials {
   const har = JSON.parse(fs.readFileSync(file, 'utf8')) as { log?: { entries?: HarEntry[] } };
   const entries = har?.log?.entries ?? [];

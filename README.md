@@ -39,7 +39,15 @@ node src/cli.ts book --date 2026-12-19 --now        # 干跑，不下单
 ```bash
 # 微信里打开乐动力小程序随便点一下（Proxyman 要对 h5api.m.taobao.com 开 SSL 解密）
 node src/cli.ts token
+
+# 系统代理没指向 Proxyman（比如停在 Clash 的 7890）时，用 --proxy 一条命令搞定：
+# 切到 9090 → 等你在小程序里切个页面 → 抓到请求 → 导入 → 自动还原成原来的代理
+node src/cli.ts token --proxy
 ```
+
+`--proxy` 会在 `finally` 里还原 HTTP/HTTPS/SOCKS 三项并打印还原结果，Ctrl-C 也会先还原再退出；
+12 秒没抓到就报错退出（可用 `--timeout 180` 放宽）。注意：小程序已有的长连接不会走新代理，
+切完页面才有效。
 
 也支持自己导出的 HAR：`node src/cli.ts token --from-har ~/Downloads/xxx.har`。
 
