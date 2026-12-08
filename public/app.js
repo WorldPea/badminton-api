@@ -47,9 +47,17 @@ function renderHeader() {
     badge.textContent = '无登录态';
     badge.className = 'badge warn';
   } else {
-    const age = credentials.ageMinutes ?? 0;
-    badge.textContent = `登录态 ${age < 120 ? `${age} 分钟前` : `${Math.floor(age / 60)} 小时前`}`;
-    badge.className = age > 60 * 12 ? 'badge warn' : 'badge ok';
+    const left = credentials.minutesLeft;
+    if (left === null || left === undefined) {
+      badge.textContent = '登录态';
+      badge.className = 'badge';
+    } else if (left <= 0) {
+      badge.textContent = '登录态已过期 · 重新抓';
+      badge.className = 'badge warn';
+    } else {
+      badge.textContent = `登录态剩 ${left} 分钟${left <= 15 ? ' · 快去刷新' : ''}`;
+      badge.className = left <= 15 ? 'badge warn' : 'badge ok';
+    }
   }
   $('watch').textContent = (watch || []).join('\n') || '还没有探测记录';
 }

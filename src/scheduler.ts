@@ -50,6 +50,7 @@ export type TaskInput = {
   maxPrice: number;
   timeoutMs?: number;
   intervalMs?: number;
+  warnings?: string[];
 };
 
 export class Scheduler {
@@ -90,6 +91,7 @@ export class Scheduler {
     };
     this.tasks.set(task.id, task);
     this.note(task, `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${task.confirm ? '到点自动建单' : '只探路不下单'}`);
+    for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
     this.save();
     this.launch(task);
     return task;

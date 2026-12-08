@@ -26,6 +26,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
 
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || 8790;
+/** 实测：13:52 仍可用、13:57 失效；从抓包到失效 1h39m，从最早观察到失效 2h10m，按 2 小时估算 */
+const TOKEN_LIFETIME_MINUTES = 120;
 const HOST = '127.0.0.1';
 
 type Json = Record<string, unknown>;
@@ -128,13 +130,17 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       stadium,
       config,
       credentials: credentials
-        ? {
-            updatedAt: credentials.updatedAt,
-            source: credentials.source,
-            ageMinutes: credentials.updatedAt
-              ? Math.round((Date.now() - Date.parse(credentials.updatedAt)) / 60000)
-              : null,
-          }
+        ? (() => {
+            const refreshed = credentials.updatedAt ? Date.parse(credentials.updatedAt) : null;
+            const expiresAt = refreshed ? refreshed + TOKEN_LIFETIME_MINUTES * 60_000 : null;
+            return {
+              updatedAt: credentials.updatedAt,
+              source: credentials.source,
+              ageMinutes: refreshed ? Math.round((Date.now() - refreshed) / 60000) : null,
+              expiresAt,
+              minutesLeft: expiresAt ? Math.round((expiresAt - Date.now()) / 60000) : null,
+            };
+          })()
         : null,
       days: days.map((d) => ({
         date: dateFromMs(d.date, config.release.tzOffset),
@@ -287,7 +293,19 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const at = String(body.at ?? config.release.time);
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
+    const credentials = loadCredentials();
+    const warnings: string[] = [];
+    if (credentials?.updatedAt) {
+      const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_LIFETIME_MINUTES * 60_000;
+      if (expiresAt < releaseAt) {
+        warnings.push(
+          `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于开售时间；请在那之前重新抓 token 并重挂任务`,
+        );
+      }
+    }
+
     const task = scheduler.create({
+      warnings,
       date,
       plan,
       mobile,
