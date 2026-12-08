@@ -51,7 +51,7 @@ book 的可选项
   --window 10:00-12:00   时段窗口，可重复、按优先级（默认取 data/config.json）
   --courts B7,B6,B5      场地优先级
   --courts-needed 2      每个窗口要几块场
-  --days-before 2        提前几天开售（会员窗口用 7）
+  --days-before 2        提前几天开售（VIP 会员用 6）
   --at 07:00:00          开售时刻（北京时间）
   --now                  不等到开售，立刻试一次
   --timeout 120          开售后最多轮询多少秒
@@ -406,7 +406,7 @@ async function cmdBook(args: Args): Promise<void> {
     case 'cancelled':
       return;
     case 'not-on-sale':
-      fail(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，会员窗口通常是提前 7 天 07:00。`);
+      fail(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，VIP 会员是提前 6 天 07:00。`);
     case 'not-enough':
       notify('没抢到', `${date} ${plan.windows[0].join('-')} 没凑够 ${plan.courtsNeeded} 块场`);
       fail(`轮询 ${result.attempts} 次（${((Date.now() - startedAt) / 1000).toFixed(1)}s）没凑够 ${plan.courtsNeeded} 块场`);

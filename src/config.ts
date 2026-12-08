@@ -18,7 +18,7 @@ export type AppConfig = {
   contactMobile: string;
   plan: Plan;
   release: {
-    /** 提前几天开售：普通账户 2，会员窗口 7 */
+    /** 提前几天开售：普通账户 2，VIP 会员 6 */
     daysBefore: number;
     /** 开售时刻，北京时间 */
     time: string;
