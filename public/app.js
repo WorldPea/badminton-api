@@ -3,6 +3,9 @@ const state = {
   date: null,
   config: null,
   countdown: null,
+  initialized: false,
+  orderLive: new Map(),
+  ordersSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -21,7 +24,11 @@ async function api(path, options) {
     ...options,
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(body.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return body;
 }
 
@@ -59,7 +66,22 @@ function renderHeader() {
       badge.className = 'badge ok';
     }
   }
-  $('watch').textContent = (watch || []).join('\n') || '还没有探测记录';
+  const watchEl = $('watch');
+  const lines = watch || [];
+  if (!lines.length) {
+    watchEl.textContent = '还没有探测记录';
+  } else {
+    watchEl.textContent = '';
+    lines.forEach((line, idx) => {
+      if (idx > 0) watchEl.appendChild(document.createTextNode('\n'));
+      const span = document.createElement('span');
+      if (!/\bOK\b/.test(line) && /ERR|FAIL|EXPIRED|失效|失败/i.test(line)) {
+        span.className = 'watch-err';
+      }
+      span.textContent = line;
+      watchEl.appendChild(span);
+    });
+  }
 }
 
 function renderDates() {
@@ -114,7 +136,9 @@ function renderMatrix(data) {
       } else if (cell.bookable) {
         td.className = 'cell ok';
         td.dataset.tier = cell.price <= 6000 ? 1 : cell.price <= 9000 ? 2 : cell.price <= 13000 ? 3 : 4;
+        td.title = `${row.court} ${cell.startTime}-${cell.endTime} · 点击填入抢场`;
         td.textContent = cell.label;
+        td.onclick = () => pickCellIntoForm(row.court, cell);
       } else if (cell.onSale) {
         td.className = 'cell taken';
         td.textContent = cell.label;
@@ -129,8 +153,19 @@ function renderMatrix(data) {
 
   const s = data.summary;
   $('matrix-hint').textContent = s.onSale
-    ? `${data.date}｜${s.bookable}/${s.cells} 格可订`
+    ? `${data.date}｜${s.bookable}/${s.cells} 格可订 · 点击可订格快速填入抢场`
     : `${data.date}｜还没开售`;
+}
+
+/** 点击矩阵可订格，快速把该时段与场地置顶填入右侧「抢场」表单 */
+function pickCellIntoForm(court, cell) {
+  const fromEl = $('from');
+  const toEl = $('to');
+  if ([...fromEl.options].some((o) => o.value === cell.startTime)) fromEl.value = cell.startTime;
+  if ([...toEl.options].some((o) => o.value === cell.endTime)) toEl.value = cell.endTime;
+  const existing = $('courts').value.split(',').map((c) => c.trim()).filter(Boolean);
+  $('courts').value = [court, ...existing.filter((c) => c !== court)].join(',');
+  toast(`已填入抢场：${court} ${cell.startTime}-${cell.endTime}`);
 }
 
 function formPayload() {
@@ -179,12 +214,12 @@ async function onBook() {
     box.className = 'result ok';
     box.innerHTML = `<div class="order-card">
         <div>建单成功：<code>${order.orderId}</code></div>
-        <div>${money(order.price)}｜${order.status}｜子订单 ${order.subOrders.length} 张</div>
+        <div>${money(order.price)}｜${orderStatus(order.status).text}｜子订单 ${order.subOrders.length} 张</div>
         <div>请在 <b id="deadline">${data.cancelAtText}</b> 前到小程序支付（<span id="left"></span>）</div>
       </div>
       <div style="margin-top:10px"><button class="small danger" id="cancel-order">取消这张单</button></div>`;
     startCountdown(data.cancelAt);
-    $('cancel-order').onclick = () => cancelOrder(order.orderId);
+    $('cancel-order').onclick = () => refundOrder(order.orderId);
     loadOrders();
   } catch (error) {
     box.className = 'result err';
@@ -204,24 +239,82 @@ function startCountdown(epoch) {
   state.countdown = setInterval(tick, 1000);
 }
 
-async function cancelOrder(orderId) {
-  if (!confirm(`取消订单 ${orderId}？已支付的话会走原路退款。`)) return;
-  try {
-    const data = await api('/api/cancel', { method: 'POST', body: JSON.stringify({ orderId }) });
-    toast(data.message);
-    loadOrders();
-  } catch (error) {
-    toast(error.message);
+/** 已见过的订单状态；没见过的原样显示代码，不去猜 */
+const ORDER_STATUS = {
+  UNPAID: { text: '待支付', tone: 'warn' },
+  PAID: { text: '已支付', tone: 'ok' },
+  CLOSED: { text: '已关闭', tone: 'muted' },
+};
+const REFUND_STATUS = { PROCESSING: '退款中', FULLY: '全额' };
+const ORDER_VIA = { web: '网页', scheduler: '定时任务', cli: '命令行' };
+
+function orderStatus(code) {
+  return ORDER_STATUS[code] ?? { text: code || '未知', tone: 'muted' };
+}
+
+/** 实时状态：已支付但已全额退款的，按「已退款」显示 */
+function liveStatus(o) {
+  if (o.status === 'PAID' && o.refundStatus === 'FULLY') return { text: '已退款', tone: 'muted' };
+  return orderStatus(o.status);
+}
+
+/** 终态订单：关闭或全额退完后状态不会再变化，页面内可缓存避免重复打接口 */
+function isTerminalOrder(o) {
+  return o.status === 'CLOSED' || (o.status === 'PAID' && o.refundStatus === 'FULLY');
+}
+
+/** 按实时状态决定操作按钮文案与可用态 */
+function actionForOrder(o) {
+  if (!o) return { text: '退款', danger: true, disabled: false, title: '查询实时状态并处理退款或取消' };
+  if (o.status === 'UNPAID') {
+    return { text: '取消', danger: true, disabled: false, title: '取消未支付订单并释放场次' };
   }
+  if (o.status === 'PAID' && o.refundStatus !== 'FULLY') {
+    return { text: '退款', danger: true, disabled: false, title: '查看可退金额并申请原路退款' };
+  }
+  if (isTerminalOrder(o)) {
+    return {
+      text: '退款',
+      danger: false,
+      disabled: true,
+      title: o.status === 'CLOSED' ? '订单已关闭' : '已全额退款',
+    };
+  }
+  return { text: '退款', danger: true, disabled: false, title: '查询实时状态并尝试退款' };
+}
+
+/** 本地时间 12-08 15:01 */
+function shortTime(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 查单结果里值得一说的：实付、退款、支付截止 */
+function orderDetail(o) {
+  const parts = [];
+  if (o.payment) parts.push(`实付 ${money(o.payment)}`);
+  if (o.refund || (o.refundStatus && o.refundStatus !== 'NONE')) {
+    const refundText = REFUND_STATUS[o.refundStatus] ?? o.refundStatus;
+    parts.push(`退款 ${money(o.refund)}${refundText ? `（${refundText}）` : ''}`);
+  }
+  if (o.status === 'UNPAID' && o.orderCancelTime > Date.now()) {
+    parts.push(`${shortTime(o.orderCancelTime).slice(6)} 前支付`);
+  }
+  return parts;
+}
+
+async function fetchOrderLive(orderId) {
+  const data = await api(`/api/order?id=${encodeURIComponent(orderId)}`);
+  return data.order;
 }
 
 async function queryOrder(orderId) {
   try {
-    const data = await api(`/api/order?id=${encodeURIComponent(orderId)}`);
-    const o = data.order;
-    toast(`${o.orderId.slice(-6)}：${o.status}｜付 ${money(o.payment)}｜退 ${money(o.refund)} (${o.refundStatus})`);
+    return await fetchOrderLive(orderId);
   } catch (error) {
     toast(error.message);
+    return null;
   }
 }
 
@@ -300,7 +393,10 @@ function renderTasks(data) {
     };
   });
   box.querySelectorAll('[data-order]').forEach((btn) => {
-    btn.onclick = () => queryOrder(btn.dataset.order);
+    btn.onclick = async () => {
+      const o = await queryOrder(btn.dataset.order);
+      if (o) toast(`${o.orderId.slice(-6)}：${[liveStatus(o).text, ...orderDetail(o)].join('｜')}`);
+    };
   });
 }
 
@@ -341,25 +437,207 @@ async function addTask() {
   }
 }
 
-async function loadOrders() {
+/** 把实时查到的状态写回订单行，并同步该行操作按钮状态 */
+function showLiveStatus(o, fetchedAt = Date.now()) {
+  state.orderLive.set(o.orderId, { order: o, fetchedAt });
+  const el = document.querySelector(`[data-status="${o.orderId}"]`);
+  if (el) {
+    const st = liveStatus(o);
+    const items = [...orderDetail(o), `${shortTime(fetchedAt).slice(6)} 同步`];
+    el.innerHTML = `<span class="chip ${st.tone}">${st.text}</span><span class="o-detail">${items
+      .map((t) => `<span class="o-detail-item">${t}</span>`)
+      .join('')}</span>`;
+  }
+  const refundBtn = document.querySelector(`button[data-refund="${o.orderId}"]`);
+  if (refundBtn) {
+    const act = actionForOrder(o);
+    refundBtn.textContent = act.text;
+    refundBtn.disabled = act.disabled;
+    refundBtn.title = act.title;
+    refundBtn.className = act.danger ? 'small danger' : 'small';
+  }
+}
+
+/** 同步失败时回退到建单时刻状态（虚线框），避免误导为当前状态 */
+function showFallbackStatus(o, reason) {
+  const el = document.querySelector(`[data-status="${o.orderId}"]`);
+  if (!el) return;
+  const note = reason ? `<span class="o-detail"><span class="o-detail-item">${reason}</span></span>` : '';
+  el.innerHTML = `<span class="chip stale">建单时：${orderStatus(o.status).text}</span>${note}`;
+}
+
+/** 退款：先查实时状态和可退金额，确认后才提交；未支付的单改为取消 */
+async function refundOrder(orderId) {
+  let preview;
+  try {
+    preview = await api(`/api/refund/preview?id=${encodeURIComponent(orderId)}`);
+  } catch (error) {
+    return toast(error.message);
+  }
+  const { order, items } = preview;
+  showLiveStatus(order);
+
+  let question;
+  if (order.status === 'UNPAID') {
+    question = `这张单还没支付，不用退款。\n要取消它并释放场次吗？\n\n订单 ${orderId}`;
+  } else if (order.status === 'PAID') {
+    const refundable = items.filter((i) => i.refundStatus === 'NONE');
+    if (!refundable.length) return toast('没有可退的子订单（可能已在退款中或已退完）');
+    const total = refundable.reduce((sum, i) => sum + i.refundMoney, 0);
+    const lines = refundable.map(
+      (i) => `  ${i.courtName ?? ''} ${i.startLocalDate ?? ''} ${i.startTime ?? ''}-${i.endTime ?? ''}  可退 ${money(i.refundMoney)}`,
+    );
+    question = `申请退款 ${money(total)}，原路退回（实付 ${money(order.payment)}）：\n${lines.join('\n')}\n\n订单 ${orderId}\n提交后不能撤回。`;
+  } else {
+    return toast(`订单${orderStatus(order.status).text}，不能退款`);
+  }
+  if (!confirm(question)) return;
+
+  try {
+    const data = await api('/api/cancel', { method: 'POST', body: JSON.stringify({ orderId }) });
+    toast(data.message);
+  } catch (error) {
+    return toast(error.message);
+  }
+  const fresh = await queryOrder(orderId);
+  if (fresh) showLiveStatus(fresh);
+}
+
+async function loadOrders({ forceLive = false } = {}) {
+  const seq = ++state.ordersSeq;
   const data = await api('/api/orders');
+  if (seq !== state.ordersSeq) return;
   const box = $('orders');
+  const hint = $('orders-hint');
   if (!data.length) {
     box.textContent = '还没有通过脚本下过的单';
+    if (hint) hint.textContent = 'data/orders.jsonl';
     return;
   }
   box.innerHTML = data
-    .map(
-      (o) => `<div class="order-row">
-        <span>${o.date} ${(o.window || []).join('-')} ${(o.courts || []).join('/')}</span>
-        <span class="dim">${money(o.price)}｜建单时 ${o.status}｜<code>${o.orderId}</code>
-          <button class="small" data-id="${o.orderId}">查状态</button></span>
-      </div>`,
-    )
+    .map((o) => {
+      const via = ORDER_VIA[o.via];
+      const slotText = `${o.date.slice(5)} ${weekday(o.date)} ${(o.window || []).join('-')} · ${(o.courts || []).join('/')}`;
+      return `<div class="order-row">
+        <span class="o-slot"><span class="o-slot-main" title="${slotText}">${slotText}</span><code title="${o.orderId}">${o.orderId}</code></span>
+        <span class="o-created">${o.at ? `建单 ${shortTime(Date.parse(o.at))}` : ''}${via ? ` · ${via}` : ''}</span>
+        <span class="o-price">${money(o.price)}</span>
+        <span class="o-status" data-status="${o.orderId}"><span class="chip loading">同步中…</span></span>
+        <span class="o-actions"><button class="small" data-id="${o.orderId}">刷新</button><button class="small danger" data-refund="${o.orderId}">退款</button></span>
+      </div>`;
+    })
     .join('');
+
   box.querySelectorAll('button[data-id]').forEach((btn) => {
-    btn.onclick = () => queryOrder(btn.dataset.id);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const o = await queryOrder(btn.dataset.id);
+      btn.disabled = false;
+      if (o) showLiveStatus(o);
+    };
   });
+  box.querySelectorAll('button[data-refund]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await refundOrder(btn.dataset.refund);
+      } finally {
+        const cached = state.orderLive.get(btn.dataset.refund);
+        if (cached) {
+          btn.disabled = actionForOrder(cached.order).disabled;
+        } else {
+          btn.disabled = false;
+        }
+      }
+    };
+  });
+
+  // 终态缓存直接回填，其余订单并发拉取实时状态直接展示在列表中
+  const pending = [];
+  for (const o of data) {
+    const cached = !forceLive ? state.orderLive.get(o.orderId) : null;
+    if (cached && isTerminalOrder(cached.order)) {
+      showLiveStatus(cached.order, cached.fetchedAt);
+    } else {
+      pending.push(o);
+    }
+  }
+
+  if (!pending.length) {
+    if (hint) hint.textContent = `共 ${data.length} 笔 · 已同步实时状态`;
+    return;
+  }
+
+  let done = 0;
+  let failed = 0;
+  let authFailed = false;
+  if (hint) hint.textContent = `同步实时状态 0/${pending.length}…`;
+
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, pending.length) }, async () => {
+    while (cursor < pending.length) {
+      if (seq !== state.ordersSeq) return;
+      const item = pending[cursor++];
+      if (authFailed) {
+        showFallbackStatus(item, '');
+        continue;
+      }
+      try {
+        const live = await fetchOrderLive(item.orderId);
+        if (seq !== state.ordersSeq) return;
+        showLiveStatus(live);
+      } catch (error) {
+        if (seq !== state.ordersSeq) return;
+        failed++;
+        if (error.status === 401) {
+          authFailed = true;
+          showFallbackStatus(item, '');
+        } else {
+          showFallbackStatus(item, '查询失败');
+        }
+      }
+      done++;
+      if (hint && seq === state.ordersSeq) {
+        hint.textContent = authFailed
+          ? '登录态已失效，暂显示建单时状态'
+          : `同步实时状态 ${done}/${pending.length}…`;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (seq !== state.ordersSeq || !hint) return;
+  if (authFailed) {
+    hint.textContent = '登录态已失效，暂显示建单时状态';
+  } else if (failed) {
+    hint.textContent = `共 ${data.length} 笔 · ${failed} 笔同步失败`;
+  } else {
+    hint.textContent = `共 ${data.length} 笔 · 已同步实时状态`;
+  }
+}
+
+/** 预览「定时抢场」实际对应的开售时刻，避免算错提前天数 */
+function updateTaskReleasePreview() {
+  const el = $('task-release-preview');
+  if (!el) return;
+  const dateStr = $('task-date').value;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    el.textContent = '';
+    return;
+  }
+  const days = Math.max(0, Number($('task-days').value) || 0);
+  const at = $('task-at').value || '07:00';
+  const target = new Date(`${dateStr}T00:00:00+08:00`);
+  const release = new Date(target.getTime() - days * 86_400_000);
+  const p = (n) => String(n).padStart(2, '0');
+  const releaseDate = `${release.getFullYear()}-${p(release.getMonth() + 1)}-${p(release.getDate())}`;
+  const releaseMs = Date.parse(`${releaseDate}T${at}:00+08:00`);
+  const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
+  if (Number.isFinite(releaseMs) && releaseMs <= Date.now()) {
+    el.textContent = `${prefix} · 开售时间 ${releaseDate.slice(5)} ${weekday(releaseDate)} ${at}（已开售，挂上即开抢）`;
+  } else {
+    el.textContent = `${prefix} · 将在 ${releaseDate.slice(5)} ${weekday(releaseDate)} ${at} 开售`;
+  }
 }
 
 async function refreshAll() {
@@ -374,31 +652,32 @@ async function refreshAll() {
       state.date = (canReserve[canReserve.length - 1] || state.dates[0]).date;
     }
 
-    const plan = header.config.plan;
-    if (!$('courts').value) $('courts').value = plan.courts.join(',');
-    if (!$('mobile').value) $('mobile').value = header.config.contactMobile || '';
-    if (plan.windows[0]) {
-      $('from').value = plan.windows[0][0];
-      $('to').value = plan.windows[0][1];
-    }
-    $('needed').value = plan.courtsNeeded;
+    if (!state.initialized) {
+      const plan = header.config.plan;
+      if (!$('courts').value) $('courts').value = plan.courts.join(',');
+      if (!$('mobile').value) $('mobile').value = header.config.contactMobile || '';
+      if (plan.windows[0]) {
+        $('from').value = plan.windows[0][0];
+        $('to').value = plan.windows[0][1];
+      }
+      $('needed').value = plan.courtsNeeded;
 
-    const plan2 = header.config.plan;
-    if (!$('task-date').value) {
-      $('task-date').value = state.dates[state.dates.length - 1]?.date || header.today;
+      if (!$('task-date').value) {
+        $('task-date').value = state.dates[state.dates.length - 1]?.date || header.today;
+      }
+      if (!$('task-courts').value) $('task-courts').value = plan.courts.join(',');
+      if (!$('task-mobile').value) $('task-mobile').value = header.config.contactMobile || '';
+      $('task-needed').value = plan.courtsNeeded;
+      $('task-days').value = header.config.release.daysBefore;
+      $('task-at').value = header.config.release.time.slice(0, 5);
+      $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
+      state.initialized = true;
     }
-    if (!$('task-courts').value) $('task-courts').value = plan2.courts.join(',');
-    if (!$('task-mobile').value) $('task-mobile').value = header.config.contactMobile || '';
-    $('task-needed').value = plan2.courtsNeeded;
-    $('task-days').value = header.config.release.daysBefore;
-    $('task-at').value = header.config.release.time.slice(0, 5);
-    $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
+    updateTaskReleasePreview();
 
     renderHeader();
     renderDates();
-    await loadMatrix();
-    await loadOrders();
-    await loadTasks();
+    await Promise.all([loadMatrix(), loadOrders(), loadTasks()]);
   } catch (error) {
     $('stadium').textContent = '加载失败';
     $('stadium-meta').textContent = error.message;
@@ -419,9 +698,14 @@ fillHours('task-from', 8, 22, '10:00');
 fillHours('task-to', 9, 23, '12:00');
 
 $('refresh').onclick = refreshAll;
+$('orders-refresh').onclick = () => loadOrders({ forceLive: true });
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
 $('task-add').onclick = addTask;
+for (const id of ['task-date', 'task-days', 'task-at']) {
+  $(id).addEventListener('input', updateTaskReleasePreview);
+  $(id).addEventListener('change', updateTaskReleasePreview);
+}
 
 refreshAll();
 setInterval(tickTasks, 1000);

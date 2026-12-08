@@ -51,7 +51,11 @@
         </section>
 
         <section class="panel">
-          <div class="panel-head"><h2>最近订单</h2><span class="hint">data/orders.jsonl</span></div>
+          <div class="panel-head">
+            <h2>最近订单</h2>
+            <span class="hint" id="orders-hint">data/orders.jsonl</span>
+            <button id="orders-refresh" class="small ghost">刷新状态</button>
+          </div>
           <div id="orders" class="orders"></div>
         </section>
       </main>
@@ -114,6 +118,7 @@
               <input id="task-at" type="time" value="07:00" />
             </label>
           </div>
+          <div class="hint task-release-preview" id="task-release-preview"></div>
           <div class="actions">
             <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
             <button id="task-add" class="primary">挂任务</button>

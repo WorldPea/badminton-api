@@ -267,15 +267,26 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     return {
       action: 'refunded',
       message: results
-        .map((r) => `退款已受理 ${r.refundId}：${money(r.amount)} ${r.status}`)
+        .map((r) => `退款已受理 ${r.refundId}：${money(r.amount)}${r.status === 'PROCESSING' ? '，处理中' : ` ${r.status}`}`)
         .join('；'),
       refunds: results,
     };
   },
 
+  /** 只读：退款前给页面看实时状态和每个子订单能退多少，不发起退款 */
+  'GET /api/refund/preview': async (_body, url) => {
+    const { api } = client();
+    const id = url.searchParams.get('id') ?? '';
+    if (!id) throw new Error('缺 orderId');
+    const { order } = await api.orderById(id);
+    const items = order.status === 'PAID' ? await api.refundMoneyByBooking(id) : [];
+    return { order, items };
+  },
+
   'GET /api/order': async (_body, url) => {
     const { api } = client();
     const id = url.searchParams.get('id') ?? '';
+    if (!id) throw new Error('缺 orderId');
     return api.orderById(id);
   },
 

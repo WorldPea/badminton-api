@@ -413,6 +413,7 @@ async function cmdBook(args: Args): Promise<void> {
         window: selection.window,
         courts: selection.plans.map((p) => p.court),
         reserveIds: placed.payload.reserveIds,
+        via: 'cli',
       });
       console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
       console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
