@@ -626,7 +626,7 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
   border-radius: var(--radius-s);
   padding: 6px 8px;
 }
-.task-logs { max-height: 110px; overflow: auto; }
+.task-logs { max-height: 110px; overflow: auto; white-space: pre; }
 .watch-err { color: var(--danger); }
 .task-actions { display: flex; gap: 6px; }
 .task-actions:empty { display: none; }

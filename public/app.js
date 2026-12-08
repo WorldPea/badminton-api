@@ -619,7 +619,8 @@ function renderTasks(data) {
     .map((task) => {
       const watch = task.mode === 'watch';
       const window = (task.plan.windows[0] || []).join('-');
-      const courtsText = task.plan.courts.slice(0, task.plan.courtsNeeded).join('/');
+      // 完整优先级：备选场地也要看得到，块数单独写在后面
+      const courtsText = task.plan.courts.join(' › ');
       const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
       const actions = [];
       if (task.status === 'waiting' || task.status === 'running') {
