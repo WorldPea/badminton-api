@@ -25,11 +25,22 @@ export function exportProxymanHar(domain = HOST): string {
   return out;
 }
 
-/** HAR 里最新一条 h5api 请求的时间（ISO），用来判断这次导出有没有新鲜请求 */
+/**
+ * 带登录态的乐动力请求：同一个 h5api 域名上还有别的应用（如 mtop.sports.smartsports.*），
+ * 它们不带 x-centre-token，不能拿来取凭证，也不能算作「抓到新请求」
+ */
+function loginRequests(entries: HarEntry[]): HarEntry[] {
+  return entries.filter(
+    (e) =>
+      (e.request?.url ?? '').includes(`${HOST}/h5/`) &&
+      (e.request?.headers ?? []).some((h) => h.name.toLowerCase() === 'x-centre-token' && h.value),
+  );
+}
+
+/** HAR 里最新一条带登录态的 h5api 请求的时间（ISO），用来判断这次导出有没有新鲜请求 */
 export function harLatestRequestTime(file: string): string | null {
   const har = JSON.parse(fs.readFileSync(file, 'utf8')) as { log?: { entries?: HarEntry[] } };
-  const times = (har?.log?.entries ?? [])
-    .filter((e) => (e.request?.url ?? '').includes(`${HOST}/h5/`))
+  const times = loginRequests(har?.log?.entries ?? [])
     .map((e) => e.startedDateTime ?? '')
     .filter(Boolean)
     .sort();
@@ -38,11 +49,10 @@ export function harLatestRequestTime(file: string): string | null {
 
 export function credentialsFromHar(file: string): Credentials {
   const har = JSON.parse(fs.readFileSync(file, 'utf8')) as { log?: { entries?: HarEntry[] } };
-  const entries = har?.log?.entries ?? [];
-  const hits = entries.filter((e) => (e.request?.url ?? '').includes(`${HOST}/h5/`));
+  const hits = loginRequests(har?.log?.entries ?? []);
   if (!hits.length) {
     throw new Error(
-      `HAR 里没有 ${HOST} 的请求。先在微信里打开乐动力小程序随便点一下（保证 Proxyman 已对 ${HOST} 开 SSL 解密），再导出。`,
+      `HAR 里没有 ${HOST} 带 x-centre-token 的请求。先在微信里打开乐动力小程序随便点一下（保证 Proxyman 已对 ${HOST} 开 SSL 解密），再导出。`,
     );
   }
 
