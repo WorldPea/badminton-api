@@ -70,11 +70,21 @@ export function restoreProxyState(state: ProxyState): void {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export type ProxySwitch = { previous: ProxyState; port: number };
+export type ProxySwitch = { previous: ProxyState; port: number; already: boolean };
 
-/** 切到 Proxyman，等它真正生效（Proxyman 是异步改的） */
+/** Proxyman 默认监听端口 */
+const PROXYMAN_PORT = 9090;
+
+function isProxyman(entry: ProxyEntry): boolean {
+  return entry.enabled && entry.port === PROXYMAN_PORT && /^(127\.0\.0\.1|localhost)$/.test(entry.server);
+}
+
+/** 切到 Proxyman，等它真正生效（Proxyman 是异步改的）；本来就指向 Proxyman 时什么都不做 */
 export async function switchToProxyman(timeoutMs = 5000): Promise<ProxySwitch> {
   const previous = readProxyState();
+  if (isProxyman(previous.web) && isProxyman(previous.secure)) {
+    return { previous, port: PROXYMAN_PORT, already: true };
+  }
   execFileSync('proxyman-cli', ['proxy', 'on'], { stdio: 'pipe' });
 
   const deadline = Date.now() + timeoutMs;
@@ -88,7 +98,7 @@ export async function switchToProxyman(timeoutMs = 5000): Promise<ProxySwitch> {
     restoreProxyState(previous);
     throw new Error('切到 Proxyman 失败（系统代理没变），已尝试还原');
   }
-  return { previous, port };
+  return { previous, port, already: false };
 }
 
 export function formatProxyState(state: ProxyState): string {

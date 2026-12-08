@@ -210,7 +210,7 @@ async function cmdDoctor(): Promise<void> {
 async function captureWithProxy(args: Args): Promise<Credentials> {
   const timeoutMs = flagNumber(args, 'timeout', 120) * 1000;
   const switched = await switchToProxyman();
-  log(`系统代理已切到 Proxyman（端口 ${switched.port}）`);
+  log(switched.already ? `系统代理本来就指向 Proxyman（端口 ${switched.port}），不用切` : `系统代理已切到 Proxyman（端口 ${switched.port}）`);
   log(`请在 ${Math.round(timeoutMs / 1000)} 秒内把小程序切个页面（旧的长连接不会走新代理）`);
 
   const onExit = () => {
