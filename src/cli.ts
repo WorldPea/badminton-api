@@ -13,6 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
+import { fetchMatrix, placeOrder } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, select, type Plan, type Selection } from './select.ts';
 import { credentialsFromHar, exportProxymanHar } from './token.ts';
@@ -236,19 +237,6 @@ async function cmdToken(args: Args): Promise<void> {
 
 // ---------------------------------------------------------------- matrix
 
-async function fetchMatrix(
-  api: ReturnType<typeof createApi>,
-  config: AppConfig,
-  date: string,
-): Promise<MatrixCourt[]> {
-  const data = await api.matrixPrice({
-    stadiumId: config.stadiumId,
-    propertyValueId: config.propertyValueId,
-    date,
-  });
-  return data?.records ?? [];
-}
-
 async function cmdMatrix(args: Args): Promise<void> {
   const { api, config } = clientOrFail();
   const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), 2);
@@ -388,55 +376,27 @@ async function cmdBook(args: Args): Promise<void> {
   }));
 
   await guard(async () => {
-    const check = await api.checkSelectedPiece({ stadiumId: config.stadiumId, reserveItems: reserveItemsCheck });
-    if (!check.canReserve) fail(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
-    log(`场次校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
-
-    const skus = [...new Set(cells.map((c) => c.sku))];
-    const condition = await api.conditionCheck({ commoditySkuIds: skus });
-    if (!condition.isPass) fail(`下单前置校验没通过：${condition.notPassMsg ?? condition.notPassCode ?? '未知原因'}`);
-    log('下单前置校验通过');
-
-    const discounts = await api.totalDiscountItems({
-      stadiumId: config.stadiumId,
-      commoditySkuIds: skus,
-      originalPrice: check.orderPrice.originPrice,
-    });
-    if ((discounts.discountItems ?? []).length > 0) {
-      console.log('\n⚠ 这个账户还有可用优惠，本脚本不会替你选券，用原价建单会漏掉优惠。');
-      console.log('  想用优惠的话，请在小程序里下单；确认按原价来就加 --ignore-discounts。');
-      if (!args.flags.get('ignore-discounts')) return;
-    }
-
-    const payload = buildOrderPayload({
-      stadiumId: config.stadiumId,
+    const placed = await placeOrder(api, config, {
       date,
-      contactMobile: mobile,
       cells,
+      mobile,
+      ignoreDiscounts: Boolean(args.flags.get('ignore-discounts')),
+      onStep: log,
     });
-
-    const result = await api.createOrder({ data: payload.data, sign: payload.sign });
-    const order = result.order;
-    const cancelAt = order.orderCancelTime || payload.timestamp + 15 * 60_000;
 
     appendOrderLog({
       date,
-      orderId: order.orderId,
-      status: order.status,
-      price: order.price,
+      orderId: placed.order.orderId,
+      status: placed.order.status,
+      price: placed.order.price,
       window: selection!.window,
       courts: selection!.plans.map((p) => p.court),
-      reserveIds: payload.reserveIds,
+      reserveIds: placed.payload.reserveIds,
     });
 
-    console.log(`\n✓ 建单成功：${order.orderId}｜${order.status}｜${money(order.price)}`);
-    console.log(`  请在 ${formatMs(cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
-
-    const verified = await api.orderById(order.orderId).catch(() => null);
-    if (verified) {
-      console.log(`  回读确认：${verified.order.status}｜${money(verified.order.price)}｜子订单 ${verified.order.subOrders.length} 张`);
-    }
-    notify('建单成功', `${date} ${selection!.window.join('-')} ${money(order.price)}，15 分钟内去支付`);
+    console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
+    console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
+    notify('建单成功', `${date} ${selection!.window.join('-')} ${money(placed.order.price)}，15 分钟内去支付`);
   });
 }
 

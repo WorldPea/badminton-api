@@ -95,6 +95,23 @@ node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts
 建单成功后打印订单号和 15 分钟支付倒计时；到小程序「我的 → 场馆订单」付款即可，
 不付会自动取消，不产生费用。
 
+## 网页界面
+
+```bash
+npm run serve          # 默认 http://127.0.0.1:8790
+```
+
+![控制台](docs/screenshot.png)
+
+- 顶部：场馆、登录态年龄、最近一次探活
+- 日期条：7 天的可订格数与最低价，点开看场次矩阵（¥ 可订、已订、未开售）
+- 抢场：窗口、场地优先级、块数、预留手机号；「试算」只读，「下单」建未支付单
+- 最近订单：点「查状态」实时读订单（列表里显示的是建单时状态）
+- 建单后页面会给 15 分钟倒计时，并提供「取消这张单」
+
+服务只监听 `127.0.0.1`，POST 会校验 `Origin`，不对外网开放。要手机上同局域网看，
+自己改 `HOST` 之前想清楚：这个端口能下单、能退款。
+
 ## 命令
 
 | 命令 | 作用 |
@@ -107,6 +124,7 @@ node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts
 | `cancel --id` | 取消未支付订单，立刻释放场次 |
 | `count` | 「我的」页各状态订单数 |
 | `token-watch` | 每 5 分钟探活一次登录态，记录到 `data/token-life.log`，失效时通知 |
+| `serve` | 起本地网页服务，浏览器打开 `http://127.0.0.1:8790` |
 
 `book` 还支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、
 `--mobile`（本次下单的预留手机号，覆盖配置），以及
@@ -168,5 +186,8 @@ src/orderSign.ts 下单 sign
 src/orderPayload.ts 订单请求体（字段顺序对齐抓包）
 src/token.ts     从 Proxyman HAR 取登录态
 src/cli.ts       命令行
+src/server.ts    本地服务（HTTP + 静态页）
+src/domain.ts    CLI 与网页共用的选场/建单流程
+public/          网页（index.html / app.js / style.css）
 data/            配置与凭证（已 gitignore）
 ```

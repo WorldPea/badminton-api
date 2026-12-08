@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>乐动力订场</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <h1 id="stadium">加载中…</h1>
+        <p class="sub" id="stadium-meta"></p>
+      </div>
+      <div class="status">
+        <span class="badge" id="token-badge">登录态</span>
+        <span class="badge" id="today-badge"></span>
+        <button id="refresh" class="ghost">刷新</button>
+      </div>
+    </header>
+
+    <section class="dates" id="dates"></section>
+
+    <main>
+      <section class="card matrix-card">
+        <div class="card-head">
+          <h2>场次矩阵</h2>
+          <span class="hint" id="matrix-hint"></span>
+        </div>
+        <div class="matrix-wrap"><table class="matrix" id="matrix"></table></div>
+        <div class="legend">
+          <span><i class="sw ok"></i>可订</span>
+          <span><i class="sw taken"></i>已订</span>
+          <span><i class="sw off"></i>未开售</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>抢场</h2><span class="hint">试算只读，下单才会建单</span></div>
+        <div class="form">
+          <label>窗口
+            <span class="pair">
+              <input id="from" type="time" value="10:00" />
+              <input id="to" type="time" value="12:00" />
+            </span>
+          </label>
+          <label>场地优先级
+            <input id="courts" type="text" placeholder="B7,B6,B5,A7" />
+          </label>
+          <label>每个窗口要几块场
+            <input id="needed" type="number" min="1" max="6" value="2" />
+          </label>
+          <label>预留手机号
+            <input id="mobile" type="tel" placeholder="13800138000" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="preview" class="primary">试算</button>
+          <button id="book" class="danger">下单（建未支付单）</button>
+        </div>
+        <div id="result" class="result"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>最近订单</h2><span class="hint">data/orders.jsonl</span></div>
+        <div id="orders" class="orders"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>登录态探活</h2><span class="hint">data/token-life.log</span></div>
+        <pre id="watch" class="watch"></pre>
+      </section>
+    </main>
+
+    <div id="toast" class="toast"></div>
+    <script src="/app.js"></script>
+  </body>
+</html>

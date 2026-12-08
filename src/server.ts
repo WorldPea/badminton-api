@@ -1,0 +1,351 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+
+import { createApi, type MatrixCourt } from './api.ts';
+import {
+  appendOrderLog,
+  loadConfig,
+  loadCredentials,
+  saveConfig,
+  saveCredentials,
+  DATA_DIR,
+  type AppConfig,
+} from './config.ts';
+import { fetchMatrix, pickSelection, placeOrder } from './domain.ts';
+import { LoginExpiredError, MtopClient } from './mtop.ts';
+import type { Plan } from './select.ts';
+import { availabilityGrid, isBookable } from './select.ts';
+import { addDays, dateFromMs, formatMs, money, todayInTz } from './util.ts';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PUBLIC_DIR = path.join(root, 'public');
+
+const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || 8790;
+const HOST = '127.0.0.1';
+
+type Json = Record<string, unknown>;
+
+function json(res: http.ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(text);
+}
+
+function readBody(req: http.IncomingMessage): Promise<Json> {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 1_000_000) reject(new Error('请求体过大'));
+    });
+    req.on('end', () => {
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw) as Json);
+      } catch {
+        reject(new Error('请求体不是合法 JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function client() {
+  const credentials = loadCredentials();
+  if (!credentials) throw new Error('还没有登录态，先运行 npm run token');
+  const mtop = new MtopClient(credentials, {
+    onRenew: (c) => {
+      credentials.c = c;
+      saveCredentials(credentials);
+    },
+  });
+  return { mtop, api: createApi(mtop), credentials };
+}
+
+/** 把矩阵压成前端好画的表格 */
+function grid(records: MatrixCourt[], courts?: string[]) {
+  const view = availabilityGrid(records, courts);
+  const rows = records.flatMap((c) => c.rowList);
+  return {
+    columns: view.columns,
+    rows: view.rows.map((row) => ({
+      court: row.court,
+      cells: row.cells.map((cell) =>
+        cell === null
+          ? null
+          : {
+              bookable: cell.bookable,
+              onSale: cell.onSale,
+              price: cell.price,
+              startTime: cell.startTime,
+              endTime: cell.endTime,
+              label: cell.bookable ? money(cell.price) : cell.onSale ? '已订' : '未开售',
+            },
+      ),
+    })),
+    summary: {
+      courts: records.length,
+      cells: rows.length,
+      bookable: rows.filter(isBookable).length,
+      onSale: rows.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'),
+    },
+  };
+}
+
+function planFromBody(body: Json, config: AppConfig): Plan {
+  const window = (body.window as [string, string] | undefined) ?? config.plan.windows[0];
+  const courts = (body.courts as string[] | undefined) ?? config.plan.courts;
+  return {
+    windows: [window],
+    courts,
+    courtsNeeded: Number(body.courtsNeeded ?? config.plan.courtsNeeded),
+  };
+}
+
+const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
+  'GET /api/state': async () => {
+    const config = loadConfig();
+    const credentials = loadCredentials();
+    const { api } = client();
+    const [stadium, days] = await Promise.all([
+      api.stadiumDetail(config.stadiumId),
+      api.dailySummary(config.stadiumId),
+    ]);
+    return {
+      stadium,
+      config,
+      credentials: credentials
+        ? {
+            updatedAt: credentials.updatedAt,
+            source: credentials.source,
+            ageMinutes: credentials.updatedAt
+              ? Math.round((Date.now() - Date.parse(credentials.updatedAt)) / 60000)
+              : null,
+          }
+        : null,
+      days: days.map((d) => ({
+        date: dateFromMs(d.date, config.release.tzOffset),
+        canReserve: d.canReserve,
+        usableNum: d.usableNum,
+        minPrice: d.minPrice?.discountedPrice ?? null,
+        earliest: d.earliestPiece
+          ? `${d.earliestPiece.startTime}-${d.earliestPiece.endTime}`
+          : null,
+      })),
+      today: todayInTz(config.release.tzOffset),
+      watch: tailWatch(),
+    };
+  },
+
+  'GET /api/matrix': async (_body, url) => {
+    const config = loadConfig();
+    const { api } = client();
+    const date = url.searchParams.get('date') ?? addDays(todayInTz(), 2);
+    const records = await fetchMatrix(api, config, date);
+    return { date, ...grid(records) };
+  },
+
+  'POST /api/preview': async (body) => {
+    const config = loadConfig();
+    const { api } = client();
+    const date = String(body.date);
+    const plan = planFromBody(body, config);
+    const records = await fetchMatrix(api, config, date);
+    const selection = pickSelection(records, plan);
+    if (!selection) {
+      const anySale = records.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
+      throw new Error(
+        anySale
+          ? `${plan.windows[0].join('-')} 凑不够 ${plan.courtsNeeded} 块场`
+          : `${date} 还没开售`,
+      );
+    }
+    return {
+      selection: {
+        window: selection.window,
+        totalPrice: selection.totalPrice,
+        hours: selection.hours,
+        cells: selection.plans.flatMap((p) =>
+          p.cells.map((c) => ({
+            court: c.court,
+            startTime: c.startTime,
+            endTime: c.endTime,
+            price: c.price,
+            reserveId: c.reserveId,
+          })),
+        ),
+      },
+    };
+  },
+
+  'POST /api/book': async (body) => {
+    const config = loadConfig();
+    const { api } = client();
+    const date = String(body.date);
+    const plan = planFromBody(body, config);
+    const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
+    if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
+
+    const records = await fetchMatrix(api, config, date);
+    const selection = pickSelection(records, plan);
+    if (!selection) throw new Error('没凑够想要的场次');
+
+    const placed = await placeOrder(api, config, {
+      date,
+      cells: selection.plans.flatMap((p) => p.cells),
+      mobile,
+      ignoreDiscounts: Boolean(body.ignoreDiscounts),
+    });
+
+    appendOrderLog({
+      date,
+      orderId: placed.order.orderId,
+      status: placed.order.status,
+      price: placed.order.price,
+      window: selection.window,
+      courts: selection.plans.map((p) => p.court),
+      reserveIds: placed.payload.reserveIds,
+      via: 'web',
+    });
+
+    return {
+      order: placed.order,
+      cancelAt: placed.cancelAt,
+      cancelAtText: formatMs(placed.cancelAt, config.release.tzOffset),
+    };
+  },
+
+  'POST /api/cancel': async (body) => {
+    const { api } = client();
+    const id = String(body.orderId ?? '');
+    if (!id) throw new Error('缺 orderId');
+    const { order } = await api.orderById(id);
+
+    if (order.status === 'UNPAID') {
+      const ok = await api.closeOrder(id);
+      if (!ok) throw new Error('取消失败');
+      return { action: 'closed', message: `已取消未支付订单 ${id}，场次已释放` };
+    }
+    if (order.status !== 'PAID') throw new Error(`订单状态 ${order.status}，无法取消`);
+
+    const preview = await api.refundMoneyByBooking(id);
+    const refundable = preview.filter((p) => p.refundStatus === 'NONE');
+    if (!refundable.length) throw new Error('没有可退的子订单');
+    const results = await api.startRefund({
+      orderId: id,
+      subOrderIds: refundable.map((p) => p.subOrderId),
+    });
+    return {
+      action: 'refunded',
+      message: results
+        .map((r) => `退款已受理 ${r.refundId}：${money(r.amount)} ${r.status}`)
+        .join('；'),
+      refunds: results,
+    };
+  },
+
+  'GET /api/order': async (_body, url) => {
+    const { api } = client();
+    const id = url.searchParams.get('id') ?? '';
+    return api.orderById(id);
+  },
+
+  'GET /api/orders': async () => readOrderLog(),
+
+  'POST /api/config': async (body) => {
+    const config = loadConfig();
+    const next: AppConfig = {
+      ...config,
+      contactMobile: String(body.contactMobile ?? config.contactMobile).trim(),
+      plan: {
+        windows: (body.windows as [string, string][] | undefined) ?? config.plan.windows,
+        courts: (body.courts as string[] | undefined) ?? config.plan.courts,
+        courtsNeeded: Number(body.courtsNeeded ?? config.plan.courtsNeeded),
+      },
+      release: {
+        daysBefore: Number(body.daysBefore ?? config.release.daysBefore),
+        time: String(body.time ?? config.release.time),
+        tzOffset: config.release.tzOffset,
+      },
+    };
+    saveConfig(next);
+    return { ok: true, config: next };
+  },
+};
+
+function tailWatch(): string[] {
+  const file = path.join(DATA_DIR, 'token-life.log');
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').trim().split('\n').slice(-6);
+}
+
+function readOrderLog(): Json[] {
+  const file = path.join(DATA_DIR, 'orders.jsonl');
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Json)
+    .reverse()
+    .slice(0, 20);
+}
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+function serveStatic(res: http.ServerResponse, pathname: string): void {
+  const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
+  const file = path.join(PUBLIC_DIR, rel);
+  if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file)) {
+    res.writeHead(404).end('not found');
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': MIME[path.extname(file)] ?? 'application/octet-stream',
+    'Cache-Control': 'no-store',
+  });
+  fs.createReadStream(file).pipe(res);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', `http://${HOST}:${PORT}`);
+
+  if (!url.pathname.startsWith('/api/')) return serveStatic(res, url.pathname);
+
+  if (req.method === 'POST') {
+    // 只接受本页发来的请求，挡住其他站点借浏览器打本地服务
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${HOST}:${PORT}`) {
+      return json(res, 403, { error: '非法来源' });
+    }
+  }
+
+  const handler = routes[`${req.method} ${url.pathname}`];
+  if (!handler) return json(res, 404, { error: `没有这个接口：${req.method} ${url.pathname}` });
+
+  try {
+    const body = req.method === 'POST' ? await readBody(req) : {};
+    json(res, 200, await handler(body, url));
+  } catch (error) {
+    const err = error as Error;
+    const status = err instanceof LoginExpiredError ? 401 : 400;
+    json(res, status, { error: err.message });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`open http://${HOST}:${PORT}`);
+});

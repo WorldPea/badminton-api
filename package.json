@@ -8,6 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
+    "serve": "node src/server.ts",
     "doctor": "node src/cli.ts doctor",
     "token": "node src/cli.ts token",
     "matrix": "node src/cli.ts matrix",

@@ -126,6 +126,8 @@ export function availabilityGrid(records: MatrixCourt[], courts?: string[]) {
         onSale: row.inSell === 'AVALIABLE_FOR_SALE',
         price: row.price,
         reserveId: row.reserveId,
+        startTime: row.startTime,
+        endTime: row.endTime,
       };
     });
     return { court: name, cells };
