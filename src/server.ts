@@ -26,8 +26,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
 
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || 8790;
-/** 实测：13:52 仍可用、13:57 失效；从抓包到失效 1h39m，从最早观察到失效 2h10m，按 2 小时估算 */
-const TOKEN_LIFETIME_MINUTES = 120;
+/**
+ * 登录态寿命没有测准：13:52 仍可用、13:57 起失效，但同一时段小程序跳回了登录页，
+ * 分不清是自然到期还是人为退出。按 2 小时做一个保守估算，只用于"任务可能提前失效"的提醒。
+ */
+const TOKEN_ESTIMATE_MINUTES = 120;
 const HOST = '127.0.0.1';
 
 type Json = Record<string, unknown>;
@@ -132,13 +135,11 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       credentials: credentials
         ? (() => {
             const refreshed = credentials.updatedAt ? Date.parse(credentials.updatedAt) : null;
-            const expiresAt = refreshed ? refreshed + TOKEN_LIFETIME_MINUTES * 60_000 : null;
             return {
               updatedAt: credentials.updatedAt,
               source: credentials.source,
               ageMinutes: refreshed ? Math.round((Date.now() - refreshed) / 60000) : null,
-              expiresAt,
-              minutesLeft: expiresAt ? Math.round((expiresAt - Date.now()) / 60000) : null,
+              estimateMinutes: TOKEN_ESTIMATE_MINUTES,
             };
           })()
         : null,
@@ -296,7 +297,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const credentials = loadCredentials();
     const warnings: string[] = [];
     if (credentials?.updatedAt) {
-      const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_LIFETIME_MINUTES * 60_000;
+      const expiresAt = Date.parse(credentials.updatedAt) + TOKEN_ESTIMATE_MINUTES * 60_000;
       if (expiresAt < releaseAt) {
         warnings.push(
           `登录态预估 ${formatMs(expiresAt, config.release.tzOffset)} 过期，早于开售时间；请在那之前重新抓 token 并重挂任务`,
