@@ -350,6 +350,15 @@ async function cmdBook(args: Args): Promise<void> {
 
   if (!now && Date.now() < releaseAt - POLL_LEAD_MS) {
     log(`等待开售 ${formatMs(releaseAt, config.release.tzOffset)}（${Math.round((releaseAt - Date.now()) / 1000)}s）`);
+    // 等太久的话，开售前 5 秒再补一次轻请求热连接并刷鲜 c 令牌
+    if (releaseAt - Date.now() > 10_000) {
+      await waitUntil(releaseAt - 5_000);
+      const t0 = Date.now();
+      await api
+        .stadiumDetail(config.stadiumId)
+        .then(() => log(`开抢前连接预热 ${Date.now() - t0}ms`))
+        .catch((err: Error) => log(`开抢前预热失败：${err.message}（继续准点开抢）`));
+    }
     await waitUntil(releaseAt - POLL_LEAD_MS);
   }
 

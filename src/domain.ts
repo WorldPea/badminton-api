@@ -62,35 +62,47 @@ export async function placeOrder(
   const step = options.onStep ?? (() => {});
   const { cells, date, mobile } = options;
 
-  const check = await api.checkSelectedPiece({
-    stadiumId: config.stadiumId,
-    reserveItems: cells.map((c) => ({
-      reserveId: c.reserveId,
-      commoditySkuId: c.sku,
-      pieceId: c.pieceId,
-      reservePrice: c.price,
-    })),
-  });
-  if (!check.canReserve) throw new SlotTakenError(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
-  step(`场次校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
-
   const skus = [...new Set(cells.map((c) => c.sku))];
-  const condition = await api.conditionCheck({ commoditySkuIds: skus });
+  const localOriginPrice = cells.reduce((sum, c) => sum + c.price, 0);
+
+  // 三项只读前置校验互不依赖，并发发出省掉两次串行网络往返
+  const [check, condition, initialDiscounts] = await Promise.all([
+    api.checkSelectedPiece({
+      stadiumId: config.stadiumId,
+      reserveItems: cells.map((c) => ({
+        reserveId: c.reserveId,
+        commoditySkuId: c.sku,
+        pieceId: c.pieceId,
+        reservePrice: c.price,
+      })),
+    }),
+    api.conditionCheck({ commoditySkuIds: skus }),
+    api.totalDiscountItems({
+      stadiumId: config.stadiumId,
+      commoditySkuIds: skus,
+      originalPrice: localOriginPrice,
+    }),
+  ]);
+
+  if (!check.canReserve) throw new SlotTakenError(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
   if (!condition.isPass) {
     throw new OrderRefusedError(
       `下单前置校验没通过：${condition.notPassMsg ?? condition.notPassCode ?? '未知原因'}`,
     );
   }
-  step('下单前置校验通过');
 
-  const discounts = await api.totalDiscountItems({
-    stadiumId: config.stadiumId,
-    commoditySkuIds: skus,
-    originalPrice: check.orderPrice.originPrice,
-  });
+  let discounts = initialDiscounts;
+  if (!options.ignoreDiscounts && check.orderPrice.originPrice !== localOriginPrice) {
+    discounts = await api.totalDiscountItems({
+      stadiumId: config.stadiumId,
+      commoditySkuIds: skus,
+      originalPrice: check.orderPrice.originPrice,
+    });
+  }
   if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts) {
     throw new OrderRefusedError('账户有可用优惠，本流程不会自动选券；要按原价下单请显式忽略优惠');
   }
+  step(`前置校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
 
   const payload = buildOrderPayload({
     stadiumId: config.stadiumId,

@@ -156,3 +156,50 @@ test('校验途中被取消，不发建单请求', async () => {
   assert.equal(result.kind, 'cancelled');
   assert.equal(calls.createOrder, undefined);
 });
+
+test('三项前置只读校验并发执行而非串行', async () => {
+  const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const track = async <T>(value: T): Promise<T> => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await delay(50);
+    inFlight -= 1;
+    return value;
+  };
+  const { api, calls } = fakeApi({
+    ...passChecks,
+    matrixPrice: () => ({ records }),
+    checkSelectedPiece: () =>
+      track({ canReserve: true, message: null, orderPrice: { originPrice: 32000, discountedPrice: 32000 } }),
+    conditionCheck: () => track({ isPass: true }),
+    totalDiscountItems: () => track({ discountItems: [] }),
+  });
+
+  const started = Date.now();
+  const result = await grab(api, config, options({ confirm: true }));
+  const elapsed = Date.now() - started;
+
+  assert.equal(result.kind, 'ordered');
+  assert.equal(maxInFlight, 3);
+  assert.ok(elapsed < 130, `三项校验应并发完成，实际耗时 ${elapsed}ms`);
+  assert.equal(calls.totalDiscountItems, 1);
+});
+
+test('服务端原价与本地汇总不一致时，会按服务端原价复查优惠', async () => {
+  const { api, calls } = fakeApi({
+    ...passChecks,
+    matrixPrice: () => ({ records }),
+    checkSelectedPiece: () => ({
+      canReserve: true,
+      message: null,
+      orderPrice: { originPrice: 36000, discountedPrice: 32000 },
+    }),
+    totalDiscountItems: (n) => ({ discountItems: n === 2 ? [{ id: 'coupon-1' }] : [] }),
+  });
+
+  await assert.rejects(grab(api, config, options({ confirm: true })), OrderRefusedError);
+  assert.equal(calls.totalDiscountItems, 2);
+  assert.equal(calls.createOrder, undefined);
+});

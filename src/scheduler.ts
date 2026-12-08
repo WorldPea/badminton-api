@@ -45,6 +45,9 @@ const MAX_LOGS = 60;
 const PREFLIGHT_LEAD_MS = 5 * 60_000;
 const PREFLIGHT_RETRY_MS = 30_000;
 const PREFLIGHT_MIN_LEAD_MS = 60_000;
+/** 开售前几秒热连接并刷鲜 MTOP 令牌 c，避免首次轮询吃冷握手延迟 */
+const WARMUP_LEAD_MS = 5_000;
+const WARMUP_MIN_LEAD_MS = 10_000;
 /** 等待期间多久检查一次任务是否被取消 */
 const CANCEL_CHECK_MS = 500;
 
@@ -239,7 +242,7 @@ export class Scheduler {
     }
   }
 
-  /** 等到开抢（含开售前预检）；中途被取消返回 false */
+  /** 等到开抢（含开售前预检与开抢前 5 秒连接预热）；中途被取消返回 false */
   private async prepare(task: Task): Promise<boolean> {
     const startAt = task.releaseAt - POLL_LEAD_MS;
     if (startAt <= Date.now()) return this.alive(task);
@@ -255,7 +258,25 @@ export class Scheduler {
         if (!(await this.sleepUntil(task, Date.now() + PREFLIGHT_RETRY_MS))) return false;
       }
     }
+
+    if (task.releaseAt - Date.now() > WARMUP_MIN_LEAD_MS) {
+      if (!(await this.sleepUntil(task, task.releaseAt - WARMUP_LEAD_MS))) return false;
+      await this.warmup(task);
+    }
+
     return this.sleepUntil(task, startAt);
+  }
+
+  /** 开抢前几秒打一次轻请求，把 HTTPS keep-alive 连接热好并刷新 c 令牌；失败不终止任务 */
+  private async warmup(task: Task): Promise<void> {
+    try {
+      const { api, config } = this.getApi();
+      const started = Date.now();
+      await api.stadiumDetail(config.stadiumId);
+      this.note(task, `连接预热完成（${Date.now() - started}ms）`);
+    } catch (error) {
+      this.note(task, `连接预热失败：${(error as Error).message}（继续准点开抢）`);
+    }
   }
 
   /** 用一个轻接口验证登录态；失败只提醒，不终止任务，留时间重新抓 token */
