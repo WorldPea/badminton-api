@@ -123,10 +123,59 @@ node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts
 
 ```bash
 npm run serve          # 默认 http://127.0.0.1:8790
-
-# 如需关闭终端后继续在后台常驻：
-nohup npm run serve > /tmp/badminton-server.log 2>&1 &
 ```
+
+要挂定时抢场 / 捡漏过夜，别用终端前台或 `nohup` 起，改用下面的 launchd 托管。
+
+### 后台常驻（launchd）
+
+launchd 是 macOS 自带的后台服务管理器。交给它托管后，服务不属于任何终端窗口、Orca 或 AI 会话：
+关窗口、断开远程、锁屏都不影响，进程意外退出 10 秒内自动拉起，重新登录电脑后也会自动启动。
+（从终端或 AI 会话里起的进程，会话重连/重启时可能被一并清掉，曾因此差点错过 07:00 开抢。）
+
+在 `~/Library/LaunchAgents/` 放两份配置，`node` 写绝对路径（`which node` 查，换 node 版本要跟着改）：
+
+`com.badminton-api.server.plist`（订场服务，退出自动重启）：
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.badminton-api.server</string>
+  <key>ProgramArguments</key><array><string>/path/to/node</string><string>src/server.ts</string></array>
+  <key>WorkingDirectory</key><string>/path/to/badminton-api</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/tmp/badminton-server.log</string>
+  <key>StandardErrorPath</key><string>/tmp/badminton-server.log</string>
+</dict></plist>
+```
+
+`com.badminton-api.token-watch.plist`（登录态探活）：同上，`Label` 换成 `com.badminton-api.token-watch`，
+`ProgramArguments` 换成 `node src/tokenWatch.ts --interval 300 --max-hours 168`，日志写 `/tmp/badminton-token-watch.log`，
+并**去掉 `KeepAlive`**——探活发现登录态失效会主动退出并通知，自动重启会反复弹通知。
+
+```bash
+# 启用（先停掉手动起的服务，否则会抢 8790 端口）
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.badminton-api.server.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.badminton-api.token-watch.plist
+
+# 看状态：第一列有进程号就是在跑，第二列是上次退出码
+launchctl list | grep badminton
+tail -f /tmp/badminton-server.log
+
+# 改完代码重启服务（任务会从 data/tasks.json 自动恢复）
+launchctl kickstart -k gui/$(id -u)/com.badminton-api.server
+
+# 停用（之后可删掉 plist 文件彻底还原）
+launchctl bootout gui/$(id -u)/com.badminton-api.server
+launchctl bootout gui/$(id -u)/com.badminton-api.token-watch
+```
+
+桌面上没有窗口或 Dock 图标；确认在跑可以打开 `http://127.0.0.1:8790`，或在「活动监视器」搜 `node`。
+首次添加时 macOS 可能提示「已添加后台项目」，在「系统设置 → 通用 → 登录项与扩展」里能看到，别关掉它的后台权限。
+托管只管进程存活：合盖或睡眠时照样不会跑，过夜要接电源、别合盖。
 
 ![控制台](docs/screenshot.png)
 
