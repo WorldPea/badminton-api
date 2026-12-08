@@ -368,7 +368,7 @@ function renderTasks(data) {
         <div class="task-head">
           <div>
             <span class="task-title">${task.date} ${window} · ${courtsText} · ${task.plan.courtsNeeded} 块</span>
-            <div class="task-meta">开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}</div>
+            <div class="task-meta">开售 ${task.releaseText}｜${task.confirm ? '到点自动建单' : '只探路'}${task.fast ? '｜极速模式' : ''}｜上限 ¥${(task.maxPrice / 100).toFixed(0)}</div>
           </div>
           <span class="task-status ${task.status}">${TASK_STATUS[task.status]}</span>
         </div>
@@ -425,12 +425,19 @@ async function addTask() {
     daysBefore: Number($('task-days').value),
     at: `${$('task-at').value}:00`,
     confirm: $('task-confirm').checked,
+    fast: $('task-fast').checked,
     maxPrice: Number($('task-max').value),
   };
   if (!payload.date) return toast('先选目标日期');
   try {
     const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
-    toast(data.task.confirm ? '任务已挂上，到点自动建单' : '任务已挂上，只探路');
+    toast(
+      data.task.confirm
+        ? data.task.fast
+          ? '任务已挂上，到点极速建单'
+          : '任务已挂上，到点自动建单'
+        : '任务已挂上，只探路',
+    );
     await loadTasks();
   } catch (error) {
     toast(error.message);

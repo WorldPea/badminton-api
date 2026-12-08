@@ -297,6 +297,8 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .pair { display: flex; gap: 4px; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.check-group { display: flex; flex-direction: column; gap: 4px; margin-right: auto; }
+.check-group .check { margin-right: 0; }
 .task-release-preview { margin: -2px 0 8px; font-family: var(--font-num); }
 .task-release-preview:empty { display: none; }
 .check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 12px; margin-right: auto; }

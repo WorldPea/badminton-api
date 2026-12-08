@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Api, MatrixCourt, MatrixRow } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { grab, OrderRefusedError, OrderUnknownError, type GrabOptions } from './domain.ts';
-import { LoginExpiredError } from './mtop.ts';
+import { LoginExpiredError, MtopError } from './mtop.ts';
 
 const config: AppConfig = {
   stadiumId: 1,
@@ -202,4 +202,62 @@ test('服务端原价与本地汇总不一致时，会按服务端原价复查�
   await assert.rejects(grab(api, config, options({ confirm: true })), OrderRefusedError);
   assert.equal(calls.totalDiscountItems, 2);
   assert.equal(calls.createOrder, undefined);
+});
+
+test('极速模式跳过三项前置校验，直接调用建单', async () => {
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({ records }),
+    createOrder: passChecks.createOrder,
+  });
+
+  const result = await grab(api, config, options({ confirm: true, fast: true }));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(calls.checkSelectedPiece, undefined);
+  assert.equal(calls.conditionCheck, undefined);
+  assert.equal(calls.totalDiscountItems, undefined);
+  assert.equal(calls.createOrder, 1);
+});
+
+test('极速模式建单明确返回场被抢走业务错，会清除建单态并重新选场', async () => {
+  let slotTakenCalls = 0;
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({ records }),
+    createOrder: (n) => {
+      if (n === 1) throw new MtopError('已订', 'trade.order.create', ['FAIL_BIZ_RESERVE::该场次已被预订']);
+      return passChecks.createOrder!(n);
+    },
+  });
+
+  const result = await grab(
+    api,
+    config,
+    options({ confirm: true, fast: true, onSlotTaken: () => slotTakenCalls++ }),
+  );
+  assert.equal(result.kind, 'ordered');
+  assert.equal(calls.createOrder, 2);
+  assert.equal(slotTakenCalls, 1);
+});
+
+test('极速模式建单返回限购等业务拒单时直接失败不重试', async () => {
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({ records }),
+    createOrder: () => {
+      throw new MtopError('限购', 'trade.order.create', ['FAIL_BIZ_LIMIT::超出每日限购']);
+    },
+  });
+
+  await assert.rejects(grab(api, config, options({ confirm: true, fast: true })), OrderRefusedError);
+  assert.equal(calls.createOrder, 1);
+});
+
+test('极速模式建单遇系统超时（FAIL_SYS）绝不重试，按 OrderUnknownError 终止', async () => {
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({ records }),
+    createOrder: () => {
+      throw new MtopError('系统超时', 'trade.order.create', ['FAIL_SYS_HSF_TIMEOUT::服务超时']);
+    },
+  });
+
+  await assert.rejects(grab(api, config, options({ confirm: true, fast: true })), OrderUnknownError);
+  assert.equal(calls.createOrder, 1);
 });

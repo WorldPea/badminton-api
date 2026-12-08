@@ -333,6 +333,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       releaseAt,
       releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
       confirm: Boolean(body.confirm),
+      fast: Boolean(body.fast),
       maxPrice: Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100),
       timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
       intervalMs: bounded(body.intervalMs, 300, 300, 5000),

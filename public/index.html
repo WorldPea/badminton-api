@@ -120,7 +120,12 @@
           </div>
           <div class="hint task-release-preview" id="task-release-preview"></div>
           <div class="actions">
-            <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
+            <div class="check-group">
+              <label class="check"><input id="task-confirm" type="checkbox" /> 到点自动建单（不勾只探路）</label>
+              <label class="check" title="跳过 3 项前置校验直接建单，并在开售前后 5 秒以 150ms 高频轮询；账户有券时不自动拦截">
+                <input id="task-fast" type="checkbox" /> 极速模式（跳过前置校验）
+              </label>
+            </div>
             <button id="task-add" class="primary">挂任务</button>
           </div>
           <div id="tasks" class="tasks"></div>

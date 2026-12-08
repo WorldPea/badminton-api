@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { grab, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, grab, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
 
@@ -24,6 +24,8 @@ export type Task = {
   releaseText: string;
   /** false = 只探路不下单 */
   confirm: boolean;
+  /** true = 极速模式：跳过 3 项前置校验直接建单，并在开售前后 5 秒以 150ms 高频轮询 */
+  fast?: boolean;
   maxPrice: number;
   timeoutMs: number;
   intervalMs: number;
@@ -58,6 +60,7 @@ export type TaskInput = {
   releaseAt: number;
   releaseText: string;
   confirm: boolean;
+  fast?: boolean;
   maxPrice: number;
   timeoutMs?: number;
   intervalMs?: number;
@@ -113,6 +116,7 @@ export class Scheduler {
       releaseAt: input.releaseAt,
       releaseText: input.releaseText,
       confirm: input.confirm,
+      fast: Boolean(input.fast),
       maxPrice: input.maxPrice,
       timeoutMs: input.timeoutMs ?? 120_000,
       intervalMs: input.intervalMs ?? 300,
@@ -121,7 +125,10 @@ export class Scheduler {
       logs: [],
     };
     this.tasks.set(task.id, task);
-    this.note(task, `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${task.confirm ? '到点自动建单' : '只探路不下单'}`);
+    this.note(
+      task,
+      `任务创建：${task.date} ${task.plan.windows[0].join('-')}，${task.confirm ? '到点自动建单' : '只探路不下单'}${task.fast ? '（极速模式）' : ''}`,
+    );
     for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
     this.save();
     this.launch(task);
@@ -180,12 +187,20 @@ export class Scheduler {
         intervalMs: task.intervalMs,
         maxPrice: task.maxPrice,
         confirm: task.confirm,
+        fast: Boolean(task.fast),
+        burstUntil: task.fast ? task.releaseAt + BURST_WINDOW_MS : undefined,
         mobile: task.mobile,
         log: (text) => this.note(task, text),
         isAlive: () => this.alive(task),
         beforeCreate: () => {
           task.creatingAt = Date.now();
           this.save();
+        },
+        onSlotTaken: () => {
+          if (task.creatingAt) {
+            task.creatingAt = undefined;
+            this.save();
+          }
         },
         onHit: (selection, attempts) => {
           task.attempts = attempts;

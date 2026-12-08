@@ -13,7 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -42,7 +42,7 @@ const USAGE = `badminton-api — 乐动力订场客户端
   npm run token -- --from-har a.har  用自己导出的 HAR
   npm run token -- --proxy           自动切系统代理到 Proxyman，抓到新请求后还原
   npm run matrix -- --date 2026-12-19 [--json]
-  npm run book -- --date 2026-12-19 [--confirm] [--now] ...
+  npm run book -- --date 2026-12-19 [--confirm] [--fast] [--now] ...
   npm run order -- --id <orderId>
   npm run cancel -- --id <orderId>    取消未支付订单，立刻释放场次
   npm run count                      「我的」页订单数
@@ -326,6 +326,7 @@ async function cmdBook(args: Args): Promise<void> {
   const plan = planFromArgs(config, args);
   const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), config.release.daysBefore);
   const confirm = Boolean(args.flags.get('confirm'));
+  const fast = Boolean(args.flags.get('fast'));
   const now = Boolean(args.flags.get('now'));
   const daysBefore = flagNumber(args, 'days-before', config.release.daysBefore);
   const at = flagString(args, 'at') ?? config.release.time;
@@ -346,7 +347,7 @@ async function cmdBook(args: Args): Promise<void> {
 
   const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
-  console.log(`目标：${date}｜窗口 ${plan.windows.map((w) => w.join('-')).join(' > ')}｜场地 ${plan.courts.slice(0, plan.courtsNeeded).join('/')}｜${confirm ? '会建单' : 'dry-run'}${mobile ? `｜预留手机号 ${maskMobile(mobile)}` : ''}`);
+  console.log(`目标：${date}｜窗口 ${plan.windows.map((w) => w.join('-')).join(' > ')}｜场地 ${plan.courts.slice(0, plan.courtsNeeded).join('/')}｜${confirm ? '会建单' : 'dry-run'}${fast ? '｜极速模式' : ''}${mobile ? `｜预留手机号 ${maskMobile(mobile)}` : ''}`);
 
   if (!now && Date.now() < releaseAt - POLL_LEAD_MS) {
     log(`等待开售 ${formatMs(releaseAt, config.release.tzOffset)}（${Math.round((releaseAt - Date.now()) / 1000)}s）`);
@@ -371,6 +372,8 @@ async function cmdBook(args: Args): Promise<void> {
       intervalMs: interval,
       maxPrice,
       confirm,
+      fast,
+      burstUntil: fast ? releaseAt + BURST_WINDOW_MS : undefined,
       mobile,
       ignoreDiscounts: Boolean(args.flags.get('ignore-discounts')),
       log,
