@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { loadConfig } from './config.ts';
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,6 +60,36 @@ export function notify(title: string, text: string): void {
   } catch {
     /* 通知失败不影响主流程 */
   }
+  pushWeChat(title, text);
+}
+
+/** 配了 serverChanKey 就经 Server酱 推到微信（免费每天 5 条）；不等结果，失败只打日志 */
+function pushWeChat(title: string, text: string): void {
+  let key: string | undefined;
+  try {
+    key = loadConfig().serverChanKey;
+  } catch {
+    return;
+  }
+  if (!key) return;
+  fetch(`https://sctapi.ftqq.com/${encodeURIComponent(key)}.send`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    // title 上限 32 字且不能换行
+    body: new URLSearchParams({ title: title.replace(/\s+/g, ' ').slice(0, 32), desp: text }),
+    signal: AbortSignal.timeout(10_000),
+  })
+    .then((r) => r.json() as Promise<{ code?: number; message?: string }>)
+    .then((r) => {
+      if (r.code !== 0) console.error(`微信推送失败：${r.message ?? JSON.stringify(r)}`);
+    })
+    .catch((error: Error) => console.error(`微信推送失败：${error.message}`));
+}
+
+/** 捡漏默认截止：开场前 24 小时（全额退款线）还没过就停在那，否则盯到开场 */
+export function defaultWatchUntil(startMs: number, now = Date.now()): number {
+  const fullRefundLine = startMs - 24 * 3600_000;
+  return fullRefundLine > now ? fullRefundLine : startMs;
 }
 
 export function beep(): void {

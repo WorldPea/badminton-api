@@ -20,7 +20,7 @@ import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, isBookable } from './select.ts';
-import { addDays, dateFromMs, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
+import { addDays, dateFromMs, defaultWatchUntil, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
@@ -317,11 +317,20 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
 
     // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
     if (body.mode === 'watch') {
-      // 截止缺省 = 目标日期上最晚开始的那个窗口的开始时刻
-      const latestStart = plan.windows.map((w) => w[0]).sort().pop() as string;
-      const untilText = String(body.until ?? latestStart);
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) throw new Error('截止时刻格式应为 HH:mm');
-      const until = epochOf(date, untilText, config.release.tzOffset);
+      // 截止可以是 YYYY-MM-DDTHH:mm（可早于目标日期，如捡周六的场盯到周五晚），也兼容只给 HH:mm（目标日期当天）；
+      // 缺省 = 开场前 24 小时（全额退款线），已过就盯到开场
+      const startMs = epochOf(date, plan.windows[0][0], config.release.tzOffset);
+      const untilText = body.until == null || body.until === '' ? null : String(body.until);
+      let until: number;
+      if (untilText === null) {
+        until = defaultWatchUntil(startMs);
+      } else if (/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
+        until = epochOf(untilText.slice(0, 10), untilText.slice(11), config.release.tzOffset);
+      } else if (/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
+        until = epochOf(date, untilText, config.release.tzOffset);
+      } else {
+        throw new Error('截止时间格式应为 YYYY-MM-DDTHH:mm');
+      }
       if (until <= Date.now()) throw new Error('截止时刻必须晚于当前时间');
       const task = scheduler.create({
         mode: 'watch',

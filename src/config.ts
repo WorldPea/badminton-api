@@ -31,6 +31,8 @@ export type AppConfig = {
   restoreProxy?: string;
   /** 账户有储值卡时：带卡折扣建单并立即用余额支付（和小程序一致），不用再手动付款 */
   cardPay?: boolean;
+  /** Server酱 SendKey：配了就把抢到/失败/登录态失效等通知同时推到微信 */
+  serverChanKey?: string;
 };
 
 export const DEFAULT_CONFIG: AppConfig = {

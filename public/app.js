@@ -724,10 +724,22 @@ async function addTask() {
   }
 }
 
-/** 捡漏截止时刻默认 = 目标日期上窗口的开始时刻（单窗口表单即当前窗口）；手动改过就不再自动覆盖 */
+const HOUR_MS = 3600_000;
+/** 目标日期 + 窗口开始的毫秒时刻（北京时间） */
+const watchStartMs = () => Date.parse(`${$('task-date').value}T${$('from').value}:00+08:00`);
+/** 毫秒 → datetime-local 的值（北京时间 YYYY-MM-DDTHH:mm） */
+const toLocalInput = (ms) => new Date(ms + 8 * HOUR_MS).toISOString().slice(0, 16);
+
+/**
+ * 捡漏截止默认 = 开场前 24 小时（全额退款线，之后抢到就退不了全款）；已过就盯到开场。
+ * 手动改过就不再自动覆盖。
+ */
 function syncWatchUntil() {
   if (state.watchUntilManual) return;
-  $('watch-until').value = $('from').value;
+  const start = watchStartMs();
+  if (!Number.isFinite(start)) return;
+  const line = start - 24 * HOUR_MS;
+  $('watch-until').value = toLocalInput(line > Date.now() ? line : start);
 }
 
 /** 预览捡漏任务的截止与轮询间隔，截止已过时提醒 */
@@ -740,15 +752,24 @@ function updateWatchPreview() {
     el.classList.remove('warn');
     return;
   }
-  const until = $('watch-until').value || $('from').value;
-  const untilMs = Date.parse(`${dateStr}T${until}:00+08:00`);
+  const until = $('watch-until').value;
+  const untilMs = Date.parse(`${until}:00+08:00`);
   const interval = Math.max(3, Number($('watch-interval').value) || 10);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
-  const isPast = Number.isFinite(untilMs) && untilMs <= Date.now();
-  el.classList.toggle('warn', isPast);
+  if (!Number.isFinite(untilMs)) {
+    el.classList.add('warn');
+    el.textContent = `${prefix} · 先填截止时间`;
+    return;
+  }
+  const untilDate = until.slice(0, 10);
+  const untilText = `${untilDate.slice(5)} ${weekday(untilDate)} ${until.slice(11)}`;
+  const isPast = untilMs <= Date.now();
+  const pastRefundLine = untilMs > watchStartMs() - 24 * HOUR_MS;
+  el.classList.toggle('warn', isPast || pastRefundLine);
   el.textContent = isPast
-    ? `${prefix} · 截止 ${until} 已过，请改晚一点`
-    : `${prefix} · 捡漏至 ${until}，每 ${interval} 秒轮询一次（±30% 抖动）`;
+    ? `${prefix} · 截止 ${untilText} 已过，请改晚一点`
+    : `${prefix} · 捡漏至 ${untilText}，每 ${interval} 秒轮询一次（±30% 抖动）` +
+      (pastRefundLine ? '｜已过开场前 24 小时，抢到后不能全额退款' : '｜截止前抢到仍可全额退款');
 }
 
 async function addWatchTask() {
@@ -768,8 +789,8 @@ async function addWatchTask() {
   };
   if (!payload.date) return toast('先选目标日期');
   if (!payload.courts.length) return toast('请至少选 1 块场地');
-  if (!until) return toast('先填截止时刻');
-  if (Date.parse(`${date}T${until}:00+08:00`) <= Date.now()) return toast('截止时刻必须晚于当前时间');
+  if (!until) return toast('先填截止时间');
+  if (Date.parse(`${until}:00+08:00`) <= Date.now()) return toast('截止时间必须晚于当前时间');
   try {
     const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
     toast(data.task.confirm ? '捡漏任务已挂上，命中自动建单' : '捡漏任务已挂上，只探路');
@@ -1098,6 +1119,7 @@ async function refreshAll() {
       state.initialized = true;
     }
     updateTaskReleasePreview();
+    syncWatchUntil();
     updateWatchPreview();
 
     renderHeader();
@@ -1173,6 +1195,9 @@ $('watch-interval').addEventListener('input', updateWatchPreview);
 $('task-date').addEventListener('input', () => {
   state.taskDateManual = true;
   updateTaskReleasePreview();
+  // 换了目标日期，之前手填的截止就不再适用
+  state.watchUntilManual = false;
+  syncWatchUntil();
   updateWatchPreview();
 });
 $('task-date').addEventListener('change', () => {

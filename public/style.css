@@ -319,6 +319,8 @@ button.small { padding: 2px 8px; font-size: 12px; }
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px 10px;
 }
+/* 捡漏的截止时间带日期，给它更宽的一列 */
+.form-3.watch-only { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr); }
 label, .field {
   display: flex;
   flex-direction: column;
@@ -739,6 +741,6 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
   .dates { grid-template-columns: repeat(7, minmax(96px, 1fr)); }
 }
 @media (max-width: 460px) {
-  .form, .form-3 { grid-template-columns: 1fr; }
+  .form, .form-3, .form-3.watch-only { grid-template-columns: 1fr; }
   .field-label { flex-direction: column; gap: 1px; }
 }
