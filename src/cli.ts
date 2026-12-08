@@ -16,7 +16,7 @@ import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
 import { BURST_WINDOW_MS, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
-import { formatProxyState, restoreProxyState, switchToProxyman } from './proxy.ts';
+import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
 import { credentialsFromHar, exportProxymanHar, harLatestRequestTime } from './token.ts';
 import {
   addDays,
@@ -209,12 +209,16 @@ async function cmdDoctor(): Promise<void> {
 
 async function captureWithProxy(args: Args): Promise<Credentials> {
   const timeoutMs = flagNumber(args, 'timeout', 120) * 1000;
+  const { restoreProxy } = loadConfig();
   const switched = await switchToProxyman();
   log(switched.already ? `系统代理本来就指向 Proxyman（端口 ${switched.port}），不用切` : `系统代理已切到 Proxyman（端口 ${switched.port}）`);
+  // 本来就是 Proxyman 时，按配置抓完改回日常代理，而不是一直停在 Proxyman
+  const restoreTo =
+    switched.already && restoreProxy ? proxyStateAt(switched.previous.service, restoreProxy) : switched.previous;
   log(`请在 ${Math.round(timeoutMs / 1000)} 秒内把小程序切个页面（旧的长连接不会走新代理）`);
 
   const onExit = () => {
-    restoreProxyState(switched.previous);
+    restoreProxyState(restoreTo);
     process.exit(130);
   };
   process.once('SIGINT', onExit);
@@ -239,8 +243,8 @@ async function captureWithProxy(args: Args): Promise<Credentials> {
     );
   } finally {
     process.removeListener('SIGINT', onExit);
-    restoreProxyState(switched.previous);
-    log(`系统代理已还原：${formatProxyState(switched.previous)}`);
+    restoreProxyState(restoreTo);
+    log(`系统代理已${restoreTo === switched.previous ? '还原' : '改回'}：${formatProxyState(restoreTo)}`);
   }
 }
 

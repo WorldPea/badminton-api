@@ -92,6 +92,7 @@ Proxyman 开着的情况下 30 秒能搞定。
 - `courtsNeeded`：每个窗口要几块场，凑不够就不订
 - `release.daysBefore`：普通账户 2 天（T+2）、VIP 会员 6 天（T+6），按你的账号改
 - `maxPrice`：金额上限（分），超了直接放弃
+- `restoreProxy`（可选）：如 `"127.0.0.1:7890"`。`token --proxy` 开始时系统代理已经是 Proxyman 的话，抓完把 HTTP/HTTPS/SOCKS 改成这个地址（比如改回 Clash），不填就保持原样
 
 ### 3. 抢场
 

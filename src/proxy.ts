@@ -101,6 +101,14 @@ export async function switchToProxyman(timeoutMs = 5000): Promise<ProxySwitch> {
   return { previous, port, already: false };
 }
 
+/** 把 "host:port" 展开成 HTTP/HTTPS/SOCKS 三项都指向它的代理状态 */
+export function proxyStateAt(service: string, hostPort: string): ProxyState {
+  const match = /^(.+):(\d+)$/.exec(hostPort.trim());
+  if (!match) throw new Error(`restoreProxy 格式应为 host:port，比如 127.0.0.1:7890，实际是 ${hostPort}`);
+  const entry = { enabled: true, server: match[1], port: Number(match[2]) };
+  return { service, web: entry, secure: { ...entry }, socks: { ...entry } };
+}
+
 export function formatProxyState(state: ProxyState): string {
   const one = (e: ProxyEntry) => (e.enabled ? `${e.server}:${e.port}` : '关');
   return `${state.service}：HTTP ${one(state.web)}｜HTTPS ${one(state.secure)}｜SOCKS ${one(state.socks)}`;

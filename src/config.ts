@@ -27,6 +27,8 @@ export type AppConfig = {
   pollIntervalMs: number;
   /** 单次下单金额上限（分），默认 ¥500 */
   maxPrice: number;
+  /** token --proxy 开始时系统代理已是 Proxyman 的话，抓完改成这个代理（如 Clash 的 127.0.0.1:7890）；不填就保持原样 */
+  restoreProxy?: string;
 };
 
 export const DEFAULT_CONFIG: AppConfig = {
