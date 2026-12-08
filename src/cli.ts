@@ -24,6 +24,8 @@ import {
   fail,
   formatMs,
   log,
+  isMobile,
+  maskMobile,
   money,
   notify,
   sleep,
@@ -52,6 +54,7 @@ book 的可选项
   --now                  不等到开售，立刻试一次
   --timeout 120          开售后最多轮询多少秒
   --interval 300         轮询间隔（毫秒）
+  --mobile 13800138000   本次下单用的预留手机号（覆盖 data/config.json）
   --max-price 500        金额上限（元）
   --confirm              真的建单；不加就是 dry-run，只探路不下单
 `;
@@ -111,7 +114,13 @@ function clientOrFail(verbose = false) {
     fail('还没有登录态。先运行：npm run token（需要 Proxyman 正在抓 h5api.m.taobao.com）');
   }
   const config = loadConfig();
-  const client = new MtopClient(credentials, { verbose });
+  const client = new MtopClient(credentials, {
+    verbose,
+    onRenew: (c) => {
+      credentials.c = c;
+      saveCredentials(credentials);
+    },
+  });
   return { client, api: createApi(client), config, credentials };
 }
 
@@ -290,7 +299,9 @@ async function cmdBook(args: Args): Promise<void> {
   const timeoutMs = flagNumber(args, 'timeout', now ? 0 : 120) * 1000;
   const maxPrice = Math.round(flagNumber(args, 'max-price', config.maxPrice / 100) * 100);
 
-  if (confirm && !config.contactMobile) fail('data/config.json 里 contactMobile 为空，无法下单');
+  const mobile = flagString(args, 'mobile') ?? config.contactMobile;
+  if (mobile && !isMobile(mobile)) fail(`手机号格式不对：${maskMobile(mobile)}（要 11 位大陆手机号）`);
+  if (confirm && !mobile) fail('没有手机号：填 data/config.json 的 contactMobile，或加 --mobile');
 
   // 预热：先跑一次轻请求，既验证登录态，又把 DNS/TLS 连接建好，别让握手吃掉开售那一下的延迟
   const warmStart = Date.now();
@@ -302,7 +313,7 @@ async function cmdBook(args: Args): Promise<void> {
   const releaseDate = addDays(date, -daysBefore);
   const releaseAt = epochOf(releaseDate, at, config.release.tzOffset);
 
-  console.log(`目标：${date}｜窗口 ${plan.windows.map((w) => w.join('-')).join(' > ')}｜场地 ${plan.courts.slice(0, plan.courtsNeeded).join('/')}｜${confirm ? '会建单' : 'dry-run'}`);
+  console.log(`目标：${date}｜窗口 ${plan.windows.map((w) => w.join('-')).join(' > ')}｜场地 ${plan.courts.slice(0, plan.courtsNeeded).join('/')}｜${confirm ? '会建单' : 'dry-run'}${mobile ? `｜预留手机号 ${maskMobile(mobile)}` : ''}`);
 
   if (!now && Date.now() < releaseAt - 400) {
     log(`等待开售 ${formatMs(releaseAt, config.release.tzOffset)}（${Math.round((releaseAt - Date.now()) / 1000)}s）`);
@@ -356,7 +367,7 @@ async function cmdBook(args: Args): Promise<void> {
     const preview = buildOrderPayload({
       stadiumId: config.stadiumId,
       date,
-      contactMobile: config.contactMobile || '13800000000',
+      contactMobile: mobile || '13800000000',
       cells,
     });
     console.log('\n订单请求体（手机号打码）：');
@@ -400,7 +411,7 @@ async function cmdBook(args: Args): Promise<void> {
     const payload = buildOrderPayload({
       stadiumId: config.stadiumId,
       date,
-      contactMobile: config.contactMobile,
+      contactMobile: mobile,
       cells,
     });
 
@@ -458,12 +469,53 @@ async function cmdCancel(args: Args): Promise<void> {
 
   await guard(async () => {
     const { order } = await api.orderById(id);
-    if (order.status !== 'UNPAID') {
-      fail(`订单当前是 ${order.status}，只有 UNPAID 能取消；已支付的请在小程序里走退款`);
+
+    if (order.status === 'UNPAID') {
+      const ok = await api.closeOrder(id);
+      if (!ok) fail(`取消 ${id} 失败`);
+      console.log(`✓ 已取消未支付订单 ${id}，场次已释放`);
+      return;
     }
-    const ok = await api.closeOrder(id);
-    if (!ok) fail(`取消 ${id} 失败`);
-    console.log(`✓ 已取消 ${id}（${order.status} → CLOSED），场次已释放`);
+
+    if (order.status !== 'PAID') fail(`订单当前是 ${order.status}，没法取消`);
+
+    // 已支付：按子订单原路退款
+    const preview = await api.refundMoneyByBooking(id);
+    if (!preview.length) fail('没查到可退的子订单');
+    console.log(
+      table(
+        ['子订单', '场地', '时段', '可退', '状态'],
+        preview.map((p) => [
+          p.subOrderId,
+          p.courtName ?? '-',
+          `${p.startTime ?? ''}-${p.endTime ?? ''}`,
+          money(p.refundMoney),
+          p.refundStatus,
+        ]),
+      ),
+    );
+
+    const refundable = preview.filter((p) => p.refundStatus === 'NONE');
+    if (!refundable.length) fail('没有可退的子订单（可能已在退款中或已退完）');
+    const total = refundable.reduce((sum, p) => sum + p.refundMoney, 0);
+
+    const results = await api.startRefund({
+      orderId: id,
+      subOrderIds: refundable.map((p) => p.subOrderId),
+    });
+    for (const r of results) {
+      console.log(
+        `✓ 退款已受理：${r.refundId}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}${r.failureMessage ? `｜${r.failureMessage}` : ''}`,
+      );
+    }
+    console.log(`  合计申请退款 ${money(total)}，原路退回`);
+
+    const after = await api.orderById(id);
+    const sub = after.order.subOrders.map((s) => `${s.subOrderId}:${s.refundStatus}`).join('  ');
+    console.log(`  订单状态 ${after.order.status}｜子订单退款状态 ${sub}`);
+    if (results.some((r) => r.status === 'PROCESSING')) {
+      console.log('  退款处理中，过一两天看银行卡/微信到账；订单详情里状态跳动以小程序为准。');
+    }
   });
 }
 

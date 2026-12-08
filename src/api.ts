@@ -113,6 +113,29 @@ export type CreateOrderResult = {
   stadium?: unknown;
 };
 
+export type RefundPreview = {
+  subOrderId: string;
+  refundMoney: number;
+  payment: number;
+  refundStatus: string;
+  courtName?: string;
+  startLocalDate?: string;
+  startTime?: string;
+  endTime?: string;
+  pieceId?: number;
+  commoditySkuId?: string;
+};
+
+export type RefundResult = {
+  refundId: string;
+  amount: number;
+  status: string;
+  refundMethod: string;
+  chargeId?: string;
+  subOrderId: string;
+  failureMessage?: string | null;
+};
+
 export type StadiumDetail = {
   name: string;
   address: string;
@@ -247,6 +270,58 @@ export function createApi(mtop: MtopClient) {
         orderId,
       });
       return data;
+    },
+
+    /** 按场次查能退多少，返回每个子订单的 subOrderId 和可退金额 */
+    async refundMoneyByBooking(orderId: string): Promise<
+      {
+        subOrderId: string;
+        refundMoney: number;
+        payment: number;
+        refundStatus: string;
+        courtName?: string;
+        startLocalDate?: string;
+        startTime?: string;
+        endTime?: string;
+        pieceId?: number;
+        commoditySkuId?: string;
+      }[]
+    > {
+      const { data } = await call<{ result: RefundPreview[] }>(
+        `${PREFIX}order.getRefundMoneyByBooking`,
+        '1.0',
+        { orderId },
+      );
+      return data?.result ?? [];
+    },
+
+    /** 发起退款（原路退回）。已支付订单的「取消」就是这一个请求 */
+    async startRefund(params: {
+      orderId: string;
+      subOrderIds: string[];
+      reason?: string;
+      refundMethod?: 'ORIGIN';
+    }): Promise<
+      {
+        refundId: string;
+        amount: number;
+        status: string;
+        refundMethod: string;
+        subOrderId: string;
+        failureMessage?: string | null;
+      }[]
+    > {
+      const { data } = await mtop.call<{ result: RefundResult[] }>(
+        `${PREFIX}trade.pay.startRefund`,
+        '1.0',
+        {
+          orderId: params.orderId,
+          subOrderIdList: params.subOrderIds,
+          refundMethod: params.refundMethod ?? 'ORIGIN',
+          reason: params.reason ?? '用户主动申请退款',
+        },
+      );
+      return data?.result ?? [];
     },
 
     /** 取消未支付订单，释放场次 */

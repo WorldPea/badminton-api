@@ -43,8 +43,16 @@ node src/cli.ts token
 
 也支持自己导出的 HAR：`node src/cli.ts token --from-har ~/Downloads/xxx.har`。
 
-登录态写到 `data/credentials.json`（0600）。`c` 约 1.5 小时过期，脚本会自动续；
-`x-centre-token` 过期就只能重新导一次。
+登录态写到 `data/credentials.json`（0600）。
+
+- `c`（MTOP 令牌）：`Set-Cookie` 标称 `Max-Age=5400`（1.5 小时），但实测超出标称时间
+  43 分钟后服务端仍接受，说明它不是硬过期。真失效时网关会返回 `FAIL_SYS_TOKEN_*`
+  并在响应体里给新 `c`，脚本自动换上重签，并写回文件。
+- `x-centre-token`（登录态）：44 字符 base64，解码是 32 字节不透明二进制，报文里没有
+  任何过期信息。实测抓到后 1 小时以上仍有效；上限没有证据，只能靠调用失败判断。
+
+所以做法是：抢场前跑一次 `doctor`，报「登录态失效」就 `node src/cli.ts token` 重抓，
+Proxyman 开着的情况下 30 秒能搞定。
 
 ### 2. 填配置
 
@@ -98,9 +106,19 @@ node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts
 | `order --id` | 查订单状态与子订单 |
 | `cancel --id` | 取消未支付订单，立刻释放场次 |
 | `count` | 「我的」页各状态订单数 |
+| `token-watch` | 每 5 分钟探活一次登录态，记录到 `data/token-life.log`，失效时通知 |
 
-`book` 还支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`，
-以及 `--print-payload`：把要发出去的订单请求体和 `sign` 打出来（手机号打码），不发送。
+`book` 还支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、
+`--mobile`（本次下单的预留手机号，覆盖配置），以及
+`--print-payload`：把要发出去的订单请求体和 `sign` 打出来（手机号打码），不发送。
+
+### 换预留手机号
+
+- **长期换**：改 `data/config.json` 里的 `contactMobile`，之后所有下单都用它。
+- **只换这一次**：`node src/cli.ts book --date ... --mobile 13900001111`，配置文件不动。
+  注意命令行参数会留在 shell 历史里，介意就改配置文件。
+- 这个字段是小程序的「预留手机号」，从抓包只看到它被原样放进订单，没看到服务端校验它
+  和账号绑定手机是否一致；换号是否触发风控没有实测。
 
 ## 设计上的取舍
 

@@ -41,6 +41,14 @@ export function money(cents: number): string {
   return `¥${(cents / 100).toFixed(cents % 100 === 0 ? 0 : 2)}`;
 }
 
+export function maskMobile(mobile: string): string {
+  return mobile.length >= 11 ? `${mobile.slice(0, 3)}****${mobile.slice(-4)}` : mobile;
+}
+
+export function isMobile(mobile: string): boolean {
+  return /^1[3-9]\d{9}$/.test(mobile);
+}
+
 export function notify(title: string, text: string): void {
   try {
     const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');

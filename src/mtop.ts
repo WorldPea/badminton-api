@@ -115,14 +115,23 @@ export class MtopClient {
   /** 最近一次请求耗时（毫秒），用于观察抢场时的网络状况 */
   lastLatencyMs = 0;
 
+  private onRenew?: (c: string) => void;
+
   constructor(
     credentials: Credentials,
-    options: { ua?: string; timeoutMs?: number; verbose?: boolean } = {},
+    options: {
+      ua?: string;
+      timeoutMs?: number;
+      verbose?: boolean;
+      /** c 被网关换新时回调，用来把新 c 落盘，省掉下次启动的一次失败重试 */
+      onRenew?: (c: string) => void;
+    } = {},
   ) {
     this.credentials = credentials;
     this.ua = options.ua ?? DEFAULT_UA;
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.verbose = options.verbose ?? false;
+    this.onRenew = options.onRenew;
   }
 
   get token(): string {
@@ -209,6 +218,7 @@ export class MtopClient {
         const nextC = typeof json.c === 'string' && json.c ? json.c : this.cFromSetCookie(res);
         if (nextC) {
           this.credentials.c = nextC;
+          this.onRenew?.(nextC);
           renewed = true;
           continue;
         }
