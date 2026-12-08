@@ -14,8 +14,15 @@ import { beep, log, notify } from './util.ts';
  */
 
 const LOG_PATH = path.join(DATA_DIR, 'token-life.log');
-/** 这条 token 最早被观察到的时刻：2026-12-08 抓包（Proxyman 里 11:47 起就在用同一个） */
-const FIRST_SEEN = Date.parse('2026-12-08T03:47:00Z');
+/** 观察起点取导入时刻；想复测就从新导入的 credentials 开始算 */
+function firstSeen(): number {
+  const credentials = loadCredentials();
+  const fromSource = credentials?.source?.match(/har@(.+?)Z/);
+  if (fromSource) return Date.parse(`${fromSource[1]}Z`);
+  return credentials?.updatedAt ? Date.parse(credentials.updatedAt) : Date.now();
+}
+
+const FIRST_SEEN = firstSeen();
 
 function arg(name: string, fallback: number): number {
   const i = process.argv.indexOf(`--${name}`);
