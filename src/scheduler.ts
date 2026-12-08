@@ -211,7 +211,6 @@ export class Scheduler {
       task.startedAt = Date.now();
       this.note(task, watch ? '开始捡漏' : '开抢');
 
-      const window = task.plan.windows[0].join('-');
       const outcome = await this.grabWithPause(task, watch);
       if (!outcome || !this.alive(task)) return;
       const { result, config, api } = outcome;
