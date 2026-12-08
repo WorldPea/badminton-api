@@ -182,10 +182,10 @@
           </div>
         </section>
 
-        <section class="panel tasks-panel">
+        <section class="panel tasks-panel" id="tasks-panel" hidden>
           <div class="panel-head">
-            <h2>定时任务</h2>
-            <span class="hint" id="tasks-hint">由服务端执行（定时抢场 / 捡漏），关掉页面也不影响</span>
+            <h2 id="tasks-title">定时任务</h2>
+            <span class="hint" id="tasks-hint">由服务端执行，关掉页面也不影响</span>
             <button type="button" id="tasks-clear-done" class="small ghost" hidden>清理已结束</button>
           </div>
           <div id="tasks" class="tasks"></div>

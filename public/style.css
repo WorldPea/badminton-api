@@ -286,6 +286,19 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .mode-tab + .mode-tab { border-left: 1px solid var(--line-2); }
 .mode-tab:hover { color: var(--text); }
 .mode-tab[aria-selected="true"] { background: var(--panel-2); color: var(--text); font-weight: 650; }
+.mode-tab[data-count]::after {
+  content: attr(data-count);
+  display: inline-block;
+  min-width: 1.4em;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  line-height: 1.6;
+  text-align: center;
+}
 .book-panel[data-mode="now"] .schedule-only,
 .book-panel[data-mode="now"] .watch-only,
 .book-panel[data-mode="now"] .task-only { display: none; }

@@ -190,6 +190,7 @@ function setBookMode(mode) {
     syncWatchUntil();
     updateWatchPreview();
   }
+  if (state.tasks) renderTasks({ tasks: state.tasks });
 }
 
 /** 分段按钮：每个窗口要几块场 */
@@ -581,20 +582,40 @@ function countdownText(task) {
   return task.message || '';
 }
 
+const isActiveTask = (t) => t.status === 'waiting' || t.status === 'running';
+
+/** 当前 Tab 对应的任务：定时抢场看定时任务，捡漏看捡漏任务，立即抢场不展示任务 */
+function tasksOfMode(tasks, mode = state.mode) {
+  if (mode === 'watch') return tasks.filter((t) => t.mode === 'watch');
+  if (mode === 'schedule') return tasks.filter((t) => t.mode !== 'watch');
+  return [];
+}
+
 function renderTasks(data) {
   state.tasks = data.tasks;
+  // Tab 上标出进行中的任务数，切到别的 Tab 也知道还有任务在跑
+  document.querySelectorAll('[data-mode-set]').forEach((btn) => {
+    const active = tasksOfMode(data.tasks, btn.dataset.modeSet).filter(isActiveTask).length;
+    if (active) btn.dataset.count = String(active);
+    else delete btn.dataset.count;
+  });
+
+  const watchMode = state.mode === 'watch';
+  $('tasks-panel').hidden = state.mode === 'now';
+  $('tasks-title').textContent = watchMode ? '捡漏任务' : '定时任务';
+  const tasks = tasksOfMode(data.tasks);
   const box = $('tasks');
   const clearBtn = $('tasks-clear-done');
-  const finished = data.tasks.filter((t) => t.status !== 'waiting' && t.status !== 'running');
+  const finished = tasks.filter((t) => !isActiveTask(t));
   if (clearBtn) {
     clearBtn.hidden = finished.length === 0;
     clearBtn.textContent = `清理已结束 (${finished.length})`;
   }
-  if (!data.tasks.length) {
-    box.innerHTML = '<div class="hint">还没有任务。切到「定时抢场」或「捡漏」填好参数即可挂上。</div>';
+  if (!tasks.length) {
+    box.innerHTML = `<div class="hint">还没有${watchMode ? '捡漏' : '定时'}任务，填好上面的参数即可挂上。</div>`;
     return;
   }
-  box.innerHTML = data.tasks
+  box.innerHTML = tasks
     .map((task) => {
       const watch = task.mode === 'watch';
       const window = (task.plan.windows[0] || []).join('-');
@@ -751,7 +772,7 @@ async function addWatchTask() {
 }
 
 async function clearFinishedTasks() {
-  const finished = (state.tasks || []).filter((t) => t.status !== 'waiting' && t.status !== 'running');
+  const finished = tasksOfMode(state.tasks || []).filter((t) => !isActiveTask(t));
   if (!finished.length) return;
   try {
     await Promise.all(
