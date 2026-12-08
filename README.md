@@ -1,0 +1,154 @@
+# badminton-api
+
+乐动力（阿里体育）场馆订场的命令行客户端。到点查场、按优先级选场、创建**未支付**订单，
+付款仍然由本人在微信小程序里完成。
+
+- 目标场馆：乐动力小程序羽毛球场馆（具体 `stadiumId` 在 `data/config.json` 中配置）
+- 语言：TypeScript，直接用 Node 24 的类型擦除跑，无构建、无第三方依赖
+- 协议：阿里 MTOP 网关 `h5api.m.taobao.com`，签名与下单 `sign` 头均已按小程序源码复现
+
+## 为什么是 TypeScript
+
+不是为了跟现有技术栈一致，而是这条链路上有一处字节级敏感的细节：下单签名是
+
+```js
+SHA256(JSON.stringify({ reserveIds, contactMobile, timestamp, nonce }) + 'sports-gym-client')
+```
+
+`JSON.stringify` 的字段顺序、数字格式、字符串转义都会改变哈希。用 Node 跑，
+
+1. 和小程序同源（都是 JS），字段顺序天然一致，不用手写序列化；
+2. Node 24 直接执行 `.ts`，零构建、零依赖（`node:crypto` 给 md5/sha256，`fetch` 给请求）；
+3. 逆向出来的逻辑是 JS，抄进 Python 反而多一层移植风险。
+
+## 快速开始
+
+```bash
+cd ~/personal/badminton-api
+node src/cli.ts doctor        # 体检
+node src/cli.ts matrix --date 2026-12-10
+node src/cli.ts book --date 2026-12-19 --now        # 干跑，不下单
+```
+
+`npm run xxx` 和 `node src/cli.ts xxx` 等价。
+
+### 1. 导入登录态
+
+接口需要 `x-centre-token`（登录态）和 `c`（MTOP 令牌）。脚本从 Proxyman 导出的 HAR 里取：
+
+```bash
+# 微信里打开乐动力小程序随便点一下（Proxyman 要对 h5api.m.taobao.com 开 SSL 解密）
+node src/cli.ts token
+```
+
+也支持自己导出的 HAR：`node src/cli.ts token --from-har ~/Downloads/xxx.har`。
+
+登录态写到 `data/credentials.json`（0600）。`c` 约 1.5 小时过期，脚本会自动续；
+`x-centre-token` 过期就只能重新导一次。
+
+### 2. 填配置
+
+`data/config.json`（首次运行自动生成）：
+
+```json
+{
+  "contactMobile": "下单预留手机号，必填",
+  "plan": {
+    "windows": [["10:00", "12:00"], ["14:00", "16:00"], ["16:00", "18:00"]],
+    "courts": ["B7", "B6", "B5", "A7", "A6", "A5"],
+    "courtsNeeded": 2
+  },
+  "release": { "daysBefore": 2, "time": "07:00:00", "tzOffset": "+08:00" },
+  "maxPrice": 50000
+}
+```
+
+- `windows`：按顺序尝试，第一个能凑够的窗口胜出
+- `courtsNeeded`：每个窗口要几块场，凑不够就不订
+- `release.daysBefore`：普通账户 2 天、会员窗口 7 天，按你的账号改
+- `maxPrice`：金额上限（分），超了直接放弃
+
+### 3. 抢场
+
+```bash
+# 12-19 的场，12-17 07:00 开售，提前挂上（会等到点再发请求）
+node src/cli.ts book --date 2026-12-19 --confirm
+
+# 只想看看会选哪些格、多少钱
+node src/cli.ts book --date 2026-12-19 --now
+
+# 临时改策略
+node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts-needed 1 --confirm
+```
+
+不加 `--confirm` 永远是干跑。加了之后流程是：
+场次校验 → 下单前置校验 → 查优惠 → 建单，**不会**调用任何支付接口。
+
+建单成功后打印订单号和 15 分钟支付倒计时；到小程序「我的 → 场馆订单」付款即可，
+不付会自动取消，不产生费用。
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| `doctor` | 配置、登录态、场馆、最近 7 天可订情况 |
+| `token` | 从 Proxyman / HAR 刷新登录态 |
+| `matrix --date` | 打印场次矩阵（`¥` 可订、`×` 已订、`·` 无此时段） |
+| `book --date [--confirm]` | 选场并建单；默认干跑 |
+| `order --id` | 查订单状态与子订单 |
+| `cancel --id` | 取消未支付订单，立刻释放场次 |
+| `count` | 「我的」页各状态订单数 |
+
+`book` 还支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`，
+以及 `--print-payload`：把要发出去的订单请求体和 `sign` 打出来（手机号打码），不发送。
+
+## 设计上的取舍
+
+- **支付不碰**：`wx.requestPayment` 只能在微信里拉起，脚本最多把订单建出来。
+  钱这一步永远是人做的，也就不会出现「脚本扣错钱」。
+- **单账号、单进程、串行**：不做多账号、不做并发轰炸、不做代抢转卖。
+- **默认干跑**：`--confirm` 是显式的第二道闸；金额上限是第三道。
+- **有优惠就停**：账户如果还有券/卡优惠，脚本不会替你选，直接提示去小程序下单，
+  避免用错券或把实付金额算错。
+
+## 风险（自己权衡）
+
+- 这不是公开 API。用第三方客户端下单违反平台服务条款，账号可能进风控甚至被封。
+- 小程序里那个「请滑动确认下单」是纯本地 UI，服务端只校验业务参数和那个 `sign` 头，
+  所以脚本能绕过去；但平台一旦加强校验（比如加上设备指纹或服务端滑块票据），这套就失效。
+- 抓到的 token 等于账号控制权，`data/credentials.json` 是 0600，别提交、别外传。
+
+## 原理备忘
+
+- 请求：`GET/POST https://h5api.m.taobao.com/h5/{api 全小写}/{v}/2.0/?...`
+  - `sign = md5(token & t & appKey & data)`，`token` 取 `c` 里 `_` 之前的部分
+  - 业务参数 `data` 的顶层数组/对象要再 `JSON.stringify` 一次（抓包里的双重编码）
+  - 令牌失效：响应体带新 `c`，换上重签即可
+- 下单额外要求请求头 `sign`：见 `src/orderSign.ts`，口诀是
+  `sha256({reserveIds,contactMobile,timestamp,nonce} + "sports-gym-client")`，
+  其中 `timestamp`/`nonce` 同时要放进 `data`。
+- 场次矩阵 `reserve.matrix.price` 是选场的唯一数据源：`inventory=1` 且
+  `inSell=AVALIABLE_FOR_SALE` 才算可订；`20:00-22:00` 这种是 2 小时合并格。
+
+## 排障
+
+| 现象 | 处理 |
+|---|---|
+| `登录态失效` | `node src/cli.ts token` 重新导 |
+| `HAR 里没有 h5api 请求` | Proxyman 没对 `h5api.m.taobao.com` 开 SSL 解密，或小程序没发出请求 |
+| `还没凑够 N 块场` | 该窗口确实被订完了，看 `matrix` 的输出确认 |
+| `下单前置校验没通过` | 看 `notPassMsg`，通常是限购或账号状态 |
+| 建单报错 | 先用 `--now` 干跑确认选场；再把 `--verbose` 打开看接口返回 |
+
+## 目录
+
+```
+src/mtop.ts      MTOP 客户端（签名、c 续期、双重编码）
+src/api.ts       业务接口封装
+src/select.ts    选场策略（窗口/场地优先级/连时段）
+src/orderSign.ts 下单 sign
+src/orderPayload.ts 订单请求体（字段顺序对齐抓包）
+src/token.ts     从 Proxyman HAR 取登录态
+src/cli.ts       命令行
+data/            配置与凭证（已 gitignore）
+```

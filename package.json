@@ -1,0 +1,19 @@
+{
+  "name": "badminton-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "乐动力（阿里体育）场馆订场客户端：MTOP 签名 + 未支付订单，支付保持人工",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "doctor": "node src/cli.ts doctor",
+    "token": "node src/cli.ts token",
+    "matrix": "node src/cli.ts matrix",
+    "book": "node src/cli.ts book",
+    "order": "node src/cli.ts order",
+    "cancel": "node src/cli.ts cancel",
+    "test": "node --test src/*.test.ts"
+  }
+}
