@@ -29,6 +29,8 @@ export type AppConfig = {
   maxPrice: number;
   /** token --proxy 开始时系统代理已是 Proxyman 的话，抓完改成这个代理（如 Clash 的 127.0.0.1:7890）；不填就保持原样 */
   restoreProxy?: string;
+  /** 账户有储值卡时：带卡折扣建单并立即用余额支付（和小程序一致），不用再手动付款 */
+  cardPay?: boolean;
 };
 
 export const DEFAULT_CONFIG: AppConfig = {

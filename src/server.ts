@@ -15,7 +15,7 @@ import {
   DATA_DIR,
   type AppConfig,
 } from './config.ts';
-import { currentAccount, fetchMatrix, pickSelection, placeOrder } from './domain.ts';
+import { currentAccount, fetchMatrix, paymentNote, pickSelection, placeOrder } from './domain.ts';
 import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
@@ -229,7 +229,8 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     appendOrderLog({
       date,
       orderId: placed.order.orderId,
-      status: placed.order.status,
+      status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+      cardPay: placed.cardPay,
       price: placed.order.price,
       window: selection.window,
       courts: selection.plans.map((p) => p.court),
@@ -242,6 +243,8 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       order: placed.order,
       cancelAt: placed.cancelAt,
       cancelAtText: formatMs(placed.cancelAt, config.release.tzOffset),
+      cardPay: placed.cardPay,
+      paymentNote: paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset)),
     };
   },
 

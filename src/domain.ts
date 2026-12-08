@@ -1,7 +1,7 @@
-import type { Api, MatrixCourt, OrderInfo } from './api.ts';
+import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
-import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
+import { buildOrderPayload, reserveItemsOf, type OrderPayload } from './orderPayload.ts';
 import { select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
 import { epochOf, maskMobile, money, sleep } from './util.ts';
 
@@ -157,7 +157,62 @@ export type PlacedOrder = {
   order: OrderInfo;
   payload: OrderPayload;
   cancelAt: number;
+  /** 走了储值卡才有：paid=false 时订单仍是待支付，需在 cancelAt 前手动付款 */
+  cardPay?: CardPayOutcome;
 };
+
+export type CardPayOutcome = {
+  paid: boolean;
+  /** 折后应付（分） */
+  payment: number;
+  /** 支付后卡内余额（分） */
+  balance?: number;
+  error?: string;
+};
+
+/**
+ * 按小程序确认订单页的方式算储值卡折扣。只接受「恰好一张储值卡、没有别的优惠、原价与本地一致」的结果，
+ * 其余情况（无卡、券、计价不一致、接口报错）一律返回 null，退回原价建单。
+ */
+async function cardDiscount(
+  api: Api,
+  config: AppConfig,
+  cells: Cell[],
+  date: string,
+  step: (message: string) => void,
+): Promise<OptimumDiscountResult | null> {
+  if (!config.cardPay) return null;
+  const total = cells.reduce((sum, c) => sum + c.price, 0);
+  try {
+    const r = await api.optimumDiscount({
+      stadiumId: config.stadiumId,
+      reserveItems: reserveItemsOf(cells, date),
+      originalPrice: total,
+    });
+    const items = r?.discountItems ?? [];
+    const card = items[0];
+    if (
+      items.length === 1 &&
+      card.discountType === 'CARDS' &&
+      card.code &&
+      r.originPrice === total &&
+      r.discountedPrice > 0 &&
+      r.discountedPrice <= total
+    ) {
+      step(`储值卡「${card.name ?? card.code}」折后 ${money(r.discountedPrice)}（原价 ${money(total)}）`);
+      return r;
+    }
+    step(
+      items.length
+        ? `优惠计算结果不是单张储值卡（${items.map((i) => i.discountType).join('、')}），按原价建单`
+        : '账户没有可用储值卡，按原价建单',
+    );
+  } catch (error) {
+    if (error instanceof LoginExpiredError) throw error;
+    step(`储值卡优惠计算失败（${(error as Error).message}），按原价建单`);
+  }
+  return null;
+}
 
 const SLOT_TAKEN_RE = /已被|已订|已占|库存|不可订|售罄|锁定|无场|occupied|sold|stock|inventory/i;
 const AMBIGUOUS_RET_RE = /FAIL_SYS_|TIMEOUT|TIME_OUT|UNKNOWN|LIMIT_FLOW|TRAFFIC/i;
@@ -195,14 +250,16 @@ export async function placeOrder(
   const { cells, date, mobile } = options;
   const fast = Boolean(options.fast);
 
+  let card: OptimumDiscountResult | null = null;
   if (fast) {
     step('极速模式：跳过前置校验，直接建单');
+    card = await cardDiscount(api, config, cells, date, step);
   } else {
     const skus = [...new Set(cells.map((c) => c.sku))];
     const localOriginPrice = cells.reduce((sum, c) => sum + c.price, 0);
 
     // 三项只读前置校验互不依赖，并发发出省掉两次串行网络往返
-    const [check, condition, initialDiscounts] = await Promise.all([
+    const [check, condition, initialDiscounts, cardResult] = await Promise.all([
       api.checkSelectedPiece({
         stadiumId: config.stadiumId,
         reserveItems: cells.map((c) => ({
@@ -218,7 +275,9 @@ export async function placeOrder(
         commoditySkuIds: skus,
         originalPrice: localOriginPrice,
       }),
+      cardDiscount(api, config, cells, date, step),
     ]);
+    card = cardResult;
 
     if (!check.canReserve) throw new SlotTakenError(`场次校验没通过：${check.message ?? '可能刚被订走'}`);
     if (!condition.isPass) {
@@ -235,7 +294,8 @@ export async function placeOrder(
         originalPrice: check.orderPrice.originPrice,
       });
     }
-    if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts) {
+    // 走储值卡时只用 optimumDiscount 选出的那张卡，账户里别的优惠不会被带上
+    if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts && !card) {
       throw new OrderRefusedError('账户有可用优惠，本流程不会自动选券；要按原价下单请显式忽略优惠');
     }
     step(`前置校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
@@ -246,6 +306,8 @@ export async function placeOrder(
     date,
     contactMobile: mobile,
     cells,
+    discountItems: card?.discountItems,
+    payment: card?.discountedPrice,
   });
 
   options.beforeCreate?.();
@@ -262,7 +324,44 @@ export async function placeOrder(
     order,
     payload,
     cancelAt: order.orderCancelTime || payload.timestamp + 15 * 60_000,
+    cardPay: card ? await payByCard(api, order, card, step) : undefined,
   };
+}
+
+/** 建单结果的一句话付款说明：储值卡已付 / 储值卡失败要手动付 / 原价待支付 */
+export function paymentNote(placed: PlacedOrder, deadline: string): string {
+  const c = placed.cardPay;
+  if (c?.paid) return `已用储值卡支付 ${money(c.payment)}${c.balance === undefined ? '' : `，余额 ${money(c.balance)}`}`;
+  if (c) return `储值卡支付失败（${c.error}），请在 ${deadline} 前到小程序手动支付`;
+  return `请在 ${deadline} 前到小程序支付，超时自动取消`;
+}
+
+/** 建单后立刻用储值卡付款。只调一次、失败不重试也不抛错：订单已建好，最坏情况是退回手动支付 */
+async function payByCard(
+  api: Api,
+  order: OrderInfo,
+  card: OptimumDiscountResult,
+  step: (message: string) => void,
+): Promise<CardPayOutcome> {
+  const payment = card.discountedPrice;
+  try {
+    if (order.status !== 'UNPAID') throw new Error(`订单状态是 ${order.status}，不是待支付`);
+    if (!order.companyId) throw new Error('建单结果里没有 companyId');
+    const r = await api.startCardPay({
+      orderId: order.orderId,
+      franchiseCompanyId: order.companyId,
+      selectedDiscountItems: card.discountItems,
+      cardId: card.discountItems[0].code,
+    });
+    if (r?.status !== 'PAID') throw new Error(`支付返回状态 ${r?.status ?? '空'}`);
+    const balance = r.cardShowInfo?.balance ?? undefined;
+    step(`储值卡已支付 ${money(r.payment ?? payment)}${balance === undefined ? '' : `，余额 ${money(balance)}`}`);
+    return { paid: true, payment: r.payment ?? payment, balance };
+  } catch (error) {
+    const message = (error as Error).message;
+    step(`储值卡支付失败（${message}），订单仍待支付，请在 15 分钟内到小程序手动付款`);
+    return { paid: false, payment, error: message };
+  }
 }
 
 export type GrabOptions = {

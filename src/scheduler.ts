@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
-import { BURST_WINDOW_MS, currentAccount, grab, OrderUnknownError, POLL_LEAD_MS, type GrabResult } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, grab, OrderUnknownError, paymentNote, POLL_LEAD_MS, type GrabResult } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
@@ -253,12 +253,14 @@ export class Scheduler {
           task.orderId = placed.order.orderId;
           task.price = placed.order.price;
           this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`);
-          this.note(task, `请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前支付`);
-          this.notify('建单成功', `${task.date} ${window} ${money(placed.order.price)}，15 分钟内去小程序支付`);
+          const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
+          this.note(task, note);
+          this.notify(placed.cardPay?.paid ? '抢到并已付款' : '建单成功', `${task.date} ${window}｜${note}`);
           appendOrderLog({
             date: task.date,
             orderId: placed.order.orderId,
-            status: placed.order.status,
+            status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+            cardPay: placed.cardPay,
             price: placed.order.price,
             window: selection.window,
             courts: selection.plans.map((p) => p.court),

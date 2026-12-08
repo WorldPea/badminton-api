@@ -104,6 +104,32 @@ export type OrderInfo = {
   subOrders: SubOrder[];
   stadiumName?: string;
   contactMobile?: string;
+  /** 场馆所属公司；储值卡支付时作为 franchiseCompanyId 传回 */
+  companyId?: number;
+};
+
+/** 优惠项（储值卡、券等）；建单和储值卡支付时原样回传，只读取下面几个字段 */
+export type DiscountItem = {
+  discountType: string;
+  /** 卡号/券码，储值卡支付时作 cardId */
+  code: string;
+  name?: string;
+  actualDiscountAmount: number;
+  [key: string]: unknown;
+};
+
+export type OptimumDiscountResult = {
+  discountItems: DiscountItem[];
+  /** 折后应付（分） */
+  discountedPrice: number;
+  originPrice: number;
+};
+
+export type CardPayResult = {
+  status: string;
+  /** 实付（分） */
+  payment: number;
+  cardShowInfo?: { balance?: number; cardName?: string } | null;
 };
 
 export type CreateOrderResult = {
@@ -269,6 +295,48 @@ export function createApi(mtop: MtopClient) {
     async myInfo(): Promise<{ mobile?: string }> {
       const { data } = await call<{ mobile?: string }>(`${PREFIX}user.my.info`, '1.0', {});
       return data ?? {};
+    },
+
+    /** 小程序确认订单页的「最优优惠」计算：储值卡折扣在这里算出抵扣金额和折后应付 */
+    async optimumDiscount(params: {
+      stadiumId: number;
+      reserveItems: ReserveItemRequest[];
+      originalPrice: number;
+    }): Promise<OptimumDiscountResult> {
+      const { data } = await mtop.call<{ discountInOrderDetail: OptimumDiscountResult }>(
+        `${PREFIX}trade.discount.optimumDiscountCalculate`,
+        '1.0',
+        {
+          stadiumId: params.stadiumId,
+          calculateDimension: 'BY_ORDER_RESERVE',
+          reserveItems: params.reserveItems,
+          originalPrice: params.originalPrice,
+        },
+        { method: 'POST' },
+      );
+      return data.discountInOrderDetail;
+    },
+
+    /** 用储值卡余额支付已建好的订单（小程序建单后紧接着自动调用） */
+    async startCardPay(params: {
+      orderId: string;
+      franchiseCompanyId: number;
+      selectedDiscountItems: DiscountItem[];
+      cardId: string;
+    }): Promise<CardPayResult> {
+      const { data } = await mtop.call<CardPayResult>(
+        `${PREFIX}trade.pay.startCardPay`,
+        '1.0',
+        {
+          orderId: params.orderId,
+          franchiseCompanyId: params.franchiseCompanyId,
+          selectedDiscountItems: params.selectedDiscountItems,
+          tyingSelectedDiscountItems: [],
+          cardId: params.cardId,
+        },
+        { method: 'POST' },
+      );
+      return data;
     },
 
     async orderById(orderId: string): Promise<{ order: OrderInfo }> {

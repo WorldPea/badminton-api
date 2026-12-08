@@ -13,7 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -424,7 +424,8 @@ async function cmdBook(args: Args): Promise<void> {
       appendOrderLog({
         date,
         orderId: placed.order.orderId,
-        status: placed.order.status,
+        status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+        cardPay: placed.cardPay,
         price: placed.order.price,
         window: selection.window,
         courts: selection.plans.map((p) => p.court),
@@ -433,8 +434,9 @@ async function cmdBook(args: Args): Promise<void> {
         account: await currentAccount(api),
       });
       console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
-      console.log(`  请在 ${formatMs(placed.cancelAt, config.release.tzOffset)} 前到小程序「我的 → 场馆订单」支付，超时自动取消。`);
-      notify('建单成功', `${date} ${selection.window.join('-')} ${money(placed.order.price)}，15 分钟内去支付`);
+      const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
+      console.log(`  ${note}`);
+      notify(placed.cardPay?.paid ? '抢到并已付款' : '建单成功', `${date} ${selection.window.join('-')}｜${note}`);
     }
   }
 }

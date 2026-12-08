@@ -15,6 +15,10 @@ export type OrderPayloadInput = {
   date: string;
   contactMobile: string;
   cells: Cell[];
+  /** 储值卡等优惠项（来自 optimumDiscount），不传就是原价建单 */
+  discountItems?: unknown[];
+  /** 折后应付（分），和 discountItems 一起传 */
+  payment?: number;
   /** 测试用，指定就不生成 */
   timestamp?: number;
   nonce?: string;
@@ -28,6 +32,20 @@ export type OrderPayload = {
   reserveIds: string[];
   total: number;
 };
+
+/** 建单与优惠计算共用的场次明细 */
+export function reserveItemsOf(cells: Cell[], date: string) {
+  return cells.map((c) => ({
+    reserveCalculateType: 'PIECE_ORDER' as const,
+    commoditySkuId: c.sku,
+    reservePrice: c.price,
+    reserveId: c.reserveId,
+    startDate: date,
+    endDate: date,
+    startTime: c.startTime,
+    endTime: c.endTime,
+  }));
+}
 
 export function buildOrderPayload(input: OrderPayloadInput): OrderPayload {
   const timestamp = input.timestamp ?? Date.now();
@@ -46,21 +64,12 @@ export function buildOrderPayload(input: OrderPayloadInput): OrderPayload {
   const data = {
     stadiumId: input.stadiumId,
     totalAmount: total,
-    mainTotalPayment: total,
-    payment: total,
-    discountItems: [] as unknown[],
+    mainTotalPayment: input.payment ?? total,
+    payment: input.payment ?? total,
+    discountItems: input.discountItems ?? ([] as unknown[]),
     tyingDiscountItems: [] as unknown[],
     requestItems,
-    reserveItems: input.cells.map((c) => ({
-      reserveCalculateType: 'PIECE_ORDER',
-      commoditySkuId: c.sku,
-      reservePrice: c.price,
-      reserveId: c.reserveId,
-      startDate: input.date,
-      endDate: input.date,
-      startTime: c.startTime,
-      endTime: c.endTime,
-    })),
+    reserveItems: reserveItemsOf(input.cells, input.date),
     contactMobile: input.contactMobile,
     businessInfo: { reserveIds },
     disPoint: DIS_POINT,

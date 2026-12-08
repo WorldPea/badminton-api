@@ -429,10 +429,12 @@ async function onBook() {
     box.innerHTML = `<div class="order-card">
         <div>建单成功：<code>${order.orderId}</code></div>
         <div>${money(order.price)}｜${orderStatus(order.status).text}｜子订单 ${order.subOrders.length} 张</div>
-        <div>请在 <b id="deadline">${data.cancelAtText}</b> 前到小程序支付（<span id="left"></span>）</div>
+        ${data.cardPay?.paid
+          ? `<div>${data.paymentNote}</div>`
+          : `${data.cardPay ? `<div>储值卡支付失败：${data.cardPay.error}</div>` : ''}<div>请在 <b id="deadline">${data.cancelAtText}</b> 前到小程序支付（<span id="left"></span>）</div>`}
       </div>
       <div style="margin-top:10px"><button class="small danger" id="cancel-order">取消这张单</button></div>`;
-    startCountdown(data.cancelAt);
+    if (!data.cardPay?.paid) startCountdown(data.cancelAt);
     $('cancel-order').onclick = () => refundOrder(order.orderId);
     loadOrders();
   } catch (error) {

@@ -8,6 +8,7 @@ import {
   OrderRefusedError,
   OrderUnknownError,
   pagePlan,
+  placeOrder,
   type GrabOptions,
 } from './domain.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
@@ -539,4 +540,103 @@ test('grab：捡漏出错退避上限不小于基础间隔', async () => {
   assert.equal(result.kind, 'not-enough');
   // 若退避仍被 2000ms 封顶，这里会只有 ≈2000ms
   assert.ok(elapsed >= 2095, `退避应 ≥ 基础间隔 2100ms，实际 ${elapsed}ms`);
+});
+
+// ---------- 储值卡 ----------
+
+const cardCells = [
+  { court: 'B7', startTime: '20:00', endTime: '21:00', price: 8000, sku: 'sku-1', pieceId: 1, reserveId: 'r1' },
+  { court: 'B7', startTime: '21:00', endTime: '22:00', price: 8000, sku: 'sku-1', pieceId: 2, reserveId: 'r2' },
+];
+const cardItem = { discountType: 'CARDS', code: '63322412', name: '大牛卡', actualDiscountAmount: 1920, id: 'x' };
+
+/** 记录入参的假接口 */
+function recordingApi(script: Record<string, (args: any) => unknown>) {
+  const args: Record<string, any[]> = {};
+  const api = new Proxy({} as Api, {
+    get: (_, name: string) => name === 'then' ? undefined : async (arg: unknown) => {
+      (args[name] ??= []).push(arg);
+      const fn = script[name];
+      if (!fn) throw new Error(`没预期会调用 ${name}`);
+      return fn(arg);
+    },
+  });
+  return { api, args };
+}
+
+const cardConfig: AppConfig = { ...config, cardPay: true };
+const unpaid = { order: { orderId: 'o-9', status: 'UNPAID', price: 16000, companyId: 777, orderCancelTime: 0, subOrders: [] } };
+
+test('储值卡：带卡折扣建单并立即用余额支付', async () => {
+  const { api, args } = recordingApi({
+    optimumDiscount: () => ({ discountItems: [cardItem], discountedPrice: 14080, originPrice: 16000 }),
+    createOrder: () => unpaid,
+    startCardPay: () => ({ status: 'PAID', payment: 14080, cardShowInfo: { balance: 100000 } }),
+  });
+  const placed = await placeOrder(api, cardConfig, { date: '2026-12-15', cells: cardCells, mobile: '', fast: true });
+
+  assert.equal(args.optimumDiscount[0].originalPrice, 16000);
+  assert.equal(args.optimumDiscount[0].reserveItems[1].reserveId, 'r2');
+  const data = args.createOrder[0].data;
+  assert.equal(data.totalAmount, 16000);
+  assert.equal(data.payment, 14080);
+  assert.equal(data.mainTotalPayment, 14080);
+  assert.deepEqual(JSON.parse(data.discountItems), [cardItem]);
+  assert.deepEqual(args.startCardPay[0], {
+    orderId: 'o-9',
+    franchiseCompanyId: 777,
+    selectedDiscountItems: [cardItem],
+    cardId: '63322412',
+  });
+  assert.deepEqual(placed.cardPay, { paid: true, payment: 14080, balance: 100000 });
+});
+
+test('储值卡：非极速模式下有卡不因「有可用优惠」拒单', async () => {
+  const { api, args } = recordingApi({
+    checkSelectedPiece: () => ({ canReserve: true, message: null, orderPrice: { originPrice: 16000, discountedPrice: 16000 } }),
+    conditionCheck: () => ({ isPass: true }),
+    totalDiscountItems: () => ({ discountItems: [cardItem] }),
+    optimumDiscount: () => ({ discountItems: [cardItem], discountedPrice: 14080, originPrice: 16000 }),
+    createOrder: () => unpaid,
+    startCardPay: () => ({ status: 'PAID', payment: 14080 }),
+  });
+  const placed = await placeOrder(api, cardConfig, { date: '2026-12-15', cells: cardCells, mobile: '' });
+  assert.equal(args.createOrder.length, 1);
+  assert.equal(placed.cardPay?.paid, true);
+});
+
+test('储值卡：支付失败不抛错、不重试，订单照常返回', async () => {
+  const { api, args } = recordingApi({
+    optimumDiscount: () => ({ discountItems: [cardItem], discountedPrice: 14080, originPrice: 16000 }),
+    createOrder: () => unpaid,
+    startCardPay: () => { throw new MtopError('余额不足', 'startCardPay', ['FAIL_BIZ_X::余额不足']); },
+  });
+  const placed = await placeOrder(api, cardConfig, { date: '2026-12-15', cells: cardCells, mobile: '', fast: true });
+  assert.equal(args.startCardPay.length, 1);
+  assert.equal(placed.order.orderId, 'o-9');
+  assert.equal(placed.cardPay?.paid, false);
+  assert.match(placed.cardPay?.error ?? '', /余额不足/);
+});
+
+test('储值卡：优惠结果不是单张储值卡时按原价建单、不支付', async () => {
+  const { api, args } = recordingApi({
+    optimumDiscount: () => ({
+      discountItems: [{ discountType: 'COUPON', code: 'c1', actualDiscountAmount: 500 }],
+      discountedPrice: 15500,
+      originPrice: 16000,
+    }),
+    createOrder: () => unpaid,
+  });
+  const placed = await placeOrder(api, cardConfig, { date: '2026-12-15', cells: cardCells, mobile: '', fast: true });
+  const data = args.createOrder[0].data;
+  assert.equal(data.payment, 16000);
+  assert.equal(data.discountItems, '[]');
+  assert.equal(placed.cardPay, undefined);
+});
+
+test('储值卡：未开启 cardPay 时不调优惠计算', async () => {
+  const { api, args } = recordingApi({ createOrder: () => unpaid });
+  const placed = await placeOrder(api, config, { date: '2026-12-15', cells: cardCells, mobile: '', fast: true });
+  assert.equal(args.optimumDiscount, undefined);
+  assert.equal(placed.cardPay, undefined);
 });
