@@ -174,7 +174,7 @@ export type CardPayOutcome = {
  * 按小程序确认订单页的方式算储值卡折扣。只接受「恰好一张储值卡、没有别的优惠、原价与本地一致」的结果，
  * 其余情况（无卡、券、计价不一致、接口报错）一律返回 null，退回原价建单。
  */
-async function cardDiscount(
+export async function cardDiscount(
   api: Api,
   config: AppConfig,
   cells: Cell[],
@@ -214,8 +214,8 @@ async function cardDiscount(
   return null;
 }
 
-const SLOT_TAKEN_RE = /已被|已订|已占|库存|不可订|售罄|锁定|无场|occupied|sold|stock|inventory/i;
-const AMBIGUOUS_RET_RE = /FAIL_SYS_|TIMEOUT|TIME_OUT|UNKNOWN|LIMIT_FLOW|TRAFFIC/i;
+export const SLOT_TAKEN_RE = /已被|已订|已占|库存|不可订|售罄|锁定|无场|occupied|sold|stock|inventory/i;
+export const AMBIGUOUS_RET_RE = /FAIL_SYS_|TIMEOUT|TIME_OUT|UNKNOWN|LIMIT_FLOW|TRAFFIC/i;
 
 /**
  * 区分 createOrder 的报错：
@@ -364,7 +364,7 @@ export function orderNotice(
 }
 
 /** 建单后立刻用储值卡付款。只调一次、失败不重试也不抛错：订单已建好，最坏情况是退回手动支付 */
-async function payByCard(
+export async function payByCard(
   api: Api,
   order: OrderInfo,
   card: OptimumDiscountResult,

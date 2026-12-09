@@ -1,0 +1,184 @@
+import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
+import type { AppConfig } from './config.ts';
+import { AMBIGUOUS_RET_RE, cardDiscount, fetchMatrix } from './domain.ts';
+import { LoginExpiredError, MtopError } from './mtop.ts';
+import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
+import { isPreSellable, tileCourt, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+
+/**
+ * 准点狙击：开售前把候选场和储值卡折扣备好，按服务器时间让第一张建单刚好在开售后到达，之后按返回结果逐发补枪。
+ *
+ * 2026-12-09 实测的网关规则决定了打法（见 README「准点狙击」）：
+ * - 同一账号同一时刻只能有一张建单在处理，并发的第二张返回 FAIL_BIZ_ACTION_TOO_FREQUENT；
+ * - 名额检查在业务校验之前：开售前到达、注定被拒的建单也会占住名额直到它被拒；
+ * - 被拒的建单返回后立刻可以再发；建单成功后有 5 秒以上冷却（FAIL_BIZ_ORDER_CREATE_RATE_LIMIT）。
+ * 所以不能并发、不能提前连发，只能「一发打准，返回即补」。
+ */
+
+export type SnipeTarget = {
+  window: [string, string];
+  court: string;
+  cells: Cell[];
+};
+
+export type SnipeCandidate = SnipeTarget & {
+  /** 预先算好的储值卡折扣；null = 原价建单 */
+  card: OptimumDiscountResult | null;
+};
+
+export type Shot = {
+  n: number;
+  court: string;
+  /** 发出 / 返回时刻，相对开售时刻的毫秒数（按服务器时间） */
+  sentAt: number;
+  backAt: number;
+  result: string;
+};
+
+export type ChainResult =
+  | { kind: 'ordered'; candidate: SnipeCandidate; order: OrderInfo; payload: OrderPayload; shots: Shot[] }
+  /** 候选全部被抢 / 打满发数 / 过了截止：订单肯定没建成，可以继续轮询兜底 */
+  | { kind: 'exhausted'; reason: string; shots: Shot[] }
+  /** 结果说不清（超时、系统错误、成功冷却）：服务端可能已建单，不能再发 */
+  | { kind: 'unknown'; reason: string; shots: Shot[] };
+
+/** 纯函数：按窗口优先级、再按场地优先级列出开售前就能确定的候选（只支持每次 1 块场） */
+export function snipeTargets(records: MatrixCourt[], plan: Plan): SnipeTarget[] {
+  const byName = new Map(records.map((c) => [c.name, c]));
+  const out: SnipeTarget[] = [];
+  for (const window of plan.windows) {
+    for (const court of plan.courts) {
+      const c = byName.get(court);
+      if (!c) continue;
+      const cells = tileCourt(c, window, isPreSellable);
+      if (cells) out.push({ window, court, cells });
+    }
+  }
+  return out;
+}
+
+/** 开售前备单：读整页矩阵列候选，每个候选单独算储值卡折扣（折扣入参绑定具体场次，不能共用） */
+export async function prearm(
+  api: Api,
+  config: AppConfig,
+  date: string,
+  plan: Plan,
+  log: (text: string) => void,
+  maxCandidates = 4,
+): Promise<SnipeCandidate[]> {
+  const targets = snipeTargets(await fetchMatrix(api, config, date), plan).slice(0, maxCandidates);
+  const quiet = () => {};
+  return Promise.all(
+    targets.map(async (t) => ({ ...t, card: await cardDiscount(api, config, t.cells, date, quiet) })),
+  );
+}
+
+/** 场被别人订走（窄口径：「不可订」「无场」可能是未开售的措辞，不算） */
+const TAKEN_RE = /INVENTORY|已被|已订|已占|售罄|锁定|库存|occupied|sold/i;
+/** 储值卡/计价相关的拒单：去掉折扣按原价再打 */
+const CARD_RE = /DISCOUNT|CARD|PAYMENT|PRICE|优惠|储值|金额|价格/i;
+
+export type ShotKind = 'taken' | 'busy' | 'cooldown' | 'unknown' | 'card' | 'retry';
+
+/** 纯函数：一发建单失败后怎么办 */
+export function classifyShot(error: unknown): ShotKind {
+  if (!(error instanceof MtopError) || error.ret.length === 0) return 'unknown';
+  const joined = error.ret.join(',');
+  if (/ACTION_TOO_FREQUENT/.test(joined)) return 'busy';
+  if (/ORDER_CREATE_RATE_LIMIT/.test(joined)) return 'cooldown';
+  if (AMBIGUOUS_RET_RE.test(joined) || !/FAIL_BIZ_/.test(joined)) return 'unknown';
+  if (TAKEN_RE.test(joined)) return 'taken';
+  if (CARD_RE.test(joined)) return 'card';
+  return 'retry';
+}
+
+export type ChainOptions = {
+  stadiumId: number;
+  date: string;
+  mobile: string;
+  candidates: SnipeCandidate[];
+  /** 开售时刻（服务器毫秒），用来把日志换算成相对时间 */
+  releaseAt: number;
+  /** 服务器当前时间 */
+  now: () => number;
+  /** 最多发几张建单 */
+  maxShots: number;
+  /** 过了这个服务器时刻不再补枪 */
+  deadline: number;
+  isAlive?: () => boolean;
+};
+
+/**
+ * 从第一个候选开始逐发建单，每发返回后立刻决定下一发：
+ * 成功 → 结束；被订走 → 换下一个候选；未开售等业务拒单 → 同一候选再打；
+ * 名额被占（busy）→ 稍等 20ms 再打；卡/计价拒单 → 去掉折扣再打；
+ * 超时 / 系统错误 / 成功冷却 → 结果未知，停。登录失效直接抛出。
+ */
+export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult> {
+  const alive = o.isAlive ?? (() => true);
+  const shots: Shot[] = [];
+  const cands = o.candidates.map((c) => ({ ...c }));
+  let i = 0;
+  while (i < cands.length) {
+    if (shots.length >= o.maxShots) return { kind: 'exhausted', reason: `打满 ${o.maxShots} 发`, shots };
+    if (o.now() > o.deadline) return { kind: 'exhausted', reason: '过了补枪截止时刻', shots };
+    if (!alive()) return { kind: 'exhausted', reason: '任务已取消', shots };
+
+    const c = cands[i];
+    const payload = buildOrderPayload({
+      stadiumId: o.stadiumId,
+      date: o.date,
+      contactMobile: o.mobile,
+      cells: c.cells,
+      discountItems: c.card?.discountItems,
+      payment: c.card?.discountedPrice,
+    });
+    const sent = o.now();
+    const shot: Shot = { n: shots.length + 1, court: c.court, sentAt: sent - o.releaseAt, backAt: 0, result: '' };
+    shots.push(shot);
+    try {
+      const r = await api.createOrder({ data: payload.data, sign: payload.sign });
+      shot.backAt = o.now() - o.releaseAt;
+      shot.result = 'SUCCESS';
+      return { kind: 'ordered', candidate: c, order: r.order, payload, shots };
+    } catch (error) {
+      shot.backAt = o.now() - o.releaseAt;
+      if (error instanceof LoginExpiredError) throw error;
+      shot.result = error instanceof MtopError ? error.ret.join(',') || error.message : (error as Error).message;
+      switch (classifyShot(error)) {
+        case 'taken':
+          i += 1;
+          break;
+        case 'busy':
+          await new Promise((r) => setTimeout(r, 20));
+          break;
+        case 'card':
+          if (!c.card) return { kind: 'exhausted', reason: `建单被拒：${shot.result}`, shots };
+          c.card = null;
+          break;
+        case 'retry':
+          break;
+        case 'cooldown':
+        case 'unknown':
+          return { kind: 'unknown', reason: shot.result, shots };
+      }
+    }
+  }
+  return { kind: 'exhausted', reason: '候选场都被订走了', shots };
+}
+
+/** 把一发发的经过压成一行日志 */
+export function shotsText(shots: Shot[]): string {
+  const t = (ms: number) => `T${ms >= 0 ? '+' : ''}${Math.round(ms)}ms`;
+  return shots.map((s) => `#${s.n} ${s.court} 发 ${t(s.sentAt)} 回 ${t(s.backAt)} ${s.result.split('::')[0]}`).join('；');
+}
+
+/** 候选转成和轮询抢场一样的 Selection，复用下单通知与记录 */
+export function selectionOf(c: SnipeCandidate): Selection {
+  return {
+    window: c.window,
+    plans: [{ court: c.court, cells: c.cells }],
+    totalPrice: c.cells.reduce((sum, x) => sum + x.price, 0),
+    hours: c.cells.reduce((sum, x) => sum + (toMinutes(x.endTime) - toMinutes(x.startTime)) / 60, 0),
+  };
+}

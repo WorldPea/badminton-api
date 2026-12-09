@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { defaultTransport, type Transport, type TransportResponse } from './transport.ts';
 
 /**
  * 阿里 MTOP 网关客户端。
@@ -116,6 +117,7 @@ export class MtopClient {
   lastLatencyMs = 0;
 
   private onRenew?: (c: string) => void;
+  private transport: Transport;
 
   constructor(
     credentials: Credentials,
@@ -125,6 +127,8 @@ export class MtopClient {
       verbose?: boolean;
       /** c 被网关换新时回调，用来把新 c 落盘，省掉下次启动的一次失败重试 */
       onRenew?: (c: string) => void;
+      /** 缺省走 h2 长连接（见 transport.ts），单测可注入 */
+      transport?: Transport;
     } = {},
   ) {
     this.credentials = credentials;
@@ -132,6 +136,7 @@ export class MtopClient {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.verbose = options.verbose ?? false;
     this.onRenew = options.onRenew;
+    this.transport = options.transport ?? defaultTransport;
   }
 
   get token(): string {
@@ -185,15 +190,10 @@ export class MtopClient {
       }
 
       const started = Date.now();
-      const res = await fetch(url, {
-        method,
-        headers,
-        body,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
+      const res = await this.transport(url, { method, headers, body, timeoutMs: this.timeoutMs });
       this.lastLatencyMs = Date.now() - started;
 
-      const text = await res.text();
+      const text = res.text;
       let json: Record<string, unknown>;
       try {
         json = JSON.parse(text) as Record<string, unknown>;
@@ -232,10 +232,8 @@ export class MtopClient {
     }
   }
 
-  private cFromSetCookie(res: Response): string | null {
-    const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
-    if (!getSetCookie) return null;
-    const jar = parseCookies(getSetCookie.call(res.headers));
+  private cFromSetCookie(res: TransportResponse): string | null {
+    const jar = parseCookies(res.setCookies);
     const tk = jar['_m_h5_tk'];
     const enc = jar['_m_h5_tk_enc'];
     return tk && enc ? `${tk};${enc}` : null;

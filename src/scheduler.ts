@@ -2,20 +2,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Api } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
+import { mtopPool, serverClock, type ServerClock } from './clock.ts';
 import {
   BURST_WINDOW_MS,
   currentAccount,
   grab,
   orderNotice,
   OrderUnknownError,
+  payByCard,
   paymentNote,
   POLL_LEAD_MS,
   WATCH_SLOW_INTERVAL_MS,
   watchHotFrom,
   type GrabResult,
+  type PlacedOrder,
 } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
-import type { Plan } from './select.ts';
+import type { Plan, Selection } from './select.ts';
+import { fireChain, prearm, selectionOf, shotsText, type SnipeCandidate } from './snipe.ts';
 import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
 
 /**
@@ -74,6 +78,15 @@ const WARMUP_MIN_LEAD_MS = 10_000;
 const CANCEL_CHECK_MS = 500;
 /** 捡漏暂停后多久验证一次登录态是否恢复 */
 const LOGIN_RETRY_MS = 30_000;
+/** 准点狙击：离开售不足这么久就来不及备单校时，直接走轮询 */
+const SNIPE_MIN_LEAD_MS = 2 * 60_000;
+/** 开售前 90 秒备单（读矩阵、算折扣），60 秒精校时，15 秒复核并开始保活连接 */
+const PREARM_LEAD_MS = 90_000;
+const CALIBRATE_LEAD_MS = 60_000;
+const FINAL_LEAD_MS = 15_000;
+/** 一次狙击最多发几张建单、补枪到开售后几秒为止 */
+const SNIPE_MAX_SHOTS = 8;
+const SNIPE_WINDOW_MS = 5_000;
 
 export type TaskInput = {
   date: string;
@@ -103,6 +116,9 @@ export type SchedulerDeps = {
   loginRetryMs?: number;
   /** 捡漏低频阶段的间隔，0 = 不分阶段（单测用） */
   watchSlowIntervalMs?: number;
+  /** 准点狙击用的服务器时钟与连接保活（单测可注入） */
+  clock?: Pick<ServerClock, 'calibrate' | 'now' | 'waitUntil' | 'rtt'>;
+  keepWarm?: (untilMs: number) => void;
 };
 
 export class Scheduler {
@@ -114,6 +130,8 @@ export class Scheduler {
   private tasksPath: string;
   private loginRetryMs: number;
   private watchSlowIntervalMs: number;
+  private clock: NonNullable<SchedulerDeps['clock']>;
+  private keepWarm: NonNullable<SchedulerDeps['keepWarm']>;
 
   constructor(deps: SchedulerDeps) {
     this.getApi = deps.getApi;
@@ -122,6 +140,8 @@ export class Scheduler {
     this.tasksPath = deps.tasksPath ?? TASKS_PATH;
     this.loginRetryMs = deps.loginRetryMs ?? LOGIN_RETRY_MS;
     this.watchSlowIntervalMs = deps.watchSlowIntervalMs ?? WATCH_SLOW_INTERVAL_MS;
+    this.clock = deps.clock ?? serverClock;
+    this.keepWarm = deps.keepWarm ?? ((until) => mtopPool.keepWarm(1000, until));
     this.load();
     for (const task of this.tasks.values()) {
       if (task.status !== 'waiting' && task.status !== 'running') continue;
@@ -222,6 +242,8 @@ export class Scheduler {
 
   private async run(task: Task): Promise<void> {
     try {
+      // 极速定时抢场先打准点狙击；没打中（候选全被订走等）再落到下面的轮询兜底
+      if (this.canSnipe(task) && (await this.runSnipe(task))) return;
       // 捡漏 releaseAt = 创建时刻，prepare() 会直接返回，跳过开售前预检与预热
       if (!(await this.prepare(task))) return;
 
@@ -266,36 +288,155 @@ export class Scheduler {
         case 'dry-run':
           this.finish(task, 'success', `命中但未下单（只探路），合计 ${money(result.selection.totalPrice)}`);
           return;
-        case 'ordered': {
-          const { placed, selection } = result;
-          task.orderId = placed.order.orderId;
-          task.price = placed.order.price;
-          this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`);
-          const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
-          this.note(task, note);
-          const notice = orderNotice(task.date, selection, placed, formatMs(placed.cancelAt, config.release.tzOffset));
-          this.notify(notice.title, notice.text);
-          appendOrderLog({
-            date: task.date,
-            orderId: placed.order.orderId,
-            status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
-            cardPay: placed.cardPay,
-            price: placed.order.price,
-            window: selection.window,
-            courts: selection.plans.map((p) => p.court),
-            reserveIds: placed.payload.reserveIds,
-            via: watch ? 'watch' : 'scheduler',
-            taskId: task.id,
-            account: await currentAccount(api),
-          });
+        case 'ordered':
+          await this.onOrdered(task, result.selection, result.placed, config, api, watch ? 'watch' : 'scheduler');
           return;
-        }
       }
     } catch (error) {
       if (!this.alive(task)) return;
       const message = (error as Error).message;
       this.finish(task, 'failed', message);
       if (error instanceof OrderUnknownError) this.notify('建单结果未知', message);
+    }
+  }
+
+  /** 建单成功后的收尾：任务置成功、通知、写订单记录 */
+  private async onOrdered(
+    task: Task,
+    selection: Selection,
+    placed: PlacedOrder,
+    config: AppConfig,
+    api: Api,
+    via: string,
+  ): Promise<void> {
+    task.orderId = placed.order.orderId;
+    task.price = placed.order.price;
+    this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`);
+    const deadline = formatMs(placed.cancelAt, config.release.tzOffset);
+    this.note(task, paymentNote(placed, deadline));
+    const notice = orderNotice(task.date, selection, placed, deadline);
+    this.notify(notice.title, notice.text);
+    appendOrderLog({
+      date: task.date,
+      orderId: placed.order.orderId,
+      status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+      cardPay: placed.cardPay,
+      price: placed.order.price,
+      window: selection.window,
+      courts: selection.plans.map((p) => p.court),
+      reserveIds: placed.payload.reserveIds,
+      via,
+      taskId: task.id,
+      account: await currentAccount(api),
+    });
+  }
+
+  /** 准点狙击只用于：极速定时抢场、真下单、每次 1 块场、离开售还够时间备单校时 */
+  private canSnipe(task: Task): boolean {
+    return (
+      task.mode !== 'watch' &&
+      Boolean(task.fast) &&
+      task.confirm &&
+      task.plan.courtsNeeded === 1 &&
+      task.releaseAt - Date.now() >= SNIPE_MIN_LEAD_MS
+    );
+  }
+
+  /**
+   * 准点狙击（见 snipe.ts）：T-5 分钟预检登录态 → T-90 秒备单 → T-60 秒精校时 → T-15 秒复核并保活连接
+   * → 第一发按服务器时间在开售后约一个往返到达 → 按返回逐发补枪。
+   * 返回 true = 任务已有结论（成功 / 结果未知 / 取消）；false = 没打中，交给轮询兜底。
+   */
+  private async runSnipe(task: Task): Promise<boolean> {
+    const T = task.releaseAt;
+    this.note(task, `等待开售 ${task.releaseText}（准点狙击）`);
+    if (!(await this.sleepUntil(task, T - PREFLIGHT_LEAD_MS))) return true;
+    if (!(await this.preflightLoop(task))) return true;
+
+    if (!(await this.sleepUntil(task, T - PREARM_LEAD_MS))) return true;
+    let candidates: SnipeCandidate[];
+    try {
+      const { api, config } = this.getApi();
+      candidates = await prearm(api, config, task.date, task.plan, (t) => this.note(task, t));
+    } catch (error) {
+      this.note(task, `开售前备单失败：${(error as Error).message}，改用轮询`);
+      return false;
+    }
+    if (!candidates.length) {
+      this.note(task, '开售前没有能抢的候选（目标场库存都是 0），改用轮询');
+      return false;
+    }
+    this.note(
+      task,
+      `备单：${candidates.map((c) => `${c.court}（${c.card ? `卡后 ${money(c.card.discountedPrice)}` : `原价 ${money(c.cells.reduce((n, x) => n + x.price, 0))}`}）`).join(' › ')}`,
+    );
+
+    if (!(await this.sleepUntil(task, T - CALIBRATE_LEAD_MS))) return true;
+    await this.calibrate(task, 12, '校时');
+    if (!(await this.sleepUntil(task, T - FINAL_LEAD_MS))) return true;
+    await this.calibrate(task, 4, '复核校时');
+    this.keepWarm(T + SNIPE_WINDOW_MS);
+
+    const { api, config } = this.getApi();
+    const margin = config.snipeMarginMs ?? Math.max(5, Math.ceil(this.clock.rtt));
+    const sendAt = T + margin - this.clock.rtt / 2;
+    task.status = 'running';
+    task.startedAt = Date.now();
+    // 开售前就落盘「建单中」：狙击期间服务重启，重启后按结果未知处理，不会再打一遍
+    task.creatingAt = Date.now();
+    this.note(task, `第一发定在开售后 ${(sendAt - T).toFixed(1)}ms 发出，预计开售后 ${margin}ms 到达`);
+    if (!(await this.clock.waitUntil(sendAt, () => this.alive(task)))) return true;
+
+    let chain;
+    try {
+      chain = await fireChain(api, {
+        stadiumId: config.stadiumId,
+        date: task.date,
+        mobile: task.mobile,
+        candidates,
+        releaseAt: T,
+        now: () => this.clock.now(),
+        maxShots: SNIPE_MAX_SHOTS,
+        deadline: T + SNIPE_WINDOW_MS,
+        isAlive: () => this.alive(task),
+      });
+    } catch (error) {
+      // 登录失效：建单被会话校验拒绝，订单没建成
+      task.creatingAt = undefined;
+      throw error;
+    }
+    this.note(task, `狙击：${shotsText(chain.shots)}`);
+
+    if (chain.kind === 'ordered') {
+      const placed: PlacedOrder = {
+        order: chain.order,
+        payload: chain.payload,
+        cancelAt: chain.order.orderCancelTime || chain.payload.timestamp + 15 * 60_000,
+        cardPay: chain.candidate.card
+          ? await payByCard(api, chain.order, chain.candidate.card, (t) => this.note(task, t))
+          : undefined,
+      };
+      await this.onOrdered(task, selectionOf(chain.candidate), placed, config, api, 'snipe');
+      return true;
+    }
+    if (chain.kind === 'unknown') {
+      const message = `建单结果未知（${chain.reason}），请到小程序「我的 → 场馆订单」核对`;
+      this.finish(task, 'failed', message);
+      this.notify('建单结果未知', `${task.date}：${message}`);
+      return true;
+    }
+    task.creatingAt = undefined;
+    this.note(task, `狙击没中（${chain.reason}），转入轮询兜底`);
+    return !this.alive(task);
+  }
+
+  /** 校时失败不致命：沿用上一次的偏差（首次就是 0，等同信任本机时钟） */
+  private async calibrate(task: Task, n: number, label: string): Promise<void> {
+    try {
+      const e = await this.clock.calibrate(n);
+      this.note(task, `${label}：服务器比本机${e.offset >= 0 ? '快' : '慢'} ${Math.abs(e.offset)}ms，最短往返 ${Math.round(e.rtt)}ms`);
+    } catch (error) {
+      this.note(task, `${label}失败：${(error as Error).message}，沿用上次偏差`);
     }
   }
 
@@ -420,12 +561,7 @@ export class Scheduler {
 
     if (task.releaseAt - Date.now() > PREFLIGHT_MIN_LEAD_MS) {
       if (!(await this.sleepUntil(task, task.releaseAt - PREFLIGHT_LEAD_MS))) return false;
-      let notified = false;
-      while (!(await this.preflight(task, !notified))) {
-        notified = true;
-        if (task.releaseAt - Date.now() < PREFLIGHT_RETRY_MS + 10_000) break;
-        if (!(await this.sleepUntil(task, Date.now() + PREFLIGHT_RETRY_MS))) return false;
-      }
+      if (!(await this.preflightLoop(task))) return false;
     }
 
     if (task.releaseAt - Date.now() > WARMUP_MIN_LEAD_MS) {
@@ -434,6 +570,17 @@ export class Scheduler {
     }
 
     return this.sleepUntil(task, startAt);
+  }
+
+  /** 预检登录态，失败每 30 秒重试到离开售不足 40 秒；中途被取消返回 false */
+  private async preflightLoop(task: Task): Promise<boolean> {
+    let notified = false;
+    while (!(await this.preflight(task, !notified))) {
+      notified = true;
+      if (task.releaseAt - Date.now() < PREFLIGHT_RETRY_MS + 10_000) break;
+      if (!(await this.sleepUntil(task, Date.now() + PREFLIGHT_RETRY_MS))) return false;
+    }
+    return this.alive(task);
   }
 
   /** 开抢前几秒打一次轻请求，把 HTTPS keep-alive 连接热好并刷新 c 令牌；失败不终止任务 */

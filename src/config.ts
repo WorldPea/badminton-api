@@ -33,6 +33,8 @@ export type AppConfig = {
   cardPay?: boolean;
   /** Server酱 SendKey：配了就把抢到/失败/登录态失效等通知同时推到微信 */
   serverChanKey?: string;
+  /** 准点狙击：第一发建单预计在开售后多少毫秒到达；不填 = 实测往返耗时（保证不早到） */
+  snipeMarginMs?: number;
 };
 
 export const DEFAULT_CONFIG: AppConfig = {

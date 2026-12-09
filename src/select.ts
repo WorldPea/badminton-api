@@ -47,6 +47,14 @@ export function isBookable(row: MatrixRow): boolean {
   );
 }
 
+/**
+ * 开售前也算「能抢」的格子：库存 1、没锁、不是本人订单，**不看 inSell**。
+ * 开售前 inSell 恒为 NO_AVALIABLE_FOR_SALE，isBookable 恒为 false；库存已是 0 的格子（被内部占用）开售后也订不到，直接剔除。
+ */
+export function isPreSellable(row: MatrixRow): boolean {
+  return row.inventory === 1 && row.lock !== true && !row.curUserOrder;
+}
+
 function cellOf(court: string, row: MatrixRow): Cell {
   return {
     court,
@@ -63,11 +71,15 @@ function cellOf(court: string, row: MatrixRow): Cell {
  * 用一个场地上「可订且首尾相接」的格子铺满窗口，铺不满返回 null。
  * 兼容 1 小时格和 20:00–22:00 这种 2 小时合并格。
  */
-export function tileCourt(court: MatrixCourt, window: [string, string]): Cell[] | null {
+export function tileCourt(
+  court: MatrixCourt,
+  window: [string, string],
+  bookable: (row: MatrixRow) => boolean = isBookable,
+): Cell[] | null {
   const from = toMinutes(window[0]);
   const to = toMinutes(window[1]);
   const rows = court.rowList
-    .filter((r) => isBookable(r) && toMinutes(r.startTime) >= from && toMinutes(r.endTime) <= to)
+    .filter((r) => bookable(r) && toMinutes(r.startTime) >= from && toMinutes(r.endTime) <= to)
     .sort((a, b) => toMinutes(a.startTime) - toMinutes(b.startTime));
 
   const picked: Cell[] = [];
