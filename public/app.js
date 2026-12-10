@@ -157,8 +157,18 @@ function renderMatrix(data) {
       } else if (cell.bookable) {
         td.className = 'cell ok';
         td.dataset.tier = cell.price <= 6000 ? 1 : cell.price <= 9000 ? 2 : cell.price <= 13000 ? 3 : 4;
-        td.title = `${row.court} ${cell.startTime}-${cell.endTime} · 点击填入抢场`;
-        td.textContent = cell.label;
+        td.title = `${row.court} ${cell.startTime}-${cell.endTime}${cell.cardPrice != null ? ` · 储值卡 ${money(cell.cardPrice)}` : ''} · 点击填入抢场`;
+        if (cell.cardPrice != null) {
+          const main = document.createElement('span');
+          main.className = 'price-main';
+          main.textContent = cell.label;
+          const card = document.createElement('span');
+          card.className = 'card-price';
+          card.textContent = String(+(cell.cardPrice / 100).toFixed(2));
+          td.append(main, card);
+        } else {
+          td.textContent = cell.label;
+        }
         td.onclick = () => pickCellIntoForm(row.court, cell);
       } else if (cell.onSale) {
         td.className = 'cell taken';

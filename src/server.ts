@@ -15,11 +15,11 @@ import {
   DATA_DIR,
   type AppConfig,
 } from './config.ts';
-import { currentAccount, fetchMatrix, paymentNote, pickSelection, placeOrder } from './domain.ts';
+import { cardDiscount, currentAccount, fetchMatrix, paymentNote, pickSelection, placeOrder } from './domain.ts';
 import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
-import { availabilityGrid, isBookable } from './select.ts';
+import { availabilityGrid, cellOf, isBookable } from './select.ts';
 import { addDays, dateFromMs, defaultWatchUntil, WATCH_CUTOFF_BEFORE_START_MS, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -75,8 +75,34 @@ function client() {
   return { mtop, api: createApi(mtop), credentials };
 }
 
+/**
+ * 原价 → 储值卡折后价（分）。卡折扣按原价档位分（2026-12-10 实测 12-12/13/16 三天、A/B/V 各区一致：
+ * ¥80→52、¥88→77.44、¥125→110、¥130→78、¥180→129.6、¥250→220），所以每个档位只问一次，缓存 1 小时。
+ */
+const cardPriceCache = new Map<number, { value: number; at: number }>();
+const CARD_PRICE_TTL_MS = 60 * 60 * 1000;
+
+async function cardPrices(api: ReturnType<typeof createApi>, config: AppConfig, records: MatrixCourt[], date: string) {
+  const out = new Map<number, number>();
+  if (!config.cardPay) return out;
+  const samples = new Map<number, ReturnType<typeof cellOf>>();
+  for (const c of records)
+    for (const r of c.rowList) if (isBookable(r) && !samples.has(r.price)) samples.set(r.price, cellOf(c.name, r));
+  await Promise.all(
+    [...samples].map(async ([price, cell]) => {
+      const hit = cardPriceCache.get(price);
+      if (hit && Date.now() - hit.at < CARD_PRICE_TTL_MS) return out.set(price, hit.value);
+      const r = await cardDiscount(api, config, [cell], date, () => {});
+      if (!r) return;
+      cardPriceCache.set(price, { value: r.discountedPrice, at: Date.now() });
+      out.set(price, r.discountedPrice);
+    }),
+  );
+  return out;
+}
+
 /** 把矩阵压成前端好画的表格 */
-function grid(records: MatrixCourt[], courts?: string[]) {
+function grid(records: MatrixCourt[], courts?: string[], cardPrice = new Map<number, number>()) {
   const view = availabilityGrid(records, courts);
   const rows = records.flatMap((c) => c.rowList);
   return {
@@ -90,6 +116,7 @@ function grid(records: MatrixCourt[], courts?: string[]) {
               bookable: cell.bookable,
               onSale: cell.onSale,
               price: cell.price,
+              cardPrice: cell.bookable ? (cardPrice.get(cell.price) ?? null) : null,
               startTime: cell.startTime,
               endTime: cell.endTime,
               label: cell.bookable ? money(cell.price) : cell.onSale ? '已订' : '未开售',
@@ -177,7 +204,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const { api } = client();
     const date = url.searchParams.get('date') ?? addDays(todayInTz(), 2);
     const records = await fetchMatrix(api, config, date);
-    return { date, ...grid(records) };
+    return { date, ...grid(records, undefined, await cardPrices(api, config, records, date)) };
   },
 
   'POST /api/preview': async (body) => {

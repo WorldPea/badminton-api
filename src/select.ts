@@ -55,7 +55,7 @@ export function isPreSellable(row: MatrixRow): boolean {
   return row.inventory === 1 && row.lock !== true && !row.curUserOrder;
 }
 
-function cellOf(court: string, row: MatrixRow): Cell {
+export function cellOf(court: string, row: MatrixRow): Cell {
   return {
     court,
     startTime: row.startTime,
