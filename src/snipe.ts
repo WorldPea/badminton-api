@@ -31,6 +31,8 @@ export type Shot = {
   court: string;
   /** 发出 / 返回时刻，相对开售时刻的毫秒数（按服务器时间） */
   sentAt: number;
+  /** 网关收到这一发的时刻（相对开售，取自响应 traceId）；拿不到就是 undefined */
+  arrivedAt?: number;
   backAt: number;
   result: string;
 };
@@ -80,13 +82,30 @@ const CARD_RE = /DISCOUNT|CARD|PAYMENT|PRICE|优惠|储值|金额|价格/i;
 
 export type ShotKind = 'taken' | 'busy' | 'cooldown' | 'unknown' | 'card' | 'retry';
 
-/** 纯函数：一发建单失败后怎么办 */
-export function classifyShot(error: unknown): ShotKind {
+/**
+ * 到达网关早于「开售时刻 + 这么多毫秒」的建单，按开售前处理。
+ * 2026-12-10 实测开售翻转落在 T-193ms ~ T+48ms 之间，留到 T+100ms。
+ */
+export const PRE_OPEN_GRACE_MS = 100;
+
+/** traceId 形如 8 位十六进制 IP + 13 位毫秒时间戳 + …，时间戳是网关收到请求的时刻（服务器时钟） */
+export function traceTime(traceId: unknown): number | undefined {
+  const m = typeof traceId === 'string' ? /^[0-9a-f]{8}(\d{13})/i.exec(traceId) : null;
+  return m ? Number(m[1]) : undefined;
+}
+
+/**
+ * 纯函数：一发建单失败后怎么办。
+ * preOpen = 这一发在开售前（含 PRE_OPEN_GRACE_MS 余量）到达：开售前的拒单措辞没见过，
+ * 除了明确的「已被预订」，业务拒单一律当「还没开售」重打同一块场（也不去掉储值卡）。
+ */
+export function classifyShot(error: unknown, preOpen = false): ShotKind {
   if (!(error instanceof MtopError) || error.ret.length === 0) return 'unknown';
   const joined = error.ret.join(',');
   if (/ACTION_TOO_FREQUENT/.test(joined)) return 'busy';
   if (/ORDER_CREATE_RATE_LIMIT/.test(joined)) return 'cooldown';
   if (AMBIGUOUS_RET_RE.test(joined) || !/FAIL_BIZ_/.test(joined)) return 'unknown';
+  if (preOpen && !/PIECE_INVENTORY_NONE/.test(joined)) return 'retry';
   if (TAKEN_RE.test(joined)) return 'taken';
   if (CARD_RE.test(joined)) return 'card';
   return 'retry';
@@ -139,13 +158,19 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
     try {
       const r = await api.createOrder({ data: payload.data, sign: payload.sign });
       shot.backAt = o.now() - o.releaseAt;
+      shot.arrivedAt = relative(traceTime(r.traceId), o.releaseAt);
       shot.result = 'SUCCESS';
       return { kind: 'ordered', candidate: c, order: r.order, payload, shots };
     } catch (error) {
       shot.backAt = o.now() - o.releaseAt;
       if (error instanceof LoginExpiredError) throw error;
       shot.result = error instanceof MtopError ? error.ret.join(',') || error.message : (error as Error).message;
-      switch (classifyShot(error)) {
+      if (error instanceof MtopError) {
+        shot.arrivedAt = relative(traceTime((error.detail as { traceId?: unknown } | undefined)?.traceId), o.releaseAt);
+      }
+      // 拿不到到达时刻就用发出时刻（只会更早），宁可多当一次「未开售」重打
+      const preOpen = (shot.arrivedAt ?? shot.sentAt) < PRE_OPEN_GRACE_MS;
+      switch (classifyShot(error, preOpen)) {
         case 'taken':
           i += 1;
           break;
@@ -167,10 +192,20 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
   return { kind: 'exhausted', reason: '候选场都被订走了', shots };
 }
 
-/** 把一发发的经过压成一行日志 */
+function relative(at: number | undefined, releaseAt: number): number | undefined {
+  return at === undefined ? undefined : at - releaseAt;
+}
+
+/** 把一发发的经过压成一行日志；「已被预订」只留错误码，其他拒单留原文（开售前的措辞还没见过） */
 export function shotsText(shots: Shot[]): string {
   const t = (ms: number) => `T${ms >= 0 ? '+' : ''}${Math.round(ms)}ms`;
-  return shots.map((s) => `#${s.n} ${s.court} 发 ${t(s.sentAt)} 回 ${t(s.backAt)} ${s.result.split('::')[0]}`).join('；');
+  return shots
+    .map((s) => {
+      const result = /PIECE_INVENTORY_NONE/.test(s.result) ? s.result.split('::')[0] : s.result.slice(0, 80);
+      const arrived = s.arrivedAt === undefined ? '' : ` 到 ${t(s.arrivedAt)}`;
+      return `#${s.n} ${s.court} 发 ${t(s.sentAt)}${arrived} 回 ${t(s.backAt)} ${result}`;
+    })
+    .join('；');
 }
 
 /** 候选转成和轮询抢场一样的 Selection，复用下单通知与记录 */

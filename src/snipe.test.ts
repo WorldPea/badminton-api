@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Api, MatrixCourt, MatrixRow } from './api.ts';
 import { estimateOffset } from './clock.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
-import { classifyShot, fireChain, snipeTargets, type ChainOptions, type SnipeCandidate } from './snipe.ts';
+import { classifyShot, fireChain, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
 
 function row(startTime: string, endTime: string, over: Partial<MatrixRow> = {}): MatrixRow {
   return {
@@ -93,7 +93,8 @@ const opts = (candidates: SnipeCandidate[], over: Partial<ChainOptions> = {}): C
   mobile: '13800138000',
   candidates,
   releaseAt: 0,
-  now: () => 0,
+  // 默认开售后 200ms 发出：已过开售前余量，按开售后的规则分类
+  now: () => 200,
   maxShots: 6,
   deadline: 1000,
   ...over,
@@ -164,4 +165,49 @@ test('fireChain：过了截止时刻不再补枪', async () => {
 test('fireChain：登录失效直接抛出', async () => {
   const { api } = chainApi([new LoginExpiredError('x', ['FAIL_SYS_SESSION_EXPIRED'])]);
   await assert.rejects(fireChain(api, opts([cand('B7')])), LoginExpiredError);
+});
+
+/** 带 traceId 的拒单：网关收到时刻 = releaseAt(0) + at */
+const bizErrorAt = (ret: string, at: number) =>
+  new MtopError('x', 'mtop.sports.centre.c.trade.order.create', [ret], { traceId: `2147827e${String(1796868076995 + at)}5302e26e9` });
+
+test('traceTime：从 traceId 取网关收到请求的毫秒时刻', () => {
+  assert.equal(traceTime('2147827e17968680769955302e26e9'), 1796868076995);
+  assert.equal(traceTime('bad'), undefined);
+  assert.equal(traceTime(undefined), undefined);
+});
+
+test('classifyShot：开售前到达的业务拒单一律重打，只有「已被预订」算被抢、系统错误仍算未知', () => {
+  assert.equal(classifyShot(bizError('FAIL_BIZ_PIECE_LOCKED::场次库存锁定'), true), 'retry');
+  assert.equal(classifyShot(bizError('FAIL_BIZ_DISCOUNT_INVALID::优惠不可用'), true), 'retry');
+  assert.equal(classifyShot(bizError('FAIL_BIZ_PIECE_INVENTORY_NONE::已被预订'), true), 'taken');
+  assert.equal(classifyShot(bizError('FAIL_BIZ_ACTION_TOO_FREQUENT::操作过于频繁'), true), 'busy');
+  assert.equal(classifyShot(bizError('FAIL_SYS_SERVICE_TIMEOUT::超时'), true), 'unknown');
+  assert.equal(classifyShot(bizError('FAIL_BIZ_PIECE_LOCKED::场次库存锁定'), false), 'taken');
+});
+
+test('fireChain：开售前到达（按 traceId）被拒就同一场带卡再打，并记下到达时刻', async () => {
+  const release = 1796868076995;
+  const { api, sent } = chainApi([bizErrorAt('FAIL_BIZ_PIECE_LOCKED::场次库存锁定', -140), 'ok']);
+  const r = await fireChain(api, opts([cand('B7'), cand('B6')], { releaseAt: release, now: () => release + 60, deadline: release + 1000 }));
+  assert.equal(r.kind === 'ordered' && r.candidate.court, 'B7');
+  assert.equal(sent[1].businessInfo, JSON.stringify({ reserveIds: ['r-B7'] }));
+  assert.equal(sent[1].payment, 22000);
+  assert.equal(r.shots[0].arrivedAt, -140);
+  assert.match(shotsText(r.shots), /#1 B7 发 T\+60ms 到 T-140ms 回 T\+60ms FAIL_BIZ_PIECE_LOCKED::场次库存锁定/);
+});
+
+test('fireChain：同样的拒单在开售余量之后到达，按被抢处理换下一块', async () => {
+  const release = 1796868076995;
+  const { api, sent } = chainApi([bizErrorAt('FAIL_BIZ_PIECE_LOCKED::场次库存锁定', 150), 'ok']);
+  const r = await fireChain(api, opts([cand('B7'), cand('B6')], { releaseAt: release, now: () => release + 140, deadline: release + 1000 }));
+  assert.equal(r.kind === 'ordered' && r.candidate.court, 'B6');
+  assert.equal(sent.length, 2);
+});
+
+test('fireChain：拿不到 traceId 时按发出时刻判开售前', async () => {
+  const { api, sent } = chainApi([bizError('FAIL_BIZ_PIECE_LOCKED::场次库存锁定'), 'ok']);
+  const r = await fireChain(api, opts([cand('B7'), cand('B6')], { now: () => 50 }));
+  assert.equal(r.kind === 'ordered' && r.candidate.court, 'B7');
+  assert.equal(sent.length, 2);
 });

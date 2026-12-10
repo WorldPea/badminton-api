@@ -137,6 +137,8 @@ export type CreateOrderResult = {
   commoditySkuItems?: unknown[];
   supportRefund?: boolean;
   stadium?: unknown;
+  /** 网关 traceId（响应顶层），里面带网关收到请求的毫秒时刻，狙击用来记到达时刻 */
+  traceId?: string;
 };
 
 export type RefundPreview = {
@@ -282,13 +284,13 @@ export function createApi(mtop: MtopClient) {
       data: Record<string, unknown>;
       sign: string;
     }): Promise<CreateOrderResult> {
-      const { data } = await mtop.call<CreateOrderResult>(
+      const { data, raw } = await mtop.call<CreateOrderResult>(
         `${PREFIX}trade.order.create`,
         '2.0',
         params.data,
         { method: 'POST', headers: { sign: params.sign } },
       );
-      return data;
+      return { ...data, traceId: typeof raw.traceId === 'string' ? raw.traceId : undefined };
     },
 
     /** 当前登录账号的资料；mobile 是账号绑定手机号，用来区分订单属于哪个账号 */

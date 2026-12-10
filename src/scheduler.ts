@@ -384,7 +384,8 @@ export class Scheduler {
     task.startedAt = Date.now();
     // 开售前就落盘「建单中」：狙击期间服务重启，重启后按结果未知处理，不会再打一遍
     task.creatingAt = Date.now();
-    this.note(task, `第一发定在开售后 ${(sendAt - T).toFixed(1)}ms 发出，预计开售后 ${margin}ms 到达`);
+    const rel = (ms: number) => `开售${ms < 0 ? '前' : '后'} ${Math.abs(ms).toFixed(1)}ms`;
+    this.note(task, `第一发定在${rel(sendAt - T)} 发出，预计${rel(margin)} 到达`);
     if (!(await this.clock.waitUntil(sendAt, () => this.alive(task)))) return true;
 
     let chain;
