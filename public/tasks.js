@@ -115,250 +115,381 @@ function sectionOf(task) {
   return 'p3';
 }
 
-/** 状态标签：文字 + 色调（色调也决定卡片左边条的颜色） */
+/**
+ * 定时任务开售前的步骤（同 scheduler.ts）：准点狙击 T-5 分预检 → T-90 秒备单 → T-60 秒校时 → T-15 秒复核校时并保活 → 开枪；
+ * 普通定时任务 T-5 分预检 → T-5 秒预热连接 → 开抢。phase 是步骤进行中时徽标上的字
+ */
+function stepsOf(task) {
+  const T = task.releaseAt;
+  return isSnipeTask(task)
+    ? [
+        { at: T - 300_000, name: '预检', label: '预检登录态', rel: '-5m', phase: '预检登录态' },
+        { at: T - 90_000, name: '备单', label: '自动备单', rel: '-90s', phase: '备单中' },
+        { at: T - 60_000, name: '校时', label: '校时', rel: '-60s', phase: '校时中' },
+        { at: T - 15_000, name: '保活', label: '复核校时并保活', rel: '-15s', phase: '保活待发' },
+        { at: T, name: '开枪', label: '开枪', rel: clockText(T).slice(0, 5), phase: '狙击中' },
+      ]
+    : [
+        { at: T - 300_000, name: '预检', label: '预检登录态', rel: '-5m', phase: '预检登录态' },
+        { at: T - 5_000, name: '预热', label: '预热连接', rel: '-5s', phase: '预热连接' },
+        { at: T, name: '开抢', label: '开抢', rel: clockText(T).slice(0, 5), phase: '抢场中' },
+      ];
+}
+
+/** 开售前 5 分钟起（或已开抢）卡片切到临战样式：大读秒 + 步骤条 + 备单与校时数据 */
+const isNearRelease = (t) => t.mode !== 'watch' && isActiveTask(t) && (t.status === 'running' || nowMs() >= t.releaseAt - 300_000);
+
+/** 最近一条以 prefix 开头的日志 */
+const lastLog = (task, re) => [...task.logs].reverse().find((l) => re.test(l.text));
+
+/**
+ * 状态徽标和卡片色调（照设计稿）：tone 决定卡片底色和左边条，cls 是徽标配色，dot 是徽标里的呼吸点（fast / slow）
+ */
 function badgeOf(task) {
   const watch = task.mode === 'watch';
   const msg = task.message || '';
-  if (isUnknownTask(task)) return { text: '⚠ 结果未知', tone: 'unknown' };
-  if (task.status === 'waiting') return { text: watch ? '等待中' : '等待开售', tone: 'waiting' };
-  if (task.status === 'running') {
-    if (task.creatingAt) return { text: '建单中', tone: 'running' };
-    if (!watch) return { text: '抢场中', tone: 'running' };
-    if (task.loginPaused) return { text: '❚❚ 登录态暂停', tone: 'paused' };
-    const pace = watchPace(task);
-    return pace.hot
-      ? { text: `热轮询 · ~${Math.round(pace.base / 1000)}s`, tone: 'running' }
-      : { text: `慢速 · ~${Math.round(pace.base / 1000)}s`, tone: 'slow' };
+  if (isUnknownTask(task)) return { text: '⚠ 结果未知', cls: 'danger-solid', tone: 'unknown' };
+  if (isActiveTask(task)) {
+    if (task.creatingAt) return { text: watch ? '建单中' : '狙击中', cls: 'info', tone: 'hot', dot: 'fast' };
+    if (watch) {
+      if (task.status === 'waiting') return { text: '即将开始', cls: 'warn', tone: 'warn' };
+      if (task.loginPaused) return { text: '❚❚ 登录态暂停', cls: 'warn', tone: 'paused' };
+      const pace = watchPace(task);
+      const sec = Math.round(pace.base / 1000);
+      return pace.hot
+        ? { text: `热轮询 · ~${sec}s`, cls: 'info', tone: 'hot', dot: 'fast' }
+        : { text: `慢速 · ~${sec}s`, cls: 'info', tone: 'info', dot: 'slow' };
+    }
+    if (!isNearRelease(task)) return { text: '等待开售', cls: 'warn', tone: 'warn' };
+    const step = stepsOf(task).filter((s) => s.at <= nowMs()).at(-1);
+    const text = lastLog(task, /^狙击没中/) ? '轮询兜底' : step?.phase || '临近开售';
+    return { text, cls: 'info', tone: 'hot', dot: 'fast' };
   }
+  const done = sectionOf(task) === 'p3';
   if (task.status === 'success') {
-    if (!task.orderId) return { text: /只探路/.test(msg) ? '探路命中' : '已有订单', tone: 'muted' };
+    if (!task.orderId) return { text: /只探路/.test(msg) ? '探路命中' : '已有订单', cls: 'muted', tone: 'done' };
     const pay = payState(task);
-    if (pay?.closed) return { text: pay.text, tone: 'muted' };
-    if (pay && !pay.paid) {
-      return pay.deadline > nowMs() ? { text: '已建单 · 待付款', tone: 'paused' } : { text: '付款已超时', tone: 'muted' };
-    }
-    return { text: watch ? '✓ 捡漏成功' : '✓ 抢场成功', tone: 'success' };
+    if (pay?.closed) return { text: pay.text, cls: 'muted', tone: 'done' };
+    if (unpaidDue(task)) return { text: '已建单 · 待付款', cls: 'warn', tone: 'paused' };
+    if (pay && !pay.paid) return { text: '付款已超时', cls: 'muted', tone: 'done' };
+    return { text: watch ? '✓ 捡漏成功' : '✓ 抢场成功', cls: 'ok', tone: done ? 'done' : 'ok' };
   }
-  if (task.status === 'cancelled') return { text: '已取消', tone: 'muted' };
-  if (/超过上限/.test(msg)) return { text: '超上限', tone: 'failed' };
-  if (watch) return { text: /没捡到/.test(msg) ? '截止未捡到' : '失败', tone: 'failed' };
-  return { text: /没凑够|没中/.test(msg) ? '没抢到' : '失败', tone: 'failed' };
+  if (task.status === 'cancelled') return { text: '已取消', cls: 'muted', tone: 'done' };
+  if (/超过上限/.test(msg)) return { text: '超上限', cls: 'danger', tone: 'done' };
+  if (watch) return { text: /没捡到/.test(msg) ? '截止未捡到' : '失败', cls: 'danger', tone: 'done' };
+  return { text: /没凑够|没中/.test(msg) ? '没抢到' : '失败', cls: 'danger', tone: 'done' };
 }
 
-/** 定时任务的下一步（同 scheduler.ts：狙击 T-5 分预检 → T-90 秒备单 → T-60 秒校时 → T-15 秒复核；普通 T-5 分预检 → T-5 秒预热） */
-function nextStep(task) {
-  const T = task.releaseAt;
-  const steps = isSnipeTask(task)
-    ? [[T - 300_000, '预检登录态'], [T - 90_000, '备单'], [T - 60_000, '校时'], [T - 15_000, '复核校时并保活'], [T, '开枪']]
-    : [[T - 300_000, '预检登录态'], [T - 5_000, '预热连接'], [T, '开抢']];
-  const next = steps.find(([at]) => at > nowMs());
-  return next && { at: next[0], label: next[1] };
-}
+const badgeHTML = (b) =>
+  `<span class="tstatus ${b.cls}">${b.dot ? `<span class="pulse-dot${b.dot === 'slow' ? ' slow' : ''}"></span>` : ''}${b.text}</span>`;
 
-/** 定时任务开售前后的关键步骤日志（预检、备单、校时、第一发、狙击……） */
-const KEY_LOG = /^(预检|备单|开售前|校时|复核校时|第一发|狙击|连接预热|开抢)/;
+/** 整分的写 06:55，带秒的写 06:58:30 */
+const hm = (ms) => (clockText(ms).endsWith(':00') ? clockText(ms).slice(0, 5) : clockText(ms));
 
-/** 卡片里每秒刷新的那块：捡漏是心跳带，定时任务是倒计时和下一步 */
-function liveHTML(task) {
+/** 远期等开售：大号倒计时 + 下一步（再往后一步也写出来） */
+function waitHTML(task) {
   const now = nowMs();
-  if (task.mode === 'watch') {
-    if (task.status !== 'running' || task.loginPaused || task.creatingAt) return '';
-    const pace = watchPace(task);
-    const sec = Math.round(pace.base / 1000);
-    const paceText = pace.hot
-      ? `每 ${sec} 秒 ±30%`
-      : `每 ${sec} 秒 · ${dayClock(pace.hotFrom)} 起提速到每 ${Math.round(task.intervalMs / 1000)} 秒`;
-    const sub = `<div class="hb-sub"><span class="nw">${paceText}</span><span class="nw">距截止 ${leftText(Math.max(0, (task.until || 0) - now))}</span></div>`;
-    const last = task.polls?.at(-1);
-    if (!last) {
-      return `<div class="hb"><span class="hb-dot"></span><span class="nw">已查 ${task.attempts || 0} 次</span><span class="nw">等待第一次查询…</span></div>${sub}`;
-    }
-    const ago = Math.max(0, now - last.at);
-    const stale = ago > pace.base * 1.3 + 10_000;
-    const ms = last.text.match(/(\d+)ms$/)?.[1];
-    const next = Math.max(0, Math.round((last.at + pace.base - now) / 1000));
-    return `<div class="hb${stale ? ' stale' : ''}">
-        <span class="hb-dot"></span>
-        <span class="nw">已查 ${task.attempts || 0} 次</span>
-        <span class="nw">上次 ${Math.round(ago / 1000)} 秒前${ms ? ` · ${ms}ms` : ''}</span>
-        <span class="nw">${stale ? '⚠ 好久没有新查询，看看服务和网络' : next > 0 ? `下次 ~${next} 秒` : '即将查询'}</span>
-      </div>
-      <div class="hb-bar"><i style="width:${Math.min(100, (ago / pace.base) * 100).toFixed(0)}%"></i></div>${sub}`;
-  }
-  if (!isActiveTask(task)) return '';
-  const T = task.releaseAt;
-  if (now >= T) return `<div class="cd">开售后 <b>${Math.round((now - T) / 1000)} 秒</b> · 正在抢</div>`;
-  const step = task.status === 'waiting' && nextStep(task);
-  return `<div class="cd"><span class="nw">距开售 <b>${leftText(T - now)}</b></span><span class="nw">开售 ${clockText(T, true)}</span>${
-    step ? `<span class="nw">下一步 ${clockText(step.at)} ${step.label}</span>` : ''
-  }${task.status === 'running' ? '<span class="nw">准点狙击就位</span>' : ''}</div>`;
+  const [next, after] = stepsOf(task).filter((s) => s.at > now);
+  const milestone = next
+    ? `<div class="milestone-line"><span>下一步</span><b>${hm(next.at)} ${next.label}</b>${after ? `<span>→ ${hm(after.at)} ${after.label}</span>` : ''}</div>`
+    : '';
+  return `<div class="wait-hero"><span class="wait-cd">还有 ${leftText(Math.max(0, task.releaseAt - now))}</span><span class="wait-at">${dayClock(task.releaseAt)} 开售</span></div>${milestone}`;
 }
 
-/** 横幅：结果未知（红）、建单中（蓝）、登录态暂停（黄） */
-function bannerHTML(task) {
-  if (isUnknownTask(task)) {
-    const why = task.message.match(/（(.+?)）/)?.[1];
-    return `<div class="task-banner danger">建单请求发出了但没拿到结果，服务端可能已经建单。先到小程序「我的 → 场馆订单」核对，<b>别重复下单</b>。<div class="banner-msg">${why ? `原因：${esc(why)}` : esc(task.message)}</div></div>`;
+/** 临战：读秒 + 步骤条 + 备单候选和预检、校时数据（都从日志里取） */
+function nearHTML(task) {
+  const now = nowMs();
+  const T = task.releaseAt;
+  const left = Math.abs(T - now) / 1000;
+  const mmss = `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(Math.floor(left % 60)).padStart(2, '0')}`;
+  const before = now < T;
+  const how = isSnipeTask(task) ? '准点狙击' : task.fast ? '极速轮询' : '定时轮询';
+  const head = `<div class="live-cd-row">
+      <div class="live-cd-main"><span class="live-cd-num${before && left <= 15 ? ' imminent' : ''}">${before ? '' : '+'}${mmss}</span><span class="live-cd-label">${before ? `距 ${clockText(T)} 开售` : '开售后'}</span></div>
+      <span class="meta-tag accent">${how} · ${task.confirm ? '自动建单' : '只探路'}</span>
+    </div>`;
+  const steps = stepsOf(task);
+  const stepper = `<div class="stepper">${steps
+    .map((s, i) => {
+      const st = now >= (steps[i + 1]?.at ?? Infinity) ? 'done' : now >= s.at ? 'active' : '';
+      return `<div class="step ${st}"><span class="step-node">${st === 'done' ? '✓' : i + 1}</span><span class="step-name">${s.name}</span><span class="step-time">${s.rel}</span></div>`;
+    })
+    .join('')}</div>`;
+
+  const kv = [];
+  const pre = lastLog(task, /^预检(通过|失败)/)?.text;
+  const preMs = pre?.match(/（(\d+)ms）/)?.[1];
+  kv.push(`预检 ${pre ? (pre.startsWith('预检通过') ? `<b class="ok">OK${preMs ? ` ${preMs}ms` : ''}</b>` : `<b class="warn">${esc(pre.replace(/^预检失败：/, '').split('；')[0])}</b>`) : `<b>${hm(T - 300_000)}</b>`}`);
+  if (isSnipeTask(task)) {
+    const cal = lastLog(task, /^(复核)?校时：/)?.text.match(/服务器比本机(快|慢) (\d+)ms，最短往返 (\d+)ms/);
+    kv.push(`校时 ${cal ? `<b class="info">${cal[1]} ${cal[2]}ms · RTT ${cal[3]}ms</b>` : `<b>${hm(T - 60_000)}</b>`}`);
+    const first = lastLog(task, /^第一发定在/)?.text.match(/预计(.+?) 到达/)?.[1];
+    if (first) kv.push(`第一发 <b class="info">${esc(first)} 到</b>`);
+  } else {
+    const warm = lastLog(task, /^连接预热/)?.text;
+    if (warm) kv.push(`预热 <b class="${warm.startsWith('连接预热完成') ? 'ok' : 'warn'}">${esc(warm.replace(/^连接预热/, ''))}</b>`);
   }
-  if (!isActiveTask(task)) return '';
+  const next = steps.find((s) => s.at > now);
+  if (next) kv.push(`下步 <b>${hm(next.at)} ${next.label}</b>`);
+
+  let cand = '';
+  if (isSnipeTask(task)) {
+    const arm = lastLog(task, /^(备单：|开售前备单失败|开售前没有能抢的候选)/)?.text;
+    const chips = arm?.startsWith('备单：')
+      ? arm
+          .slice(3)
+          .split(/\s*›\s*/)
+          .map((c, i) => {
+            const m = c.match(/^(\S+?)（(?:卡后 |原价 )?(¥[\d.,]+)）/);
+            return `<span class="cand-chip"><b class="rk">${'①②③④⑤⑥⑦⑧'[i] || i + 1}</b>${esc(m ? m[1] : c)}${m ? ` <span class="pr">${m[2]}</span>` : ''}</span>`;
+          })
+          .join('')
+      : `<span class="tele-label">${arm ? esc(arm) : `${hm(T - 90_000)} 自动挑前 4 个能开售的场`}</span>`;
+    cand = `<div class="tele-row"><span class="tele-label">备单候选</span><div class="cand-list">${chips}</div></div>`;
+  }
+  return `${head}${stepper}<div class="telemetry-box">${cand}<div class="tele-kv">${kv.map((x) => `<span>${x}</span>`).join('')}</div></div>`;
+}
+
+/** 捡漏：心跳带（已查几次、上次多久前、下次大约几秒、节奏、距截止），登录态暂停时换成修复指引 */
+function watchLiveHTML(task) {
+  const now = nowMs();
+  const untilText = `距截止 ${leftText(Math.max(0, (task.until || 0) - now))}`;
   if (task.creatingAt) {
-    const text = isSnipeTask(task) ? '准点狙击中，建单请求随时发出（不能取消）' : '命中空场，正在建单付款…（不能取消）';
-    return `<div class="task-banner info">${text}</div>`;
+    return '<div class="milestone-line"><b>命中空场，正在建单付款…</b><span>这时不能取消</span></div>';
   }
   if (task.loginPaused) {
-    return `<div class="task-banner warn">登录态失效，捡漏已暂停。在终端运行 <code>npm run token</code> 重新导入后自动继续 <button type="button" class="small" data-copy="npm run token">复制命令</button></div>`;
+    return `<div class="pause-box">
+        <div class="pause-lead">登录态失效，已暂停轮询；重新导入后自动恢复</div>
+        <div class="cmd-bar"><code>npm run token</code><button type="button" class="small" data-copy="npm run token">复制命令</button></div>
+        <div class="pause-sub">服务端每 30 秒自动检测一次 · ${untilText}</div>
+      </div>`;
   }
-  return '';
+  const pace = watchPace(task);
+  const sec = Math.round(pace.base / 1000);
+  const sub = pace.hot
+    ? `<span>每 ${sec}s ±30% 抖动巡检</span>`
+    : `<span class="accent-note">${dayClock(pace.hotFrom)} 起自动提速至 ${Math.round(task.intervalMs / 1000)}s</span>`;
+  const last = task.polls?.at(-1);
+  const ago = last ? Math.max(0, now - last.at) : 0;
+  const stale = last && ago > pace.base * 1.3 + 10_000;
+  const next = last ? Math.round((last.at + pace.base - now) / 1000) : 0;
+  const ms = last?.text.match(/(\d+)ms$/)?.[1];
+  const right = !last
+    ? '<span class="next">等待第一次查询…</span>'
+    : `<span>上次 <b>${Math.round(ago / 1000)}</b>s 前${ms ? ` · ${ms}ms` : ''}</span>${
+        stale ? '<span class="next">⚠ 好久没有新查询</span>' : `<span class="next">${next > 0 ? `下次 ~${next}s` : '即将查询'}</span>`
+      }`;
+  return `<div class="hb-strip${stale ? ' stale' : ''}">
+      <div class="hb-top"><span class="hb-left"><span class="pulse-dot${pace.hot ? '' : ' slow'}"></span>已查 ${task.attempts || 0} 次</span><span class="hb-right">${right}</span></div>
+      <div class="hb-sub">${sub}<span>${untilText}</span></div>
+      <div class="hb-bar"><div class="hb-bar-fill" style="width:${last ? Math.min(100, (ago / pace.base) * 100).toFixed(0) : 0}%"></div></div>
+    </div>`;
 }
 
-/** 捡漏各时段的小方块：[1] 14–16 › [2] 10–12，已停的划掉，悬停看停止时刻 */
+/** 卡片里每秒刷新的那块 */
+function liveHTML(task) {
+  if (!isActiveTask(task)) return '';
+  if (task.mode === 'watch') return task.status === 'running' ? watchLiveHTML(task) : '';
+  return isNearRelease(task) ? nearHTML(task) : waitHTML(task);
+}
+
+/** 捡漏各时段：[1] 14–16 › [2] 10–12 已停，悬停看盯到几点 */
 function windowsHTML(task) {
   const wins = watchWindows(task);
   const live = wins.filter((w) => w.active);
   const chips = wins
     .map((w) => {
-      const title = `${w.active ? '盯到' : '已停于'} ${clockText(w.stopAt, true).slice(0, 11)}`;
-      return `<span class="win-chip${w.active ? '' : ' off'}" title="${title}"><i>${w.rank}</i>${windowText(w.w)}</span>`;
+      const title = `优先级 ${w.rank} · ${w.active ? '盯到' : '已停于'} ${clockText(w.stopAt, true).slice(0, 11)}`;
+      return `<span class="wchip${w.active ? '' : ' stopped'}" title="${title}"><b class="w-rk">${w.rank}</b><span class="w-time">${windowText(w.w)}</span>${w.active ? '' : '<span class="w-stop">已停</span>'}</span>`;
     })
-    .join('<span class="sep">›</span>');
-  const sum = isActiveTask(task)
-    ? `<div class="task-sub">${live.length}/${wins.length} 时段在盯${live.length ? ` · 最晚盯到 ${clockText(Math.max(...live.map((w) => w.stopAt)), true).slice(0, 11)}` : ''}</div>`
-    : '';
-  return `<div class="win-chips">${chips}</div>${sum}`;
+    .join('<span class="w-sep">›</span>');
+  const latest = live.length ? ` · 最晚盯到 ${dayClock(Math.max(...live.map((w) => w.stopAt)))}` : '';
+  const why = task.cutoffBeforeStartMs ? ' · 各自停在全额退款线前 30 分' : '';
+  return `<div class="win-chips-wrap"><div class="win-chips">${chips}</div><div class="w-sub">${live.length}/${wins.length} 时段在盯${why}${latest}</div></div>`;
 }
 
-/** 场地优先级：默认显示前 4 块，其余点开 */
-function courtsHTML(task) {
+/** 场地顺位 + 标签（抢法、是否真下单、价格上限） */
+function metaHTML(task) {
   const courts = task.plan.courts;
   const open = taskUI(task.id).courtsOpen;
   const shown = open ? courts : courts.slice(0, 4);
-  const more = courts.length - shown.length;
-  const toggle =
+  const more =
     courts.length > 4
-      ? ` <button type="button" class="link" data-courts="${task.id}">${open ? '收起 ▴' : `+${more} ▾`}</button>`
+      ? `<button type="button" class="courts-more-btn" data-courts="${task.id}">${open ? '收起 ▴' : `+${courts.length - 4} ▾`}</button>`
       : '';
-  return `<div class="task-courts">场地 ${shown.join(' › ')}${toggle}</div>`;
+  const tags = [];
+  // 临战样式的读秒行里已经写了抢法和是否建单
+  if (!isNearRelease(task)) {
+    if (task.mode !== 'watch') tags.push(`<span class="meta-tag accent">${isSnipeTask(task) ? '准点狙击' : task.fast ? '极速轮询' : '定时轮询'}</span>`);
+    tags.push(task.confirm ? '<span class="meta-tag">自动建单</span>' : '<span class="meta-tag dry">只探路 · 不下单</span>');
+  }
+  tags.push(`<span class="meta-tag">上限 ${money(task.maxPrice)}</span>`);
+  return `<div class="meta-strip"><div class="courts-inline"><span>${isNearRelease(task) ? '顺位' : '场地'}</span><span class="courts-text">${shown.join(' › ')}</span>${more}</div>${tags.join('')}</div>`;
 }
 
-/** 标签：抢法、是否真下单、价格上限 */
-function flagsHTML(task) {
-  const chips = [];
-  if (task.mode !== 'watch') chips.push(isSnipeTask(task) ? '准点狙击' : task.fast ? '极速轮询' : '定时轮询');
-  chips.push(task.confirm ? '自动建单' : '<span class="chip warn dashed">只探路 · 不下单</span>');
-  chips.push(`上限 ${money(task.maxPrice)}`);
-  return `<div class="task-flags">${chips.map((c) => (c.startsWith('<') ? c : `<span class="chip">${c}</span>`)).join('')}</div>`;
+/** 「狙击：#1 B6 发 T-163ms 到 T-150ms 回 T+20ms 结果；#2 …」拆成每一发（snipe.ts shotsText 的格式） */
+function shotsOf(task) {
+  const text = lastLog(task, /^狙击：/)?.text.slice(3);
+  if (!text) return [];
+  return text
+    .split('；')
+    .map((s) => {
+      const m = s.match(/^#(\d+) (\S+) 发 T([+-]\d+)ms(?: 到 T([+-]\d+)ms)? 回 T([+-]\d+)ms ?(.*)$/);
+      return m && { n: Number(m[1]), court: m[2], at: Number(m[4] ?? m[3]), result: m[6] };
+    })
+    .filter(Boolean);
 }
 
-/** 关键步骤：开售前 5 分钟起和结果未知时摆在卡片上，不用翻日志 */
-function keyLogsHTML(task) {
-  if (task.mode === 'watch') return '';
-  const show = isUnknownTask(task) || (isActiveTask(task) && nowMs() >= task.releaseAt - 300_000);
-  const lines = show ? task.logs.filter((l) => KEY_LOG.test(l.text)).slice(-6) : [];
-  if (!lines.length) return '';
-  return `<div class="key-logs">${lines.map((l) => `<div><time>${clockText(l.at)}</time>${esc(l.text)}</div>`).join('')}</div>`;
+const offsetText = (ms) => `${ms >= 0 ? '+' : ''}${ms}ms`;
+
+/** 狙击弹道表：每一发的到达时刻（拿不到就用发出时刻）、场地、结果 */
+function shotsHTML(task) {
+  const shots = shotsOf(task);
+  if (!shots.length) return '';
+  const unknown = isUnknownTask(task);
+  const hit = shots.find((s) => s.result === 'SUCCESS');
+  const rows = shots
+    .map((s, i) => {
+      const next = shots[i + 1];
+      const cls =
+        s.result === 'SUCCESS' ? 'hit' : unknown && !next ? 'unknown' : /INVENTORY_NONE/.test(s.result) || (next && next.court !== s.court) ? 'taken' : '';
+      const res = { hit: '✓ 命中建单', unknown: `? ${s.result}（结果未知）`, taken: '已被订 · 换候选' }[cls] || s.result;
+      return `<div class="shot-row ${cls}" title="${esc(s.result)}"><span>#${s.n}</span><span>${offsetText(s.at)}</span><span class="shot-court">${esc(s.court)}</span><span class="shot-res">${esc(res)}</span></div>`;
+    })
+    .join('');
+  return `<div class="shots-table"><div class="shots-title">狙击弹道（共 ${shots.length} 发${hit ? ` · 命中 ${esc(hit.court)}` : ''}）</div>${rows}</div>`;
 }
 
-/** 付款那一行：查过订单的按实时状态，否则按建单后那条付款日志 */
-function payLineHTML(task, pay) {
+/** 结果未知：红色警示盒，说清哪一发没拿到回执、为什么、去哪核对 */
+function unknownHTML(task) {
+  const why = task.message.match(/（(.+?)）/)?.[1];
+  const last = shotsOf(task).at(-1);
+  const what = last
+    ? `第 ${last.n} 发（${esc(last.court)}，开售${last.at >= 0 ? '后' : '前'} ${Math.abs(last.at)}ms 到）发出后没拿到回执`
+    : '建单请求发出后没拿到回执';
+  return `<div class="unknown-box"><div class="unknown-lead">可能已下单成功 · 核对前切勿重复建单</div><div class="unknown-desc">${what}${why ? `（${esc(why)}）` : ''}。请立即到小程序「我的 → 场馆订单」核对。</div></div>`;
+}
+
+/** 战果盒：订到的场和时段、价格、付款情况、单号尾号、怎么抢到的 */
+function winHTML(task) {
+  const b = bookedOf(task);
+  const pay = payState(task);
+  let payLine;
   if (pay?.live) {
     const st = liveStatus(pay.live);
-    const at = state.orderLive.get(task.orderId)?.fetchedAt || Date.now();
-    return `<span class="chip ${st.tone}">${st.text}</span> ${orderDetail(pay.live).join(' · ')}<span class="faint"> · ${shortTime(at).slice(6)} 查询</span>`;
-  }
-  if (pay?.paid) {
+    const detail = orderDetail(pay.live);
+    payLine = `<span class="${st.tone === 'ok' ? 'win-pay-ok' : 'win-pay-muted'}">${st.text}${detail.length ? ` · ${detail.join(' · ')}` : ''}</span>`;
+  } else if (pay?.paid) {
     const balance = pay.text.match(/余额 (¥[\d,.]+)/)?.[1];
-    return `<span class="pay-ok">● 储值卡已付款</span>${balance ? ` · 余额 ${balance}` : ''}`;
+    payLine = `<span class="win-pay-ok"><span class="pulse-dot ok" style="animation:none"></span>储值卡已自动付款${balance ? ` · 余额 ${balance}` : ''}</span>`;
+  } else if (unpaidDue(task)) {
+    payLine = `<span class="win-pay-due">● 待付款：${hm(pay.deadline)} 前到小程序支付，还剩 ${leftText(pay.deadline - nowMs())}</span>`;
+  } else {
+    payLine = `<span class="win-pay-muted">${pay ? '付款截止已过，没付的单会自动取消' : '付款情况不明'}，点「查订单」确认</span>`;
   }
-  if (pay && pay.deadline > nowMs()) {
-    const why = pay.text?.match(/^储值卡支付失败（(.+?)）/)?.[1];
-    return `<span class="pay-due">● 待付款：${clockText(pay.deadline).slice(0, 5)} 前到小程序支付，还剩 ${leftText(pay.deadline - nowMs())}</span>${
-      why ? `<span class="faint">卡付失败：${esc(why)}</span>` : ''
-    }`;
-  }
-  if (pay) return '<span class="faint">付款截止已过，没付的单会自动取消，点「查订单」确认</span>';
-  return '<span class="faint">付款情况不明，点「查订单」确认</span>';
-}
-
-/** 结果：成功建单的显示订到的场和付款情况，其余已结束的显示结束原因 */
-function resultHTML(task) {
-  if (isUnknownTask(task) || isActiveTask(task)) return '';
-  if (task.status !== 'success' || !task.orderId) {
-    return task.message ? `<div class="task-msg">${esc(task.message)}</div>` : '';
-  }
-  const b = bookedOf(task);
-  return `<div class="task-win${unpaidDue(task) ? ' due' : ''}">
-      <div><b>${esc(b.courts || '场地见订单')}</b> · ${esc(b.window)}${task.price != null ? ` · ${money(task.price)}` : ''}<span class="faint"> · 订单 …${esc(task.orderId.slice(-6))}</span></div>
-      <div class="win-pay">${payLineHTML(task, payState(task))}</div>
+  const hit = shotsOf(task).find((s) => s.result === 'SUCCESS');
+  const nth = lastLog(task, /^命中 /)?.text.match(/（第 (\d+) 次）/)?.[1];
+  const how = hit ? `第 ${hit.n} 发狙击命中（开售后 ${offsetText(hit.at)}）· ` : nth ? `第 ${nth} 次查询命中 · ` : '';
+  const cardFail = pay?.text?.match(/^储值卡支付失败（(.+?)）/)?.[1];
+  const recap = `${how}${task.finishedAt ? `${clockText(task.finishedAt)} 完成` : ''}${cardFail ? ` · 卡付失败：${esc(cardFail)}` : ''}`;
+  return `<div class="win-box">
+      <div class="win-top"><span class="win-slot">${esc(b.courts || '场地见订单')} 场 · ${esc(b.window.replace('-', '–'))}</span><span class="win-price">${task.price != null ? money(task.price) : ''}</span></div>
+      <div class="win-pay">${payLine}<span class="win-order-id" title="订单号 ${esc(task.orderId)}">单号 …${esc(task.orderId.slice(-6))}</span></div>
+      ${recap ? `<div class="win-recap">${recap}</div>` : ''}
     </div>`;
 }
 
-/** 执行日志：事件和捡漏查询流水按时间合并；可只看事件；停在底部时跟着最新一行走，往上翻了就停住并提示新来几条 */
+/** 已结束（折叠区里）的一句话：结束原因 + 结束时刻 */
+function doneSummaryHTML(task) {
+  const what = task.message || (task.status === 'cancelled' ? '手动取消' : '');
+  const end = task.finishedAt ? `${dayClock(task.finishedAt)} 结束` : '';
+  return `<div class="done-summary">${[esc(what), end].filter(Boolean).join(' · ')}</div>`;
+}
+
+/** 日志默认展开：只有正在轮询的捡漏（暂停时收起）；其余点了才展开 */
+const isLogsOpen = (task) => taskUI(task.id).logsOpen ?? (task.mode === 'watch' && task.status === 'running' && !task.loginPaused);
+
+/** 事件日志的颜色：出错红、要留意黄、好消息绿 */
+function eventCls(text) {
+  if (/结果未知|没拿到结果|失败|超过上限/.test(text)) return 'event-danger';
+  if (/登录态|暂停|重试|没中|没有能抢|没捡到/.test(text)) return 'event-warn';
+  if (/^(命中|建单|已用储值卡|预检通过|连接预热完成)/.test(text)) return 'event-ok';
+  return 'event';
+}
+
+/** 跟随提示：● 实时跟随 / ↓ 回到最新 +N */
+function followHTML(id, fresh) {
+  if (taskUI(id).pinned !== false) return '<span class="follow-ind" data-follow-box="1">● 实时跟随</span>';
+  return `<span class="follow-ind pinned-off" data-follow-box="1" data-follow="${id}">↓ 回到最新${fresh ? ` +${fresh}` : ''}</span>`;
+}
+
+/** 执行日志：事件和捡漏查询流水按时间合并；可只看事件；停在底部时跟着最新一行走，往上翻了就停住 */
 function logsHTML(task) {
+  if (!isLogsOpen(task)) return '';
   const ui = taskUI(task.id);
   const watch = task.mode === 'watch';
   const active = isActiveTask(task);
   const polls = ui.filter === 'events' ? [] : (task.polls || []).map((p) => ({ ...p, poll: true }));
   const lines = [...task.logs, ...polls].sort((a, b) => a.at - b.at);
-  const open = ui.logsOpen ?? (watch && active);
-  const seg = (value, label) =>
-    `<button type="button" data-filter="${task.id}" data-value="${value}" class="${(ui.filter || 'all') === value ? 'on' : ''}">${label}</button>`;
-  const fresh = ui.pinned === false ? lines.filter((l) => l.at > (ui.seenAt || 0)).length : 0;
-  const follow = open && active ? `<span class="follow" data-follow-box="${task.id}">${followHTML(task.id, fresh)}</span>` : '';
-  const head = `<div class="logs-head">
-      <button type="button" class="link" data-logs-toggle="${task.id}" data-open="${open ? 1 : 0}">日志 (${task.logs.length}) ${open ? '▴' : '▾'}</button>
-      ${open && task.polls?.length ? `<span class="seg">${seg('all', '全部')}${seg('events', '仅事件')}</span>` : ''}
-      ${follow}
-    </div>`;
-  if (!open) return head;
-  const size = watch && active ? (watchPace(task).hot ? ' hot' : ' slow') : '';
-  const body = lines
+  const rows = lines
     .map((l) => {
-      if (!l.poll) return `${clockText(l.at)} ${esc(l.text)}`;
+      const ts = `<span class="log-ts">${clockText(l.at)}</span>`;
+      if (!l.poll) return `<div class="log-row ${eventCls(l.text)}">${ts}<span class="log-msg">${esc(l.text)}</span></div>`;
       const m = l.text.match(/^第 (\d+) 次查询 · (\d+)ms$/);
-      return `<span class="log-poll">${clockText(l.at)} ${m ? `#${m[1]} ${m[2]}ms` : esc(l.text)}</span>`;
+      if (!m) return `<div class="log-row poll">${ts}<span class="log-msg">${esc(l.text)}</span></div>`;
+      return `<div class="log-row poll">${ts}<span class="log-seq">#${m[1]}</span><span class="log-ms${Number(m[2]) > 1000 ? ' slow' : ''}">${m[2]}ms</span></div>`;
     })
-    .join('\n');
-  return `${head}<pre class="task-logs${size}" data-logs="${task.id}" data-last="${lines.at(-1)?.at || 0}">${body || '（暂无日志）'}</pre>`;
+    .join('');
+  let toolbar = '';
+  if (watch && active) {
+    const seg = (value, label) =>
+      `<button type="button" class="${(ui.filter || 'all') === value ? 'active' : ''}" data-filter="${task.id}" data-value="${value}">${label}</button>`;
+    const fresh = ui.pinned === false ? lines.filter((l) => l.at > (ui.seenAt || 0)).length : 0;
+    toolbar = `<div class="log-toolbar"><div class="log-filter">${seg('all', '全部')}${seg('events', '仅事件')}</div>${followHTML(task.id, fresh)}</div>`;
+  }
+  const size = watch && active ? (watchPace(task).hot ? '' : ' compact') : shotsOf(task).length ? ' tall' : '';
+  return `<div class="log-shell">${toolbar}<div class="log-body${size}" data-logs="${task.id}" data-last="${lines.at(-1)?.at || 0}">${shotsHTML(task)}${rows || '<div class="log-row"><span class="log-msg">（暂无日志）</span></div>'}</div></div>`;
 }
 
-/** 操作：取消要在卡片里再点一次确认（5 秒不点复原），建单中锁住；结果未知的移除前要强确认 */
-function actionsHTML(task) {
+/** 底栏：左边展开日志，右边操作。取消要再点一次「确认取消」（5 秒不点复原），建单中锁住；结果未知的移除前要强确认 */
+function footHTML(task) {
   const ui = taskUI(task.id);
-  const out = [];
-  if (isActiveTask(task)) {
-    if (task.creatingAt) out.push('<span class="chip lock">🔒 建单中</span>');
+  const active = isActiveTask(task);
+  const open = isLogsOpen(task);
+  const live = task.mode === 'watch' && active;
+  const name = live ? '实时日志' : shotsOf(task).length ? '狙击弹道 & 日志' : `日志 (${task.logs.length})`;
+  const label = open ? `收起${live ? '实时日志' : '日志'} ▴` : `${live ? '展开' : ''}${name} ▾`;
+  const right = [];
+  if (active) {
+    if (task.creatingAt) right.push('<span class="lock-tag">🔒 建单中，不能取消</span>');
     else if (ui.confirmAt && Date.now() - ui.confirmAt < CANCEL_CONFIRM_MS) {
-      out.push(`<button type="button" class="small danger" data-cancel-yes="${task.id}">确认取消</button>`);
-      out.push(`<button type="button" class="small ghost" data-cancel-no="${task.id}">算了</button>`);
-    } else out.push(`<button type="button" class="small" data-cancel="${task.id}">取消</button>`);
+      right.push(`<span class="confirm-inline"><button type="button" class="small danger-solid" data-cancel-yes="${task.id}">确认取消</button><button type="button" class="small ghost" data-cancel-no="${task.id}">算了</button></span>`);
+    } else right.push(`<button type="button" class="small ghost" data-cancel="${task.id}">取消</button>`);
   }
-  if (task.orderId) out.push(`<button type="button" class="small" data-order="${task.id}">查订单</button>`);
-  if (isUnknownTask(task)) out.push(`<button type="button" class="small" data-remove="${task.id}" data-strong="1">已核对，移除</button>`);
-  else if (!isActiveTask(task)) out.push(`<button type="button" class="small ghost" data-remove="${task.id}">移除</button>`);
-  return `<div class="task-actions">${out.join('')}</div>`;
+  if (task.orderId) right.push(`<button type="button" class="small ghost" data-order="${task.id}">查订单</button>`);
+  if (isUnknownTask(task)) right.push(`<button type="button" class="small danger" data-remove="${task.id}" data-strong="1">已核对，移除</button>`);
+  else if (!active) right.push(`<button type="button" class="small ghost" data-remove="${task.id}">移除</button>`);
+  return `<div class="tcard-foot"><div class="foot-left"><button type="button" class="link-btn" data-logs-toggle="${task.id}" data-open="${open ? 1 : 0}">${label}</button></div><div class="foot-right">${right.join('')}</div></div>`;
 }
 
 function cardHTML(task) {
   const watch = task.mode === 'watch';
-  const badge = badgeOf(task);
-  // 捡漏进行中时段用小方块（能看出哪些已停），其余情况时段直接写在标题里
-  const chips = watch && isActiveTask(task);
-  const wins = chips ? '' : ` ${task.plan.windows.map((w) => `<span class="nw">${windowText(w)}</span>`).join(' › ')}`;
-  return `<div class="task tone-${badge.tone}" data-task="${task.id}">
-      <div class="task-head">
-        <span class="task-title"><span class="nw">${task.date.slice(5)} ${weekday(task.date)}</span>${wins} <span class="nw">· ${task.plan.courtsNeeded} 块</span></span>
-        <span class="task-badge">${badge.text}</span>
-      </div>
-      ${bannerHTML(task)}
-      ${chips ? windowsHTML(task) : ''}
-      ${courtsHTML(task)}
-      ${sectionOf(task) === 'p3' ? '' : flagsHTML(task)}
-      <div class="task-live" data-countdown="${task.id}">${liveHTML(task)}</div>
-      ${keyLogsHTML(task)}
-      ${resultHTML(task)}
-      ${logsHTML(task)}
-      ${actionsHTML(task)}
-    </div>`;
+  const active = isActiveTask(task);
+  const sec = sectionOf(task);
+  const wins = task.plan.windows.map(([s, e]) => `${s}–${e}`).join(' › ');
+  // 进行中的捡漏把时段画成小方块，标题只写日期；其余都把时段写进标题
+  const title = `${task.date.slice(5)} ${weekday(task.date)}${watch && active ? '' : ` ${wins}`}`;
+  const parts = [
+    `<div class="tcard-head"><div class="tcard-title">${title} <span class="qty">· ${task.plan.courtsNeeded} 块</span></div>${badgeHTML(badgeOf(task))}</div>`,
+  ];
+  if (sec === 'p0') parts.push(unknownHTML(task));
+  if (watch && active) parts.push(windowsHTML(task));
+  if (active) parts.push(`<div class="task-live" data-countdown="${task.id}">${liveHTML(task)}</div>`);
+  if (task.status === 'success' && task.orderId && sec === 'p2') parts.push(winHTML(task));
+  else if (!active && sec !== 'p0') parts.push(doneSummaryHTML(task));
+  if (active || sec === 'p0') parts.push(metaHTML(task));
+  parts.push(logsHTML(task), footHTML(task));
+  return `<article class="tcard tone-${badgeOf(task).tone}" data-task="${task.id}">${parts.join('')}</article>`;
 }
 
 /** 进行中的排序：定时任务按开售先后；捡漏按 建单中 › 登录态暂停 › 热轮询 › 慢速，再按截止先后 */
@@ -368,7 +499,37 @@ function activeOrder(t) {
   return [bucket, t.until || 0];
 }
 
-const SECTION_TITLE = { p0: '需立即核对', p1: '进行中', p2: '今日战果' };
+/** 分组眉标：标题 + 个数 */
+const SECTION_TITLE = { p0: '需立即核对（不会自动折叠）', p2: '今日战果（12 小时内保留可见）' };
+
+/**
+ * 把新 HTML 打到现有 DOM 上：结构相同的节点原地改文字和属性，结构变了才替换。
+ * 这样每秒、每 5 秒刷新时呼吸点动画不会重启，日志框也不会跳回顶部
+ */
+function patchNode(cur, next) {
+  if (cur.nodeType !== next.nodeType || cur.nodeName !== next.nodeName) return cur.replaceWith(next);
+  if (cur.nodeType === Node.TEXT_NODE) {
+    if (cur.data !== next.data) cur.data = next.data;
+    return;
+  }
+  if (cur.nodeType !== Node.ELEMENT_NODE) return;
+  for (const a of [...cur.attributes]) if (!next.hasAttribute(a.name)) cur.removeAttribute(a.name);
+  for (const a of [...next.attributes]) if (cur.getAttribute(a.name) !== a.value) cur.setAttribute(a.name, a.value);
+  patchChildren(cur, next);
+}
+
+function patchChildren(cur, next) {
+  const a = [...cur.childNodes];
+  const b = [...next.childNodes];
+  if (a.length !== b.length) return cur.replaceChildren(...b);
+  a.forEach((node, i) => patchNode(node, b[i]));
+}
+
+function patchHTML(el, html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  patchChildren(el, tpl.content);
+}
 
 function renderTasks(data) {
   state.tasks = data.tasks;
@@ -388,12 +549,22 @@ function renderTasks(data) {
   $('tasks-title').textContent = watchMode ? '捡漏任务' : '定时任务';
   const tasks = tasksOfMode(data.tasks);
   const box = $('tasks');
+
+  // 标题旁的计数：进行中几个；有结果未知标红，有登录态暂停或待付款标黄
+  const activeN = tasks.filter(isActiveTask).length;
+  const alert = tasks.some(isUnknownTask);
+  const warn = tasks.some((t) => (isActiveTask(t) && t.loginPaused) || unpaidDue(t));
+  const count = $('tasks-count');
+  count.hidden = !activeN && !alert;
+  count.textContent = alert ? `${activeN} · !` : String(activeN);
+  count.className = `panel-count${alert ? ' has-alert' : warn ? ' has-warn' : ''}`;
+
   const clearable = tasks.filter(canClear);
   const clearBtn = $('tasks-clear-done');
   clearBtn.hidden = clearable.length === 0;
   clearBtn.textContent = `清理已结束 (${clearable.length})`;
   if (!tasks.length) {
-    box.innerHTML = `<div class="hint">还没有${watchMode ? '捡漏' : '定时'}任务，填好上面的参数即可挂上。</div>`;
+    patchHTML(box, `<div class="hint">还没有${watchMode ? '捡漏' : '定时'}任务，填好上面的参数即可挂上。</div>`);
     return;
   }
 
@@ -408,27 +579,29 @@ function renderTasks(data) {
   groups.p2.sort((a, b) => unpaidDue(b) - unpaidDue(a) || byFinish(a, b));
   groups.p3.sort(byFinish);
 
+  const titles = { ...SECTION_TITLE, p1: watchMode ? '进行中' : '进行中 · 按开售时间从近到远' };
   const html = ['p0', 'p1', 'p2']
     .filter((k) => groups[k].length)
-    .map((k) => `<div class="task-section ${k}">${SECTION_TITLE[k]} · ${groups[k].length}</div>${groups[k].map(cardHTML).join('')}`);
+    .map(
+      (k) =>
+        `<div class="section-eyebrow${k === 'p0' ? ' danger' : ''}"><span>${titles[k]}</span><span>${groups[k].length} 个</span></div>${groups[k].map(cardHTML).join('')}`,
+    );
   // 已结束的默认折叠成一行摘要，展开后排在最后
   if (groups.p3.length) {
     const counts = {};
     for (const t of groups.p3) counts[badgeOf(t).text] = (counts[badgeOf(t).text] || 0) + 1;
     const open = state.foldOpen.tasks;
-    const label = open
-      ? `收起 ${groups.p3.length} 个已结束的任务`
-      : `已结束 ${groups.p3.length} 个（${Object.entries(counts).map(([s, n]) => `${s} ${n}`).join(' · ')}）▾`;
-    html.push(`<button type="button" class="small ghost tasks-fold" data-fold="1">${label}</button>`);
-    if (open) html.push(groups.p3.map(cardHTML).join(''));
+    const summary = Object.entries(counts).map(([s, n]) => `${s} ${n}`).join(' · ');
+    html.push(`<div class="done-drawer">
+        <button type="button" class="done-toggle" data-fold="1" aria-expanded="${open}"><span><span class="caret">${open ? '▾' : '▸'}</span>已结束任务 (${groups.p3.length}) — ${summary}</span><span>${open ? '收起' : '展开'}</span></button>
+        ${open ? `<div class="done-list">${groups.p3.map(cardHTML).join('')}</div>` : ''}
+      </div>`);
   }
-  box.innerHTML = html.join('');
+  patchHTML(box, html.join(''));
 
-  // 日志框：跟随中的滚到最底，往上翻过的回到原位置
+  // 跟随中的日志框滚到最底；往上翻过的不动
   box.querySelectorAll('[data-logs]').forEach((el) => {
-    const ui = taskUI(el.dataset.logs);
-    el.scrollTop = ui.pinned === false ? ui.scrollTop || 0 : el.scrollHeight;
-    el.onscroll = () => onLogScroll(el, ui);
+    if (taskUI(el.dataset.logs).pinned !== false) el.scrollTop = el.scrollHeight;
   });
 }
 
@@ -453,26 +626,22 @@ async function clearFinishedTasks() {
   await loadTasks();
 }
 
-/** 日志框滚动：滚到底就跟随最新；往上翻就停住，记下看到了哪一行 */
-function onLogScroll(el, ui) {
-  ui.scrollTop = el.scrollTop;
+/** 日志框滚动（在面板上按捕获阶段统一监听）：滚到底就跟随最新；往上翻就停住，记下看到了哪一行 */
+function onLogScroll(e) {
+  const el = e.target;
+  if (!el.dataset?.logs) return;
+  const ui = taskUI(el.dataset.logs);
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 6;
   if (atBottom === (ui.pinned !== false)) return;
   ui.pinned = atBottom;
   ui.seenAt = atBottom ? undefined : Number(el.dataset.last);
-  const box = el.closest('.task')?.querySelector('[data-follow-box]');
-  if (box) box.innerHTML = followHTML(el.dataset.logs, 0);
-}
-
-/** 跟随提示：● 实时跟随 / ↓ 回到最新 +N */
-function followHTML(id, fresh) {
-  if (taskUI(id).pinned !== false) return '<span class="follow-on">● 实时跟随</span>';
-  return `<button type="button" class="link" data-follow="${id}">↓ 回到最新${fresh ? ` +${fresh}` : ''}</button>`;
+  const follow = el.closest('.tcard')?.querySelector('[data-follow-box]');
+  if (follow) follow.outerHTML = followHTML(el.dataset.logs, 0);
 }
 
 /** 面板里所有按钮走一个事件委托，重绘后不用重新绑 */
 async function onTasksClick(e) {
-  const btn = e.target.closest('button');
+  const btn = e.target.closest('button, [data-follow]');
   if (!btn) return;
   const d = btn.dataset;
   const rerender = () => renderTasks({ tasks: state.tasks });
@@ -529,7 +698,7 @@ function tickTasks() {
       expired = true;
     }
     const el = document.querySelector(`[data-countdown="${task.id}"]`);
-    if (el) el.innerHTML = liveHTML(task);
+    if (el) patchHTML(el, liveHTML(task));
   }
   if (expired) renderTasks({ tasks: state.tasks });
 }
@@ -563,11 +732,11 @@ function renderOffline() {
   if (!el) {
     el = document.createElement('div');
     el.id = 'tasks-offline';
-    el.className = 'task-banner warn';
+    el.className = 'offline-banner';
     $('tasks').before(el);
   }
   el.hidden = false;
-  el.innerHTML = `⚠ 连不上本地服务 · 画面停在 ${state.tasksSyncedAt ? clockText(state.tasksSyncedAt) : '打开页面时'} <button type="button" class="small" data-retry="1">立即重试</button>`;
+  el.innerHTML = `<span>⚠ 无法连接本地服务 · 画面停留在 ${state.tasksSyncedAt ? clockText(state.tasksSyncedAt) : '打开页面时'}</span><button type="button" class="small" data-retry="1">立即重试</button>`;
   el.querySelector('[data-retry]').onclick = () => pollTasks();
 }
 
@@ -593,6 +762,7 @@ async function pollTasks() {
 }
 
 document.getElementById('tasks').addEventListener('click', onTasksClick);
+document.getElementById('tasks').addEventListener('scroll', onLogScroll, true);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) pollTasks();
 });

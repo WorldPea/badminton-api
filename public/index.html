@@ -187,10 +187,11 @@
         <section class="panel tasks-panel" id="tasks-panel" hidden>
           <div class="panel-head">
             <h2 id="tasks-title">定时任务</h2>
-            <span class="hint" id="tasks-hint">由服务端执行，关掉页面也不影响</span>
+            <span class="panel-count" id="tasks-count" hidden></span>
+            <span class="hint" id="tasks-hint">服务端运行 · 关页不停</span>
             <button type="button" id="tasks-clear-done" class="small ghost" hidden>清理已结束</button>
           </div>
-          <div id="tasks" class="tasks"></div>
+          <div id="tasks" class="task-list"></div>
         </section>
 
         <section class="panel">
