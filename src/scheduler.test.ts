@@ -354,6 +354,22 @@ test('捡漏：忽略 fast，间隔缺省 10 秒', async () => {
   await until(() => task.status === 'success');
 });
 
+test('捡漏：每次查询记一条内存流水，只留最近 30 条，不写进 tasks.json', async () => {
+  const file = tasksFile();
+  const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records: notBookable }) });
+  const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: file });
+  const task = scheduler.create(watchInput());
+  await until(() => task.attempts >= 40);
+  scheduler.cancel(task.id);
+  const polls = scheduler.view().find((t) => t.id === task.id)?.polls ?? [];
+  assert.equal(polls.length, 30);
+  assert.match(polls.at(-1)!.text, /^第 \d+ 次查询 · \d+ms$/);
+  assert.ok(!('polls' in task));
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('polls'));
+  scheduler.remove(task.id);
+  assert.equal(scheduler.view().length, 0);
+});
+
 test('老格式任务（无 mode）仍按定时抢场处理', async () => {
   const file = tasksFile();
   const base = {

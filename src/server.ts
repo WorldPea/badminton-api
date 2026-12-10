@@ -334,7 +334,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     return {
       now: Date.now(),
       tzOffset: config.release.tzOffset,
-      tasks: scheduler.list(),
+      tasks: scheduler.view(),
     };
   },
 

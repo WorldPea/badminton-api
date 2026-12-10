@@ -67,6 +67,8 @@ export type Task = {
 
 const TASKS_PATH = path.join(DATA_DIR, 'tasks.json');
 const MAX_LOGS = 60;
+/** 捡漏每次查询的流水只留最近这么多条，放内存不落盘（每 10 秒一条，写进 logs 会挤掉事件日志） */
+const MAX_POLLS = 30;
 /** 开售前多久预检登录态；离开售太近就不预检了，直接靠轮询 */
 const PREFLIGHT_LEAD_MS = 5 * 60_000;
 const PREFLIGHT_RETRY_MS = 30_000;
@@ -123,6 +125,7 @@ export type SchedulerDeps = {
 
 export class Scheduler {
   private tasks = new Map<string, Task>();
+  private polls = new Map<string, { at: number; text: string }[]>();
   private running = new Set<string>();
   private getApi: SchedulerDeps['getApi'];
   private onEvent?: (text: string) => void;
@@ -166,6 +169,14 @@ export class Scheduler {
 
   list(): Task[] {
     return [...this.tasks.values()].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  /** 给网页的任务列表：捡漏任务带上内存里的查询流水 polls（不写进 tasks.json） */
+  view(): (Task & { polls?: { at: number; text: string }[] })[] {
+    return this.list().map((task) => {
+      const polls = this.polls.get(task.id);
+      return polls ? { ...task, polls } : task;
+    });
   }
 
   create(input: TaskInput): Task {
@@ -223,6 +234,7 @@ export class Scheduler {
     if (!task) return;
     if (task.status === 'waiting' || task.status === 'running') this.cancel(id);
     this.tasks.delete(id);
+    this.polls.delete(id);
     this.save();
   }
 
@@ -503,8 +515,12 @@ export class Scheduler {
             );
           },
           onPolled: watch
-            ? (attempts) => {
+            ? (attempts, ms) => {
                 task.attempts = attempts;
+                const polls = this.polls.get(task.id) ?? [];
+                polls.push({ at: Date.now(), text: `第 ${attempts} 次查询 · ${ms}ms` });
+                if (polls.length > MAX_POLLS) polls.splice(0, polls.length - MAX_POLLS);
+                this.polls.set(task.id, polls);
                 if (attempts % 10 === 0) this.save();
               }
             : undefined,
