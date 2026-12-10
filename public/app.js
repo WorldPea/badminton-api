@@ -133,7 +133,13 @@ function renderMatrix(data) {
   const table = $('matrix');
   table.innerHTML = '';
   const head = document.createElement('tr');
-  head.innerHTML = '<th class="court">场地</th>' + data.columns.map((c) => `<th>${c}</th>`).join('');
+  // 表头只给开始时刻；合并格（如 20:00-22:00）要写出结束时刻，否则看着像 1 小时
+  const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const headLabel = (start, i) => {
+    const end = data.rows.map((r) => r.cells[i]?.endTime).find(Boolean);
+    return end && minutes(end) - minutes(start) > 60 ? `${start}–${end}` : start;
+  };
+  head.innerHTML = '<th class="court">场地</th>' + data.columns.map((c, i) => `<th>${headLabel(c, i)}</th>`).join('');
   table.appendChild(head);
 
   for (const row of data.rows) {
