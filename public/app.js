@@ -8,6 +8,7 @@ const state = {
   courtsNeeded: 2,
   selectedCourts: [],
   availableCourts: [],
+  foldOpen: { matrix: false, picker: false, tasks: false },
   courtPopoverOpen: false,
   dragCourt: null,
   taskDateManual: false,
@@ -17,6 +18,10 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+/** 不考虑的场地（A1、B1 不选，A8–A10 场地质量差，V1–V3 价格高）：场次矩阵和选场下拉里默认折叠 */
+const FOLDED_COURTS = new Set(['A1', 'B1', 'A8', 'A9', 'A10', 'V1', 'V2', 'V3']);
+const FOLDED_REASON = 'A1、B1 不选，A8–A10 质量差，V1–V3 价格高';
 
 function toast(message) {
   const el = $('toast');
@@ -144,6 +149,7 @@ function renderMatrix(data) {
 
   for (const row of data.rows) {
     const tr = document.createElement('tr');
+    tr.hidden = FOLDED_COURTS.has(row.court) && !state.foldOpen.matrix;
     const name = document.createElement('td');
     name.className = 'court';
     name.textContent = row.court;
@@ -181,6 +187,18 @@ function renderMatrix(data) {
     }
     table.appendChild(tr);
   }
+
+  const folded = data.rows.filter((r) => FOLDED_COURTS.has(r.court));
+  const foldedBookable = folded.reduce((n, r) => n + r.cells.filter((c) => c?.bookable).length, 0);
+  const fold = $('matrix-fold');
+  fold.hidden = !folded.length;
+  fold.textContent = state.foldOpen.matrix
+    ? `收起 ${folded.length} 块不考虑的场地`
+    : `展开 ${folded.length} 块不考虑的场地（${FOLDED_REASON}）${data.summary.onSale ? ` · ${foldedBookable} 格可订` : ''}`;
+  fold.onclick = () => {
+    state.foldOpen.matrix = !state.foldOpen.matrix;
+    renderMatrix(data);
+  };
 
   const s = data.summary;
   $('matrix-hint').textContent = s.onSale
@@ -315,7 +333,10 @@ function renderCourtPicker() {
   }
 
   const groupsEl = $('court-groups');
-  const pool = [...new Set([...state.availableCourts, ...state.selectedCourts])];
+  const all = [...new Set([...state.availableCourts, ...state.selectedCourts])];
+  // 不考虑的场地默认折叠；已经选中的照常显示
+  const foldable = all.filter((c) => FOLDED_COURTS.has(c) && !state.selectedCourts.includes(c));
+  const pool = state.foldOpen.picker ? all : all.filter((c) => !foldable.includes(c));
   const byGroup = new Map();
   for (const name of pool) {
     const { group } = parseCourtKey(name);
@@ -348,6 +369,19 @@ function renderCourtPicker() {
       return `<div><div class="court-group-title">${group === '其他' ? group : `${group} 区`}</div><div class="court-grid">${buttons}</div></div>`;
     })
     .join('');
+  if (foldable.length) {
+    const label = `${state.foldOpen.picker ? '收起' : '展开'} ${foldable.length} 块不考虑的场地`;
+    groupsEl.insertAdjacentHTML(
+      'beforeend',
+      `<div><button type="button" class="small ghost" id="courts-fold" title="${FOLDED_REASON}">${label}</button></div>`,
+    );
+    // 重绘会把按钮移出文档，阻止冒泡，免得外部点击判断把下拉关掉
+    $('courts-fold').onclick = (e) => {
+      e.stopPropagation();
+      state.foldOpen.picker = !state.foldOpen.picker;
+      renderCourtPicker();
+    };
+  }
 
   groupsEl.querySelectorAll('[data-opt]').forEach((btn) => {
     btn.onclick = (e) => {
@@ -550,166 +584,6 @@ async function queryOrder(orderId) {
   }
 }
 
-const TASK_STATUS = {
-  waiting: '等待开抢',
-  running: '抢场中',
-  success: '成功',
-  failed: '失败',
-  cancelled: '已取消',
-};
-const WATCH_STATUS = {
-  waiting: '等待中',
-  running: '捡漏中',
-  success: '成功',
-  failed: '失败',
-  cancelled: '已取消',
-};
-
-/** 任务状态文案：捡漏暂停等登录态时要能看出来 */
-function taskStatusText(task) {
-  if (task.mode === 'watch' && task.status === 'running' && task.loginPaused) return '等待登录态';
-  return (task.mode === 'watch' ? WATCH_STATUS : TASK_STATUS)[task.status] || task.status;
-}
-
-function leftText(left) {
-  const h = Math.floor(left / 3600000);
-  const m = Math.floor((left % 3600000) / 60000);
-  const sec = Math.floor((left % 60000) / 1000);
-  return h > 0 ? `${h} 小时 ${m} 分` : m > 0 ? `${m} 分 ${sec} 秒` : `${sec} 秒`;
-}
-
-function countdownText(task) {
-  const now = Date.now();
-  if (task.mode === 'watch') {
-    if (task.status === 'running') {
-      if (task.loginPaused) return '登录态失效，等待重新导入（npm run token）';
-      const left = Math.max(0, (task.until || 0) - now);
-      return `已轮询 ${task.attempts || 0} 次 · 距截止 ${leftText(left)}`;
-    }
-    if (task.status === 'waiting') return '即将开始';
-    return task.message || '';
-  }
-  if (task.status === 'waiting') {
-    const left = Math.max(0, task.releaseAt - now);
-    return `还有 ${leftText(left)}`;
-  }
-  if (task.status === 'running') {
-    const spent = Math.max(0, Math.round((now - (task.startedAt || now)) / 1000));
-    return `已开抢 ${spent} 秒`;
-  }
-  return task.message || '';
-}
-
-const isActiveTask = (t) => t.status === 'waiting' || t.status === 'running';
-
-/** 当前 Tab 对应的任务：定时抢场看定时任务，捡漏看捡漏任务，立即抢场不展示任务 */
-function tasksOfMode(tasks, mode = state.mode) {
-  if (mode === 'watch') return tasks.filter((t) => t.mode === 'watch');
-  if (mode === 'schedule') return tasks.filter((t) => t.mode !== 'watch');
-  return [];
-}
-
-function renderTasks(data) {
-  state.tasks = data.tasks;
-  // Tab 上标出进行中的任务数，切到别的 Tab 也知道还有任务在跑
-  document.querySelectorAll('[data-mode-set]').forEach((btn) => {
-    const active = tasksOfMode(data.tasks, btn.dataset.modeSet).filter(isActiveTask).length;
-    if (active) btn.dataset.count = String(active);
-    else delete btn.dataset.count;
-  });
-
-  const watchMode = state.mode === 'watch';
-  $('tasks-panel').hidden = state.mode === 'now';
-  $('tasks-title').textContent = watchMode ? '捡漏任务' : '定时任务';
-  const tasks = tasksOfMode(data.tasks);
-  const box = $('tasks');
-  const clearBtn = $('tasks-clear-done');
-  const finished = tasks.filter((t) => !isActiveTask(t));
-  if (clearBtn) {
-    clearBtn.hidden = finished.length === 0;
-    clearBtn.textContent = `清理已结束 (${finished.length})`;
-  }
-  if (!tasks.length) {
-    box.innerHTML = `<div class="hint">还没有${watchMode ? '捡漏' : '定时'}任务，填好上面的参数即可挂上。</div>`;
-    return;
-  }
-  box.innerHTML = tasks
-    .map((task) => {
-      const watch = task.mode === 'watch';
-      const window = task.plan.windows.map((w) => w.join('-')).join(' › ');
-      // 完整优先级单独一行，标题只放日期、时段和块数，窄卡片里也不会从中间断开
-      const courtsText = task.plan.courts.join(' › ');
-      const logs = task.logs.slice(-4).map((l) => `${new Date(l.at).toTimeString().slice(0, 8)} ${l.text}`).join('\n');
-      const actions = [];
-      if (task.status === 'waiting' || task.status === 'running') {
-        actions.push(`<button class="small" data-cancel="${task.id}">取消</button>`);
-      }
-      if (task.orderId) {
-        actions.push(`<button class="small" data-order="${task.orderId}">查订单</button>`);
-      }
-      if (task.status !== 'waiting' && task.status !== 'running') {
-        actions.push(`<button class="small" data-remove="${task.id}">移除</button>`);
-      }
-      const statusKey = watch && task.status === 'running' && task.loginPaused ? 'waiting' : task.status;
-      // 每段整体不断行，窄卡片里只在「｜」处换行
-      const metaParts = watch
-        ? [task.releaseText, task.confirm ? '命中自动建单' : '只探路', `间隔 ${Math.round((task.intervalMs || 10000) / 1000)}s`]
-        : [`开售 ${task.releaseText}`, task.confirm ? '到点自动建单' : '只探路', ...(task.fast ? ['极速模式'] : [])];
-      metaParts.push(`上限 ¥${(task.maxPrice / 100).toFixed(0)}`);
-      // 分隔符由样式加在每段前面，换到新行时行首那个会被裁掉，行尾也不留「｜」
-      const meta = metaParts.map((part) => `<span class="nw">${part}</span>`).join('');
-      return `<div class="task">
-        <div class="task-head">
-          <div>
-            <span class="task-title">${watch ? '<span class="task-mode">捡漏</span>' : ''}<span class="nw">${task.date.slice(5)} ${weekday(task.date)}</span> <span class="nw">${window} · ${task.plan.courtsNeeded} 块</span></span>
-            <div class="task-meta">场地 ${courtsText}</div>
-            <div class="task-meta task-parts"><div>${meta}</div></div>
-          </div>
-          <span class="task-status ${statusKey}">${taskStatusText(task)}</span>
-        </div>
-        <div class="task-meta" data-countdown="${task.id}">${countdownText(task)}</div>
-        <pre class="task-logs">${logs || '（暂无日志）'}</pre>
-        <div class="task-actions">${actions.join('')}</div>
-      </div>`;
-    })
-    .join('');
-
-  box.querySelectorAll('[data-cancel]').forEach((btn) => {
-    btn.onclick = async () => {
-      if (!confirm('取消这个抢场任务？')) return;
-      await api('/api/task/cancel', { method: 'POST', body: JSON.stringify({ id: btn.dataset.cancel }) });
-      loadTasks();
-    };
-  });
-  box.querySelectorAll('[data-remove]').forEach((btn) => {
-    btn.onclick = async () => {
-      await api('/api/task/remove', { method: 'POST', body: JSON.stringify({ id: btn.dataset.remove }) });
-      loadTasks();
-    };
-  });
-  box.querySelectorAll('[data-order]').forEach((btn) => {
-    btn.onclick = async () => {
-      const o = await queryOrder(btn.dataset.order);
-      if (o) toast(`${o.orderId.slice(-6)}：${[liveStatus(o).text, ...orderDetail(o)].join('｜')}`);
-    };
-  });
-}
-
-function tickTasks() {
-  for (const task of state.tasks || []) {
-    const el = document.querySelector(`[data-countdown="${task.id}"]`);
-    if (el) el.textContent = countdownText(task);
-  }
-}
-
-async function loadTasks() {
-  try {
-    renderTasks(await api('/api/tasks'));
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
 async function addTask() {
   const payload = {
     date: $('task-date').value,
@@ -816,20 +690,6 @@ async function addWatchTask() {
   try {
     const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
     toast(data.task.confirm ? '捡漏任务已挂上，命中自动建单' : '捡漏任务已挂上，只探路');
-    await loadTasks();
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
-async function clearFinishedTasks() {
-  const finished = tasksOfMode(state.tasks || []).filter((t) => !isActiveTask(t));
-  if (!finished.length) return;
-  try {
-    await Promise.all(
-      finished.map((t) => api('/api/task/remove', { method: 'POST', body: JSON.stringify({ id: t.id }) })),
-    );
-    toast(`已清理 ${finished.length} 条已结束任务`);
     await loadTasks();
   } catch (error) {
     toast(error.message);
@@ -1240,10 +1100,8 @@ document.querySelectorAll('[data-days-set]').forEach((btn) => {
 
 refreshAll();
 setInterval(tickTasks, 1000);
-setInterval(() => {
-  if (document.hidden) return;
-  loadTasks().catch(() => {});
-}, 15_000);
+// 任务面板刷新链：平时 5 秒，开售前后和建单中每秒（见 tasks.js taskPollDelay）
+setTimeout(pollTasks, 5_000);
 
 setInterval(() => {
   api('/api/state')

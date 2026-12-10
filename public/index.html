@@ -48,6 +48,7 @@
             </div>
           </div>
           <div class="matrix-wrap"><table class="matrix" id="matrix"></table></div>
+          <button type="button" class="small ghost matrix-fold" id="matrix-fold" hidden></button>
         </section>
 
         <section class="panel">
@@ -200,6 +201,7 @@
     </div>
 
     <div id="toast" class="toast"></div>
+    <script src="/tasks.js"></script>
     <script src="/app.js"></script>
     <script>
       for (const btn of document.querySelectorAll('[data-theme-set]')) {
