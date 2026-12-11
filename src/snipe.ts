@@ -59,16 +59,18 @@ export function snipeTargets(records: MatrixCourt[], plan: Plan): SnipeTarget[] 
   return out;
 }
 
-/** 开售前备单：读整页矩阵列候选，每个候选单独算储值卡折扣（折扣入参绑定具体场次，不能共用） */
+/**
+ * 开售前备单：读整页矩阵列出全部候选，每个候选单独算储值卡折扣（折扣入参绑定具体场次，不能共用）。
+ * 不截前几个：2026-12-11 演练 1 只备了 4 块，4 块开售后 0.3 秒内全没，A5、A3 撑到 1～1.7 秒却没轮到。
+ */
 export async function prearm(
   api: Api,
   config: AppConfig,
   date: string,
   plan: Plan,
   log: (text: string) => void,
-  maxCandidates = 4,
 ): Promise<SnipeCandidate[]> {
-  const targets = snipeTargets(await fetchMatrix(api, config, date), plan).slice(0, maxCandidates);
+  const targets = snipeTargets(await fetchMatrix(api, config, date), plan);
   const quiet = () => {};
   return Promise.all(
     targets.map(async (t) => ({ ...t, card: await cardDiscount(api, config, t.cells, date, quiet) })),
@@ -80,13 +82,20 @@ const TAKEN_RE = /INVENTORY|已被|已订|已占|售罄|锁定|库存|occupied|s
 /** 储值卡/计价相关的拒单：去掉折扣按原价再打 */
 const CARD_RE = /DISCOUNT|CARD|PAYMENT|PRICE|优惠|储值|金额|价格/i;
 
-export type ShotKind = 'taken' | 'busy' | 'cooldown' | 'unknown' | 'card' | 'retry';
+export type ShotKind = 'taken' | 'locked' | 'busy' | 'cooldown' | 'unknown' | 'card' | 'retry';
 
 /**
  * 到达网关早于「开售时刻 + 这么多毫秒」的建单，按开售前处理。
  * 2026-12-10 实测开售翻转落在 T-193ms ~ T+48ms 之间，留到 T+100ms。
  */
 export const PRE_OPEN_GRACE_MS = 100;
+
+/**
+ * 锁失败（FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED::系统繁忙）在开售后这么多毫秒之后才返回：
+ * 这块场正被别人下单锁着，先打下一块，把它挪到候选末尾（对方没成交放出来还能再打）。
+ * 2026-12-11 演练 1 第一发 B5 到达 T-131、T+376 才回锁失败，原场再打 T+405 到已无库存。
+ */
+export const LOCK_SWITCH_AFTER_MS = 150;
 
 /** traceId 形如 8 位十六进制 IP + 13 位毫秒时间戳 + …，时间戳是网关收到请求的时刻（服务器时钟） */
 export function traceTime(traceId: unknown): number | undefined {
@@ -98,13 +107,15 @@ export function traceTime(traceId: unknown): number | undefined {
  * 纯函数：一发建单失败后怎么办。
  * preOpen = 这一发在开售前（含 PRE_OPEN_GRACE_MS 余量）到达：开售前的拒单措辞没见过，
  * 除了明确的「已被预订」，业务拒单一律当「还没开售」重打同一块场（也不去掉储值卡）。
+ * backAt = 这一发返回时刻（相对开售）；锁失败过了 LOCK_SWITCH_AFTER_MS 才回，不论何时到达都换场。
  */
-export function classifyShot(error: unknown, preOpen = false): ShotKind {
+export function classifyShot(error: unknown, preOpen = false, backAt = 0): ShotKind {
   if (!(error instanceof MtopError) || error.ret.length === 0) return 'unknown';
   const joined = error.ret.join(',');
   if (/ACTION_TOO_FREQUENT/.test(joined)) return 'busy';
   if (/ORDER_CREATE_RATE_LIMIT/.test(joined)) return 'cooldown';
   if (AMBIGUOUS_RET_RE.test(joined) || !/FAIL_BIZ_/.test(joined)) return 'unknown';
+  if (/PIECE_USER_RESERVE_LOCK_FAILED/.test(joined) && backAt > LOCK_SWITCH_AFTER_MS) return 'locked';
   if (preOpen && !/PIECE_INVENTORY_NONE/.test(joined)) return 'retry';
   if (TAKEN_RE.test(joined)) return 'taken';
   if (CARD_RE.test(joined)) return 'card';
@@ -129,7 +140,7 @@ export type ChainOptions = {
 
 /**
  * 从第一个候选开始逐发建单，每发返回后立刻决定下一发：
- * 成功 → 结束；被订走 → 换下一个候选；未开售等业务拒单 → 同一候选再打；
+ * 成功 → 结束；被订走 → 换下一个候选；锁失败且开售后才回 → 挪到末尾先打下一个；未开售等业务拒单 → 同一候选再打；
  * 名额被占（busy）→ 稍等 20ms 再打；卡/计价拒单 → 去掉折扣再打；
  * 超时 / 系统错误 / 成功冷却 → 结果未知，停。登录失效直接抛出。
  */
@@ -170,9 +181,12 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
       }
       // 拿不到到达时刻就用发出时刻（只会更早），宁可多当一次「未开售」重打
       const preOpen = (shot.arrivedAt ?? shot.sentAt) < PRE_OPEN_GRACE_MS;
-      switch (classifyShot(error, preOpen)) {
+      switch (classifyShot(error, preOpen, shot.backAt)) {
         case 'taken':
           i += 1;
+          break;
+        case 'locked':
+          cands.push(...cands.splice(i, 1));
           break;
         case 'busy':
           await new Promise((r) => setTimeout(r, 20));

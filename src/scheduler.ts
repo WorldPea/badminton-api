@@ -84,12 +84,12 @@ const CANCEL_CHECK_MS = 500;
 const LOGIN_RETRY_MS = 30_000;
 /** 准点狙击：离开售不足这么久就来不及备单校时，直接走轮询 */
 const SNIPE_MIN_LEAD_MS = 2 * 60_000;
-/** 开售前 90 秒备单（读矩阵、算折扣），60 秒精校时，15 秒复核并开始保活连接 */
+/** 开售前 90 秒备单（读矩阵、算折扣），60 秒精校时并开始保活连接，15 秒复核（与精校样本合并） */
 const PREARM_LEAD_MS = 90_000;
 const CALIBRATE_LEAD_MS = 60_000;
 const FINAL_LEAD_MS = 15_000;
 /** 一次狙击最多发几张建单、补枪到开售后几秒为止 */
-const SNIPE_MAX_SHOTS = 8;
+const SNIPE_MAX_SHOTS = 10;
 const SNIPE_WINDOW_MS = 5_000;
 
 export type TaskInput = {
@@ -359,7 +359,7 @@ export class Scheduler {
   }
 
   /**
-   * 准点狙击（见 snipe.ts）：T-5 分钟预检登录态 → T-90 秒备单 → T-60 秒精校时 → T-15 秒复核并保活连接
+   * 准点狙击（见 snipe.ts）：T-5 分钟预检登录态 → T-90 秒备单 → T-60 秒精校时并保活连接 → T-15 秒复核（合并样本）
    * → 第一发按服务器时间在开售后约一个往返到达 → 按返回逐发补枪。
    * 返回 true = 任务已有结论（成功 / 结果未知 / 取消）；false = 没打中，交给轮询兜底。
    */
@@ -389,9 +389,10 @@ export class Scheduler {
 
     if (!(await this.sleepUntil(task, T - CALIBRATE_LEAD_MS))) return true;
     await this.calibrate(task, 12, '校时');
-    if (!(await this.sleepUntil(task, T - FINAL_LEAD_MS))) return true;
-    await this.calibrate(task, 4, '复核校时');
+    // 校时后立刻保活：12-11 复核前连接闲置了 45 秒
     this.keepWarm(T + SNIPE_WINDOW_MS);
+    if (!(await this.sleepUntil(task, T - FINAL_LEAD_MS))) return true;
+    await this.calibrate(task, 4, '复核校时', true);
 
     const { api, config } = this.getApi();
     const margin = config.snipeMarginMs ?? Math.max(5, Math.ceil(this.clock.rtt));
@@ -448,10 +449,10 @@ export class Scheduler {
   }
 
   /** 校时失败不致命：沿用上一次的偏差（首次就是 0，等同信任本机时钟） */
-  private async calibrate(task: Task, n: number, label: string): Promise<void> {
+  private async calibrate(task: Task, n: number, label: string, merge = false): Promise<void> {
     try {
-      const e = await this.clock.calibrate(n);
-      this.note(task, `${label}：服务器比本机${e.offset >= 0 ? '快' : '慢'} ${Math.abs(e.offset)}ms，最短往返 ${Math.round(e.rtt)}ms`);
+      const e = await this.clock.calibrate(n, merge);
+      this.note(task, `${label}：服务器比本机${e.offset >= 0 ? '快' : '慢'} ${Math.abs(e.offset)}ms，最短往返 ${Math.round(e.rtt)}ms，${e.samples} 个样本`);
     } catch (error) {
       this.note(task, `${label}失败：${(error as Error).message}，沿用上次偏差`);
     }

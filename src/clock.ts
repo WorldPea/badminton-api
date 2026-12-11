@@ -53,6 +53,8 @@ export class ServerClock {
   offset = 0;
   rtt = 0;
   calibratedAt = 0;
+  /** 上一次校时用到的样本，复核时合并 */
+  private samples: ClockSample[] = [];
   private transport: Transport;
 
   constructor(transport: Transport = defaultTransport) {
@@ -64,18 +66,23 @@ export class ServerClock {
     return localNow() + this.offset;
   }
 
-  /** 顺序采样 n 次（第一个样本可能带握手，丢掉）；失败的样本跳过 */
-  async calibrate(n: number): Promise<ClockEstimate> {
-    const samples: ClockSample[] = [];
+  /**
+   * 顺序采样 n 次（第一个样本可能带握手，丢掉）；失败的样本跳过。
+   * merge = 和上一次校时的样本合在一起取往返最短的：2026-12-11 复核只采 4 次就直接覆盖，把精校结果拉偏了 18ms。
+   */
+  async calibrate(n: number, merge = false): Promise<ClockEstimate> {
+    const fresh: ClockSample[] = [];
     for (let i = 0; i <= n; i++) {
       try {
         const s = await sampleOnce(this.transport);
-        if (i > 0) samples.push(s);
+        if (i > 0) fresh.push(s);
       } catch {
         /* 单次失败不影响 */
       }
     }
+    const samples = merge ? [...this.samples, ...fresh] : fresh;
     const est = estimateOffset(samples);
+    this.samples = samples;
     this.offset = est.offset;
     this.rtt = est.rtt;
     this.calibratedAt = localNow();

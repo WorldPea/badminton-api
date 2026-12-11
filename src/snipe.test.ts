@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Api, MatrixCourt, MatrixRow } from './api.ts';
-import { estimateOffset } from './clock.ts';
+import { estimateOffset, localNow, ServerClock } from './clock.ts';
+import type { Transport } from './transport.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { classifyShot, fireChain, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
 
@@ -61,6 +62,27 @@ test('estimateOffset：取往返最短的 3 个样本的偏差中位数', () => 
     { offset: -50, rtt: 120 },
   ]);
   assert.deepEqual(est, { offset: 8, rtt: 13, samples: 5 });
+});
+
+/** 假网关：服务器时间 = 本机 + offset，回包前先等 delayMs（往返就是这么长） */
+function clockTransport(offset: number, delayMs: number): Transport {
+  return async () => {
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    return { status: 200, text: JSON.stringify({ data: { t: String(Math.round(localNow() + offset)) } }), setCookies: [] };
+  };
+}
+
+test('ServerClock：复核校时合并上一次的样本，往返更长的新样本带不偏结果', async () => {
+  let transport = clockTransport(30, 0);
+  const clock = new ServerClock((url, req) => transport(url, req));
+  await clock.calibrate(12);
+  transport = clockTransport(-200, 25);
+  const merged = await clock.calibrate(4, true);
+  assert.equal(merged.samples, 16);
+  assert.ok(Math.abs(merged.offset - 30) <= 3, `合并后偏差 ${merged.offset}`);
+  const alone = await clock.calibrate(4);
+  assert.equal(alone.samples, 4);
+  assert.ok(alone.offset < -150, `不合并时偏差 ${alone.offset}`);
 });
 
 const cand = (court: string, card = true): SnipeCandidate => ({
@@ -210,4 +232,23 @@ test('fireChain：拿不到 traceId 时按发出时刻判开售前', async () =>
   const r = await fireChain(api, opts([cand('B7'), cand('B6')], { now: () => 50 }));
   assert.equal(r.kind === 'ordered' && r.candidate.court, 'B7');
   assert.equal(sent.length, 2);
+});
+
+const LOCK = 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED::系统繁忙';
+
+test('classifyShot：锁失败过了开售后 150ms 才回就换场，不论何时到达；更早回仍按开售前重打', () => {
+  // 2026-12-11 演练 1 第一发：到 T-131、回 T+376
+  assert.equal(classifyShot(bizError(LOCK), true, 376), 'locked');
+  assert.equal(classifyShot(bizError(LOCK), false, 400), 'locked');
+  assert.equal(classifyShot(bizError(LOCK), true, 120), 'retry');
+});
+
+test('fireChain：锁失败把这块场挪到末尾先打下一块，下一块被订走再回头打它', async () => {
+  const { api, sent } = chainApi([bizError(LOCK), bizError('FAIL_BIZ_PIECE_INVENTORY_NONE::已被预订'), 'ok']);
+  const r = await fireChain(api, opts([cand('B5'), cand('B4')], { now: () => 400 }));
+  assert.deepEqual(
+    sent.map((d) => d.businessInfo),
+    ['B5', 'B4', 'B5'].map((c) => JSON.stringify({ reserveIds: [`r-${c}`] })),
+  );
+  assert.equal(r.kind === 'ordered' && r.candidate.court, 'B5');
 });
