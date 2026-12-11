@@ -620,15 +620,34 @@ const watchStartMs = () => Date.parse(`${$('task-date').value}T${$('from').value
 /** 毫秒 → datetime-local 的值（北京时间 YYYY-MM-DDTHH:mm） */
 const toLocalInput = (ms) => new Date(ms + 8 * HOUR_MS).toISOString().slice(0, 16);
 
+const watchEndMs = () => Date.parse(`${$('task-date').value}T${$('to').value}:00+08:00`);
+
+function isWeekendDate(dateStr) {
+  const day = new Date(`${dateStr}T00:00:00+08:00`).getDay();
+  return day === 0 || day === 6;
+}
+
+/** 全额退款线前留的缓冲：工作日 10 分钟，周六日 0 */
+function refundBufferMs(dateStr) {
+  return isWeekendDate(dateStr) ? 0 : 10 * 60_000;
+}
+
+/** 截止线的基准（同 src/util.ts watchAnchorMs）：周六日取时段最后 1 小时的开场，工作日取时段开场 */
+function watchAnchorMs() {
+  const start = watchStartMs();
+  return isWeekendDate($('task-date').value) ? Math.max(start, watchEndMs() - HOUR_MS) : start;
+}
+
 /**
- * 捡漏截止默认 = 开场前 24.5 小时：全额退款线（开场前 24 小时）前留 30 分钟问人组局；已过就盯到开场。
+ * 捡漏截止默认 = 基准的全额退款线（基准前 24 小时）再留缓冲：工作日 10 分钟决定退不退，周六日不留；已过就盯到开场。
  * 手动改过就不再自动覆盖。
  */
+
 function syncWatchUntil() {
   if (state.watchUntilManual) return;
   const start = watchStartMs();
   if (!Number.isFinite(start)) return;
-  const line = start - 24.5 * HOUR_MS;
+  const line = watchAnchorMs() - 24 * HOUR_MS - refundBufferMs($('task-date').value);
   $('watch-until').value = toLocalInput(line > Date.now() ? line : start);
 }
 
@@ -654,18 +673,24 @@ function updateWatchPreview() {
   const untilDate = until.slice(0, 10);
   const untilText = `${untilDate.slice(5)} ${weekday(untilDate)} ${until.slice(11)}`;
   const isPast = untilMs <= Date.now();
-  const refundLine = watchStartMs() - 24 * HOUR_MS;
+  const lastHour = watchAnchorMs() > watchStartMs();
+  const refundLine = watchAnchorMs() - 24 * HOUR_MS;
   const pastRefundLine = untilMs > refundLine;
-  const tightBuffer = !pastRefundLine && untilMs > refundLine - 0.5 * HOUR_MS;
+  const buffer = refundBufferMs(dateStr);
+  const tightBuffer = !pastRefundLine && untilMs > refundLine - buffer;
   el.classList.toggle('warn', isPast || pastRefundLine || tightBuffer);
   el.textContent = isPast
     ? `${prefix} · 截止 ${untilText} 已过，请改晚一点`
     : `${prefix} · 捡漏至 ${untilText}，每 ${interval} 秒轮询一次（±30% 抖动）` +
       (pastRefundLine
-        ? '｜已过开场前 24 小时，抢到后不能全额退款'
+        ? `｜已过${lastHour ? '最后 1 小时的' : ''}全额退款线，抢到后不能全额退款`
         : tightBuffer
-          ? '｜离全额退款线不足 30 分钟，抢到后可能来不及问人'
-          : '｜抢到后至少还有 30 分钟可全额退款');
+          ? `｜离全额退款线不足 ${buffer / 60_000} 分钟，抢到后可能来不及决定退不退`
+          : buffer
+            ? `｜抢到后至少还有 ${buffer / 60_000} 分钟可全额退款`
+            : lastHour
+              ? '｜周末盯到最后 1 小时的全额退款线；过了第一小时的退款线再抢到，第一小时只能退 70%'
+              : '｜周末不留缓冲，捡到全额退款线为止');
 }
 
 async function addWatchTask() {

@@ -96,11 +96,13 @@ function watchPace(task) {
   return { hot, hotFrom, base: hot ? task.intervalMs : Math.max(task.intervalMs, WATCH_SLOW_MS) };
 }
 
-/** 捡漏各时段：停在开场前 cutoffBeforeStartMs（缺省挂法是 24.5 小时），没设就停在开场；都不晚于 until */
+/** 捡漏各时段：停在截止基准前 cutoffBeforeStartMs（基准同 util.ts watchAnchorMs：周六日取时段最后 1 小时的开场，工作日取时段开场），没设就停在开场；都不晚于 until */
 function watchWindows(task) {
   const now = nowMs();
   return task.plan.windows.map((w, i) => {
-    const stopAt = Math.min(epochAt(task.date, w[0]) - (task.cutoffBeforeStartMs || 0), task.until || Infinity);
+    const start = epochAt(task.date, w[0]);
+    const anchor = task.cutoffFromLastHour ? Math.max(start, epochAt(task.date, w[1]) - 3600_000) : start;
+    const stopAt = Math.min(anchor - (task.cutoffBeforeStartMs || 0), task.until || Infinity);
     return { rank: i + 1, w, stopAt, active: now < stopAt };
   });
 }
@@ -304,7 +306,10 @@ function windowsHTML(task) {
     })
     .join('<span class="w-sep">›</span>');
   const latest = live.length ? ` · 最晚盯到 ${dayClock(Math.max(...live.map((w) => w.stopAt)))}` : '';
-  const why = task.cutoffBeforeStartMs ? ' · 各自停在全额退款线前 30 分' : '';
+  const buffer = Math.round((task.cutoffBeforeStartMs - 24 * 3600_000) / 60_000);
+  const why = task.cutoffBeforeStartMs
+    ? ` · 各自停在${task.cutoffFromLastHour ? '最后 1 小时的' : ''}全额退款线${buffer > 0 ? `前 ${buffer} 分` : ''}`
+    : '';
   return `<div class="win-chips-wrap"><div class="win-chips">${chips}</div><div class="w-sub">${live.length}/${wins.length} 时段在盯${why}${latest}</div></div>`;
 }
 

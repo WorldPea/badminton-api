@@ -41,6 +41,8 @@ export type Task = {
   until?: number;
   /** 捡漏：每个窗口在自己开场前这么多毫秒停止捡（多窗口时各停在各自的全额退款线） */
   cutoffBeforeStartMs?: number;
+  /** 捡漏：截止按时段最后 1 小时的开场算（周六日），否则按时段开场算；见 util.ts watchAnchorMs */
+  cutoffFromLastHour?: boolean;
   /** 开抢时刻（毫秒）；早于创建时间就立刻跑；捡漏任务 = 创建时刻 */
   releaseAt: number;
   releaseText: string;
@@ -98,6 +100,7 @@ export type TaskInput = {
   /** 捡漏截止时刻（毫秒），watch 必传 */
   until?: number;
   cutoffBeforeStartMs?: number;
+  cutoffFromLastHour?: boolean;
   releaseAt: number;
   releaseText: string;
   confirm: boolean;
@@ -190,6 +193,7 @@ export class Scheduler {
       mode: watch ? 'watch' : 'release',
       until: watch ? input.until : undefined,
       cutoffBeforeStartMs: watch ? input.cutoffBeforeStartMs : undefined,
+      cutoffFromLastHour: watch ? input.cutoffFromLastHour : undefined,
       releaseAt: input.releaseAt,
       releaseText: input.releaseText,
       confirm: input.confirm,
@@ -491,6 +495,7 @@ export class Scheduler {
           stopIfOwnOrder: watch || undefined,
           pruneStarted: watch || undefined,
           pruneBeforeStartMs: watch ? task.cutoffBeforeStartMs : undefined,
+          pruneFromLastHour: watch ? task.cutoffFromLastHour : undefined,
           jitter: watch || undefined,
           slowUntil: watch ? watchHotFrom(task.date, task.plan, config.release.tzOffset) : undefined,
           slowIntervalMs: watch ? this.watchSlowIntervalMs : undefined,

@@ -3,7 +3,7 @@ import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, reserveItemsOf, type OrderPayload } from './orderPayload.ts';
 import { select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
-import { epochOf, maskMobile, money, sleep } from './util.ts';
+import { epochOf, maskMobile, money, sleep, watchAnchorMs } from './util.ts';
 
 /** CLI 和本地服务共用的订场流程，避免两处实现漂移 */
 
@@ -412,6 +412,8 @@ export type GrabOptions = {
   pruneStarted?: boolean;
   /** 配合 pruneStarted：窗口在开场前这么多毫秒就剔除（如 24 小时 = 各时段停在自己的全额退款线） */
   pruneBeforeStartMs?: number;
+  /** 配合 pruneBeforeStartMs：从时段最后 1 小时的开场往前算（周六日），否则从时段开场算 */
+  pruneFromLastHour?: boolean;
   /** 捡漏：轮询间隔加 ±30% 抖动，出错退避上限放宽到不小于基础间隔 */
   jitter?: boolean;
   /** 捡漏：这个时刻之前用 slowIntervalMs 低频轮询（离退场高峰还远，省请求防限流） */
@@ -461,9 +463,11 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     // 捡漏：已经开打的时段不再订
     let plan = o.plan;
     if (o.pruneStarted) {
-      const windows = o.plan.windows.filter(
-        ([start]) => epochOf(o.date, start, config.release.tzOffset) - (o.pruneBeforeStartMs ?? 0) > now(),
-      );
+      const tz = config.release.tzOffset;
+      const windows = o.plan.windows.filter(([start, end]) => {
+        const anchor = watchAnchorMs(epochOf(o.date, start, tz), epochOf(o.date, end, tz), Boolean(o.pruneFromLastHour));
+        return anchor - (o.pruneBeforeStartMs ?? 0) > now();
+      });
       if (!windows.length) return { kind: 'all-started', attempts };
       plan = { ...o.plan, windows };
     }

@@ -674,6 +674,32 @@ test('grab：捡漏按 pruneBeforeStartMs 剔除已过各自截止线的窗口�
   }
 });
 
+test('grab：pruneFromLastHour 让 2 小时时段盯到最后 1 小时的全额退款线', async () => {
+  const start = (t: string) => epochOf('2026-12-12', t, '+08:00');
+  // 现在 = 10:00 的 24 小时线之后、11:00 的 24 小时线之前
+  const now = start('10:30') - 24 * 3600_000;
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    const { api } = fakeApi({ matrixPrice: () => ({ records }) });
+    const run = (pruneFromLastHour?: boolean) =>
+      grab(api, config, options({
+        date: '2026-12-12',
+        plan: { windows: [['10:00', '12:00']], courts: ['B7'], courtsNeeded: 1 },
+        deadline: now + 2000,
+        pruneStarted: true,
+        pruneBeforeStartMs: 24 * 3600_000,
+        pruneFromLastHour,
+      }));
+    const kept = await run(true);
+    assert.equal(kept.kind, 'dry-run');
+    assert.deepEqual((kept as any).selection.window, ['10:00', '12:00']);
+    assert.equal((await run()).kind, 'all-started');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('watchHotFrom：取最早窗口的全额退款线再往前 12 小时', () => {
   const plan = { windows: [['14:00', '16:00'], ['10:00', '12:00']] as [string, string][], courts: ['B7'], courtsNeeded: 1 };
   assert.equal(watchHotFrom('2026-12-12', plan, '+08:00'), Date.parse('2026-12-10T22:00:00+08:00'));

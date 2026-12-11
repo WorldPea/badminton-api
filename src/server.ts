@@ -20,7 +20,7 @@ import { Scheduler } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
 import { availabilityGrid, cellOf, isBookable } from './select.ts';
-import { addDays, dateFromMs, defaultWatchUntil, WATCH_CUTOFF_BEFORE_START_MS, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
+import { addDays, dateFromMs, defaultWatchUntil, isWeekend, watchAnchorMs, watchCutoffBeforeStartMs, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(root, 'public');
@@ -351,16 +351,24 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
     if (body.mode === 'watch') {
       // 截止可以是 YYYY-MM-DDTHH:mm（可早于目标日期，如捡周六的场盯到周五晚），也兼容只给 HH:mm（目标日期当天）；
-      // 缺省 = 每个窗口各自停在开场前 24.5 小时（全额退款线前留 30 分钟问人）；有窗口已过这条线就全部盯到开场
+      // 缺省 = 每个窗口各自停在自己的截止线（工作日：时段开场的全额退款线前 10 分钟；周六日：时段最后 1 小时的全额退款线）；有窗口已过这条线就全部盯到开场
       const starts = plan.windows.map(([start]) => epochOf(date, start, config.release.tzOffset));
       const untilText = body.until == null || body.until === '' ? null : String(body.until);
       let until: number;
       let cutoffBeforeStartMs: number | undefined;
+      let cutoffFromLastHour: boolean | undefined;
       if (untilText === null) {
-        const lines = starts.map((s) => defaultWatchUntil(s));
+        const fromLastHour = isWeekend(date);
+        const cutoffMs = watchCutoffBeforeStartMs(date);
+        const lines = plan.windows.map(([, end], i) =>
+          defaultWatchUntil(watchAnchorMs(starts[i], epochOf(date, end, config.release.tzOffset), fromLastHour), cutoffMs, starts[i]),
+        );
         const allBeforeLine = lines.every((line, i) => line < starts[i]);
         until = Math.max(...lines);
-        if (allBeforeLine) cutoffBeforeStartMs = WATCH_CUTOFF_BEFORE_START_MS;
+        if (allBeforeLine) {
+          cutoffBeforeStartMs = cutoffMs;
+          cutoffFromLastHour = fromLastHour || undefined;
+        }
       } else if (/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
         until = epochOf(untilText.slice(0, 10), untilText.slice(11), config.release.tzOffset);
       } else if (/^([01]\d|2[0-3]):[0-5]\d$/.test(untilText)) {
@@ -373,12 +381,13 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
         mode: 'watch',
         until,
         cutoffBeforeStartMs,
+        cutoffFromLastHour,
         date,
         plan,
         mobile,
         releaseAt: Date.now(),
         releaseText: cutoffBeforeStartMs
-          ? `各时段捡到全额退款线前 30 分钟（最晚 ${formatMs(until, config.release.tzOffset).slice(5, 16)}）`
+          ? `各时段捡到${cutoffFromLastHour ? '最后 1 小时的' : ''}全额退款线${cutoffBeforeStartMs > 24 * 3600_000 ? `前 ${Math.round((cutoffBeforeStartMs - 24 * 3600_000) / 60_000)} 分钟` : ''}（最晚 ${formatMs(until, config.release.tzOffset).slice(5, 16)}）`
           : `捡漏至 ${formatMs(until, config.release.tzOffset).slice(5, 16)}`,
         confirm: Boolean(body.confirm),
         maxPrice,

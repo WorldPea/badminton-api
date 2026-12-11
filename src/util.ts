@@ -86,12 +86,34 @@ function pushWeChat(title: string, text: string): void {
     .catch((error: Error) => console.error(`微信推送失败：${error.message}`));
 }
 
-/** 捡漏默认在开场前多久停：全额退款线（开场前 24 小时）再提前 30 分钟，留时间问人组局，不成还能全额退 */
-export const WATCH_CUTOFF_BEFORE_START_MS = (24 * 60 + 30) * 60_000;
+/** 全额退款线：开场前 24 小时 */
+const REFUND_LINE_BEFORE_START_MS = 24 * 3600_000;
 
-/** 捡漏默认截止：开场前 24.5 小时还没过就停在那，否则盯到开场 */
-export function defaultWatchUntil(startMs: number, now = Date.now()): number {
-  const cutoff = startMs - WATCH_CUTOFF_BEFORE_START_MS;
+export function isWeekend(date: string): boolean {
+  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
+  return day === 0 || day === 6;
+}
+
+/**
+ * 捡漏默认在截止基准前多久停：工作日停在全额退款线前 10 分钟，留时间决定退不退；
+ * 周六日一定去打，不留缓冲，直接停在全额退款线。
+ */
+export function watchCutoffBeforeStartMs(date: string): number {
+  return isWeekend(date) ? REFUND_LINE_BEFORE_START_MS : REFUND_LINE_BEFORE_START_MS + 10 * 60_000;
+}
+
+/**
+ * 捡漏截止按哪一刻算：退款按每个 1 小时格各自的开场走阶梯（≥24h 全退、≥12h 退 70%、≥6h 退 50%）。
+ * 周六日都是 1 小时格，按时段里最后 1 小时的开场算：抢到时最后那小时还能全额退，前面的按阶梯退；
+ * 工作日只盯 20–22 这种 2 小时合并格，按时段开场算。
+ */
+export function watchAnchorMs(startMs: number, endMs: number, fromLastHour: boolean): number {
+  return fromLastHour ? Math.max(startMs, endMs - 3600_000) : startMs;
+}
+
+/** 捡漏默认截止：截止基准前 cutoffMs 还没过就停在那，否则盯到开场 */
+export function defaultWatchUntil(anchorMs: number, cutoffMs: number, startMs: number, now = Date.now()): number {
+  const cutoff = anchorMs - cutoffMs;
   return cutoff > now ? cutoff : startMs;
 }
 
