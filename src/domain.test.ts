@@ -9,6 +9,7 @@ import {
   OrderUnknownError,
   pagePlan,
   orderNotice,
+  paymentNote,
   placeOrder,
   watchHotFrom,
   type GrabOptions,
@@ -273,6 +274,45 @@ test('极速模式建单遇系统超时（FAIL_SYS）绝不重试，按 OrderUnk
   assert.equal(calls.createOrder, 1);
 });
 
+for (const fast of [false, true]) {
+  for (const code of ['FAIL_BIZ_PIECE_INVENTORY_NONE', 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED::系统繁忙，请稍后再试']) {
+    test(`${fast ? '极速' : '普通'}轮询遇到 ${code} 重新查询后才换场`, async () => {
+      const { api, calls } = fakeApi({
+        ...passChecks,
+        matrixPrice: () => ({ records }),
+        createOrder: (n) => {
+          if (n === 1) throw new MtopError('拒单', 'trade.order.create', [code]);
+          return passChecks.createOrder!(n);
+        },
+      });
+      let releases = 0;
+      const result = await grab(api, config, options({ confirm: true, fast, onSlotTaken: () => releases++ }));
+      assert.equal(result.kind, 'ordered');
+      assert.equal(calls.matrixPrice, 2);
+      assert.equal(calls.createOrder, 2);
+      assert.equal(releases, 1);
+    });
+  }
+}
+
+test('建单后库存文案、歧义错误和成功冷却不能触发重放', async () => {
+  for (const ret of [
+    ['FAIL_BIZ_OTHER::库存服务异常'],
+    ['FAIL_BIZ_PIECE_INVENTORY_NONE', 'FAIL_SYS_SERVICE_TIMEOUT'],
+    ['FAIL_BIZ_ORDER_CREATE_RATE_LIMIT::下单频繁'],
+  ]) {
+    const { api, calls } = fakeApi({
+      matrixPrice: () => ({ records }),
+      createOrder: (n) => {
+        if (n === 1) throw new MtopError('异常', 'trade.order.create', ret);
+        return passChecks.createOrder!(n);
+      },
+    });
+    await assert.rejects(grab(api, config, options({ confirm: true, fast: true })), OrderUnknownError);
+    assert.equal(calls.createOrder, 1);
+  }
+});
+
 // ---------- 矩阵分页 ----------
 
 /** 能读到请求参数的矩阵 fake api（分页测试用） */
@@ -424,6 +464,87 @@ test('grab：第二轮起按分页读矩阵', async () => {
   assert.deepEqual({ pageNo: calls[1].pageNo, pageSize: calls[1].pageSize }, { pageNo: 5, pageSize: 3 });
 });
 
+test('备单矩阵只复用位置，切换到轮询立即分页读取新库存并重选', async () => {
+  const { api, calls } = fakeMatrixApi(() => ({
+    records: fullRecords.slice(15, 18).map((c) => c.name === 'B7' ? { ...c, rowList: [] } : c),
+  }));
+  const result = await grab(api, config, options({
+    initialRecords: fullRecords, plan: { ...config.plan, courtsNeeded: 1 },
+  }));
+  assert.equal(result.kind, 'dry-run');
+  if (result.kind === 'dry-run') assert.equal(result.selection.plans[0].court, 'B6');
+  assert.deepEqual(calls.map(({ pageNo, pageSize }) => [pageNo, pageSize]), [[5, 3]]);
+});
+
+test('区域优先任务的备单及分页缺场时只能用完整新矩阵选场', async () => {
+  const plan = { ...config.plan, zoneFirst: true, courts: ['B7', 'A7'], courtsNeeded: 1 };
+  for (const complete of [true, false]) {
+    const partial = fullRecords.filter(c => c.name === 'A7');
+    const { api, calls } = fakeMatrixApi(p => ({ records: p.pageSize ? partial : fullRecords }));
+    const result = await grab(api, config, options({ plan, initialRecords: complete ? fullRecords : partial }));
+    assert.equal(result.kind, 'dry-run');
+    if (result.kind === 'dry-run') assert.equal(result.selection.plans[0].court, 'B7');
+    assert.equal(calls.length, complete ? 3 : 1);
+    assert.equal(calls.at(-1)?.pageSize, undefined);
+  }
+});
+
+test('区域优先任务整页仍缺优先场地不能自动降到低优先级', async () => {
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records }) });
+  const result = await grab(api, config, options({
+    plan: { ...config.plan, courts: ['B5', 'B6'], zoneFirst: true, courtsNeeded: 1 },
+    singleAttempt: true,
+  }));
+  assert.notEqual(result.kind, 'dry-run');
+  assert.equal(calls.matrixPrice, 1);
+});
+
+test('区域优先任务整页缺目标时不保留残缺索引，下一轮重新读完整矩阵', async () => {
+  const { api, calls } = fakeMatrixApi((p, n) => ({
+    records: n === 1 || p.pageSize ? fullRecords.filter(c => c.name === 'A7') : fullRecords,
+  }));
+  const result = await grab(api, config, options({
+    plan: { ...config.plan, courts: ['B7', 'A7'], zoneFirst: true, courtsNeeded: 1 },
+    isAlive: () => calls.length < 3,
+  }));
+  assert.equal(result.kind, 'dry-run');
+  if (result.kind === 'dry-run') assert.equal(result.selection.plans[0].court, 'B7');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].pageSize, undefined);
+});
+
+test('区域优先任务在其他场地的备选时段已有本人订单时先核对', async () => {
+  const other = { name: 'B3', capacity: 8, rowList: [{ ...row('B3', '14:00', '15:00'), curUserOrder: { orderId: 'o1' } }] };
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records: [...records, other] }) });
+  const result = await grab(api, config, options({
+    stopIfOwnOrder: true,
+    plan: { windows: [['10:00', '12:00'], ['14:00', '16:00']], courts: ['B7'], zoneFirst: true, courtsNeeded: 1 },
+  }));
+  assert.equal(result.kind, 'already-booked');
+  assert.equal(calls.createOrder, undefined);
+});
+
+test('多窗口首位原价超限，重选同一优先级顺序内未超限的组合', async () => {
+  const first = { ...records[0], rowList: [{ ...row('B7', '14:00', '16:00'), price: 20000 }, ...records[0].rowList] };
+  const { api } = fakeApi({ matrixPrice: () => ({ records: [first] }) });
+  const result = await grab(api, config, options({
+    plan: { windows: [['14:00', '16:00'], ['10:00', '12:00']], courts: ['B7'], zoneFirst: true, courtsNeeded: 1 },
+    maxPrice: 17000,
+  }));
+  assert.equal(result.kind, 'dry-run');
+  if (result.kind === 'dry-run') assert.deepEqual(result.selection.window, ['10:00', '12:00']);
+});
+
+test('只剩一个有效窗口的区域优先任务仍剔除超限场地', async () => {
+  const expensive = { ...records[0], rowList: [{ ...row('B7', '10:00', '12:00'), price: 20000 }] };
+  const { api } = fakeApi({ matrixPrice: () => ({ records: [expensive, records[1]] }) });
+  const result = await grab(api, config, options({
+    plan: { ...config.plan, zoneFirst: true, courtsNeeded: 1 }, maxPrice: 17000,
+  }));
+  assert.equal(result.kind, 'dry-run');
+  if (result.kind === 'dry-run') assert.equal(result.selection.plans[0].court, 'B6');
+});
+
 // ---------- 捡漏（watch）专用行为 ----------
 
 const notBookable = [{ name: 'B7', capacity: 8, rowList: [{ ...row('B7', '10:00', '11:00'), inventory: 0 }] }];
@@ -499,6 +620,73 @@ test('grab：捡漏时窗口全部已开始返回 all-started，不发请求', a
   assert.equal(calls.matrixPrice, undefined);
 });
 
+test('轮询开始、读表后、前置校验后跨过截止时间不得建单', async () => {
+  for (const phase of ['start', 'matrix', 'check']) {
+    let now = phase === 'start' ? 100 : 90;
+    const { api, calls } = fakeApi({
+      ...passChecks,
+      matrixPrice: () => { if (phase === 'matrix') now = 100; return { records }; },
+      conditionCheck: () => { if (phase === 'check') now = 101; return { isPass: true }; },
+    });
+    await grab(api, config, options({ confirm: true, now: () => now, deadline: 100 }));
+    assert.equal(calls.createOrder, undefined);
+    if (phase === 'start') assert.equal(calls.matrixPrice, undefined);
+    if (phase === 'matrix') assert.equal(calls.conditionCheck, undefined);
+  }
+});
+
+test('前置校验跨过首窗口截止，重查并且只提交第二窗口', async () => {
+  const date = '2026-12-10';
+  const cutoff = epochOf(date, '10:00', '+08:00');
+  let now = cutoff - 5;
+  const { api, args } = recordingApi({
+    ...passChecks, matrixPrice: () => ({ records }),
+    conditionCheck: () => { now = cutoff; return { isPass: true }; },
+    checkSelectedPiece: () => ({ canReserve: true, orderPrice: { originPrice: 8000, discountedPrice: 8000 } }),
+  });
+  const res = await grab(api, config, options({
+    date, now: () => now, deadline: cutoff + 4000, confirm: true, pruneStarted: true,
+    plan: { windows: [['10:00', '11:00'], ['11:00', '12:00']], courts: ['B7'], courtsNeeded: 1 },
+  }));
+  assert.equal(res.kind, 'ordered');
+  assert.equal(args.createOrder.length, 1);
+  assert.equal(JSON.parse(args.createOrder[0].data.reserveItems)[0].startTime, '11:00');
+});
+
+test('显式单次查询保留零等待模式且不会按轮询时限重试', async () => {
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records }), createOrder: passChecks.createOrder });
+  const result = await grab(api, config, options({ singleAttempt: true, deadline: 0, confirm: true, fast: true }));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(calls.createOrder, 1);
+  const empty = fakeApi({ matrixPrice: n => ({ records: n === 1 ? [] : records }) });
+  await grab(empty.api, config, options({ singleAttempt: true }));
+  assert.equal(empty.calls.matrixPrice, 1);
+});
+
+test('建单前落盘失败不得发单或绕过保护重试', async () => {
+  let saves = 0;
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records }), createOrder: passChecks.createOrder });
+  await assert.rejects(grab(api, config, options({
+    confirm: true, fast: true,
+    beforeCreate: () => { if (++saves === 1) throw new Error('磁盘不可用'); },
+  })), /磁盘不可用/);
+  assert.equal(saves, 1);
+  assert.equal(calls.createOrder, undefined);
+});
+
+test('标记建单中时刚好跨截止线，撤销标记并且不提交', async () => {
+  let now = 90;
+  let creating = false;
+  const { api, calls } = fakeApi({ matrixPrice: () => ({ records }), createOrder: passChecks.createOrder });
+  await grab(api, config, options({
+    now: () => now, deadline: 100, confirm: true, fast: true,
+    beforeCreate: () => { creating = true; now = 100; },
+    onSlotTaken: () => { creating = false; },
+  }));
+  assert.equal(calls.createOrder, undefined);
+  assert.equal(creating, false);
+});
+
 test('grab：捡漏轮询间隔抖动落在 0.7~1.3 倍基础间隔，定时抢场不抖动', async () => {
   const measure = async (jitter: boolean, random: () => number) => {
     const stamps: number[] = [];
@@ -529,17 +717,18 @@ test('grab：捡漏出错退避上限不小于基础间隔', async () => {
   const { api } = fakeApi({
     matrixPrice: (n) => {
       if (n === 1) throw new TypeError('fetch failed');
-      return { records: notBookable };
+      return { records };
     },
   });
   const started = Date.now();
   const result = await grab(
     api,
     config,
-    options({ intervalMs: 2100, jitter: true, deadline: started + 2050 }),
+    options({ intervalMs: 2100, jitter: true, deadline: started + 4000 }),
   );
   const elapsed = Date.now() - started;
-  assert.equal(result.kind, 'not-enough');
+  assert.equal(result.kind, 'dry-run');
+  assert.equal(result.attempts, 2);
   // 若退避仍被 2000ms 封顶，这里会只有 ≈2000ms
   assert.ok(elapsed >= 2095, `退避应 ≥ 基础间隔 2100ms，实际 ${elapsed}ms`);
 });
@@ -568,6 +757,240 @@ function recordingApi(script: Record<string, (args: any) => unknown>) {
 
 const cardConfig: AppConfig = { ...config, cardPay: true };
 const unpaid = { order: { orderId: 'o-9', status: 'UNPAID', price: 16000, companyId: 777, orderCancelTime: 0, subOrders: [] } };
+
+test('立即建单遵守配置限价和请求限价，非法限额也不得建单', async () => {
+  for (const maxPrice of [undefined, 15999, NaN, Infinity, 20000.5]) {
+    const { api, calls } = fakeApi({ createOrder: () => unpaid });
+    await assert.rejects(placeOrder(api, { ...config, maxPrice: 15000 }, {
+      date: '2026-12-15', cells: cardCells, mobile: '', fast: true, maxPrice,
+    }), OrderRefusedError);
+    assert.equal(calls.createOrder, undefined);
+  }
+});
+
+test('建单回包缺少订单号时不得再选场', async () => {
+  for (const response of [{}, { order: { status: 'UNPAID' } }, { order: { orderId: '' } }]) {
+    const { api, calls } = fakeApi({
+      ...passChecks, matrixPrice: () => ({ records }),
+      createOrder: (n) => n === 1 ? response : unpaid,
+    });
+    await assert.rejects(grab(api, config, options({ confirm: true })), OrderUnknownError);
+    assert.equal(calls.createOrder, 1);
+  }
+});
+
+test('拿到订单号后日志抛错不重下单', async (t) => {
+  const warning = t.mock.method(console, 'error', () => {});
+  const { api, calls } = fakeApi({ ...passChecks, matrixPrice: () => ({ records }) });
+  const result = await grab(api, config, options({
+    confirm: true,
+    log: (text) => { if (text.includes('o-1') && calls.createOrder === 1) throw new Error('写日志失败'); },
+  }));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(calls.createOrder, 1);
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test('服务端计价上涨后超过授权，不按旧价发送建单', async () => {
+  const { api, calls } = fakeApi({
+    ...passChecks,
+    matrixPrice: () => ({ records }),
+    checkSelectedPiece: () => ({ canReserve: true, orderPrice: { originPrice: 35000, discountedPrice: 30000 } }),
+  });
+  await assert.rejects(grab(api, config, options({ maxPrice: 33000, confirm: true })), OrderRefusedError);
+  assert.equal(calls.createOrder, undefined);
+});
+
+test('复核原价已变化时不能继续使用旧的卡价和场次建单', async () => {
+  const { api, calls } = fakeApi({
+    ...passChecks,
+    optimumDiscount: () => quote,
+    checkSelectedPiece: () => ({ canReserve: true, orderPrice: { originPrice: 17000, discountedPrice: 14960 } }),
+  });
+  await assert.rejects(placeOrder(api, cardConfig, { ...cardRequest, fast: false }), OrderRefusedError);
+  assert.equal(calls.createOrder, undefined);
+});
+
+const quote = { discountItems: [cardItem], originPrice: 16000, discountedPrice: 14080 };
+const cardRequest = { date: '2026-12-15', cells: cardCells, mobile: '', fast: true };
+
+const cardWindows = [
+  { name: 'B3', capacity: 6, rowList: [row('B3', '14:00', '16:00')] },
+  { name: 'B7', capacity: 6, rowList: [row('B7', '10:00', '12:00')] },
+];
+const cardOnly = (): GrabOptions => options({
+  plan: { windows: [['14:00', '16:00'], ['10:00', '12:00']], courts: ['B7', 'B3'], courtsNeeded: 1, zoneFirst: true },
+  maxPrice: 8000, maxCardPayment: 7000, confirm: true, allowFullPrice: false,
+});
+const cardChecks = {
+  matrixPrice: () => ({ records: cardWindows }),
+  conditionCheck: () => ({ isPass: true }),
+  checkSelectedPiece: () => ({ canReserve: true, orderPrice: { originPrice: 8000, discountedPrice: 8000 } }),
+  totalDiscountItems: () => ({ discountItems: [cardItem] }),
+  optimumDiscount: ({ reserveItems }: { reserveItems: { reserveId: string }[] }) => ({
+    ...quote, originPrice: 8000, discountedPrice: reserveItems[0].reserveId === 'B3-14:00' ? 7500 : 5500,
+  }),
+  createOrder: () => ({ order: { ...unpaid.order, price: 8000, payment: 0 } }),
+  startCardPay: () => ({ status: 'PAID', payment: 5500 }),
+};
+
+for (const fast of [true, false]) {
+  test(`限卡价多窗口在同轮跳过超卡限额的首选，${fast ? '极速' : '普通'}模式只提交合格组合`, async () => {
+    const { api, args } = recordingApi(cardChecks);
+    const events: string[] = [];
+    const result = await grab(api, cardConfig, {
+      ...cardOnly(), fast,
+      onHit: (s) => events.push(s.plans[0].court),
+      beforeCreate: () => events.push('create'),
+      onCreated: (_order, payload) => events.push(payload.reserveIds[0]),
+    });
+    assert.equal(result.kind, 'ordered');
+    if (result.kind === 'ordered') assert.deepEqual(result.selection.window, ['10:00', '12:00']);
+    assert.deepEqual(events, ['B3', 'B7', 'create', 'B7-10:00']);
+    assert.equal(args.matrixPrice.length, 1);
+    assert.equal(args.optimumDiscount.length, 2);
+    assert.equal(args.createOrder.length, 1);
+    assert.equal(args.createOrder[0].data.payment, 5500);
+    assert.equal(args.startCardPay.length, 1);
+  });
+}
+
+test('所有候选都无可用卡价时询价一轮即停，不按原价下单', async () => {
+  const { api, args } = recordingApi({ ...cardChecks, optimumDiscount: () => ({ discountItems: [] }) });
+  await assert.rejects(grab(api, cardConfig, cardOnly()), /没有符合支付上限的储值卡报价/);
+  assert.equal(args.optimumDiscount.length, 2);
+  assert.equal(args.matrixPrice.length, 1);
+  assert.equal(args.createOrder, undefined);
+});
+
+test('卡价不合格可换候选，但未确认建单结果不得继续试下一场', async () => {
+  const { api, args } = recordingApi({
+    ...cardChecks,
+    optimumDiscount: () => ({ ...quote, originPrice: 8000, discountedPrice: 5500 }),
+    createOrder: () => { throw new Error('timeout'); },
+  });
+  await assert.rejects(grab(api, cardConfig, cardOnly()), OrderUnknownError);
+  assert.equal(args.optimumDiscount.length, 1);
+  assert.equal(args.createOrder.length, 1);
+});
+
+test('已发单遇明确无库存，要回到下一轮读取库存，不允许按旧矩阵尝试下一组合', async () => {
+  const { api, args } = recordingApi({
+    ...cardChecks,
+    optimumDiscount: () => ({ ...quote, originPrice: 8000, discountedPrice: 5500 }),
+    createOrder: () => { throw new MtopError('无库存', 'trade.order.create', ['FAIL_BIZ_PIECE_INVENTORY_NONE']); },
+  });
+  const res = await grab(api, cardConfig, { ...cardOnly(), singleAttempt: true });
+  assert.equal(res.kind, 'not-enough');
+  assert.equal(args.optimumDiscount.length, 1);
+  assert.equal(args.createOrder.length, 1);
+});
+
+test('仅限卡价时，缺失报价、折后价越限和无效值不建单', async () => {
+  for (const discountedPrice of [undefined, 14081, 14079.5, 0]) {
+    const { api, calls } = fakeApi({
+      optimumDiscount: () => ({ ...quote, discountedPrice }),
+      createOrder: () => unpaid,
+    });
+    await assert.rejects(placeOrder(api, cardConfig, {
+      ...cardRequest, maxCardPayment: 14080, allowFullPrice: false,
+    }), OrderRefusedError);
+    assert.equal(calls.createOrder, undefined);
+    assert.equal(calls.startCardPay, undefined);
+  }
+});
+
+test('已授权原价建待付单时，超限卡价不得用于扣款', async () => {
+  const { api, args } = recordingApi({ optimumDiscount: () => quote, createOrder: () => unpaid });
+  await placeOrder(api, cardConfig, { ...cardRequest, maxCardPayment: 14000, allowFullPrice: true });
+  assert.equal(args.createOrder[0].data.payment, 16000);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('订单返回原价 250 元、未付为零时可按 220 元卡价付款，先保存订单再扣卡', async () => {
+  const sequence: string[] = [];
+  const { api } = fakeApi({
+    optimumDiscount: () => ({ ...quote, originPrice: 25000, discountedPrice: 22000 }),
+    createOrder: () => ({ order: { ...unpaid.order, price: 25000, payment: 0 } }),
+    startCardPay: () => { sequence.push('pay'); return { status: 'PAID', payment: 22000 }; },
+  });
+  const result = await placeOrder(api, cardConfig, {
+    ...cardRequest, cells: cardCells.map((c) => ({ ...c, price: 12500 })),
+    maxPrice: 25000, allowFullPrice: false, maxCardPayment: 22000,
+    onCreated: (order, payload) => sequence.push(order.orderId + '-' + payload.data.payment),
+  });
+  assert.deepEqual(sequence, ['o-9-22000', 'pay']);
+  assert.equal(result.cardPay?.paid, true);
+});
+
+test('关键落盘失败保留已经建好的订单，不付、不重发', async () => {
+  const { api, calls } = fakeApi({
+    matrixPrice: () => ({ records }),
+    optimumDiscount: () => ({ ...quote, originPrice: 32000 }),
+    createOrder: passChecks.createOrder,
+  });
+  const res = await grab(api, cardConfig, options({
+    fast: true, confirm: true, onCreated: () => { throw new Error('磁盘不可用'); },
+  }));
+  assert.equal(res.kind, 'ordered');
+  if (res.kind !== 'ordered') return;
+  assert.equal(res.placed.order.orderId, 'o-1');
+  assert.match(paymentNote(res.placed, '07:15'), /核对/);
+  assert.equal(calls.createOrder, 1);
+  assert.equal(calls.startCardPay, undefined);
+});
+
+test('建单实际金额不符时保留原单、不自动付款', async () => {
+  const { api, calls } = fakeApi({
+    optimumDiscount: () => quote,
+    createOrder: () => ({ order: { ...unpaid.order, price: 17000 } }),
+  });
+  const res = await placeOrder(api, cardConfig, cardRequest);
+  assert.equal(res.order.orderId, 'o-9');
+  assert.equal(calls.startCardPay, undefined);
+  assert.match(paymentNote(res, '07:15'), /核对/);
+});
+
+test('支付响应超时或缺失状态时告知核对，不能提示直接补款', async () => {
+  for (const pay of [() => { throw new Error('timeout'); }, () => ({})]) {
+    const { api, calls } = fakeApi({ optimumDiscount: () => quote, createOrder: () => unpaid, startCardPay: pay });
+    const result = await placeOrder(api, cardConfig, cardRequest);
+    assert.equal(result.cardPay?.unknown, true);
+    assert.match(paymentNote(result, '07:15'), /核对/);
+    assert.doesNotMatch(paymentNote(result, '07:15'), /手动支付|手动付款/);
+    assert.equal(calls.startCardPay, 1);
+  }
+});
+
+test('支付返回已支付相关业务错误时先核对，不提示补款', async () => {
+  const { api } = fakeApi({
+    optimumDiscount: () => quote, createOrder: () => unpaid,
+    startCardPay: () => { throw new MtopError('订单已支付', 'startCardPay', ['FAIL_BIZ_ORDER_PAID::订单已支付']); },
+  });
+  const res = await placeOrder(api, cardConfig, cardRequest);
+  assert.equal(res.cardPay?.unknown, true);
+  assert.doesNotMatch(paymentNote(res, '07:15'), /手动支付|手动付款/);
+});
+
+test('不带卡建单若状态已付款，不提示再次支付', async () => {
+  const { api } = fakeApi({ createOrder: () => ({ order: { ...unpaid.order, status: 'PAID' } }) });
+  const res = await placeOrder(api, config, cardRequest);
+  assert.match(paymentNote(res, '07:15'), /已支付/);
+  assert.doesNotMatch(paymentNote(res, '07:15'), /请在/);
+});
+
+test('支付成功后写通知日志抛错不会误报储值卡失败', async (t) => {
+  const warning = t.mock.method(console, 'error', () => {});
+  const { api, calls } = fakeApi({
+    optimumDiscount: () => quote, createOrder: () => unpaid, startCardPay: () => ({ status: 'PAID', payment: 14080 }),
+  });
+  const result = await placeOrder(api, cardConfig, {
+    ...cardRequest, onStep: () => { if (calls.startCardPay) throw new Error('日志错误'); },
+  });
+  assert.equal(result.cardPay?.paid, true);
+  assert.equal(calls.startCardPay, 1);
+  assert.equal(warning.mock.callCount(), 1);
+});
 
 test('储值卡：带卡折扣建单并立即用余额支付', async () => {
   const { api, args } = recordingApi({

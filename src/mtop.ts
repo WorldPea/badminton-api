@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { observeRequest, type RequestObservation } from './requestObservation.ts';
 import { defaultTransport, type Transport, type TransportResponse } from './transport.ts';
 
 /**
@@ -8,7 +9,7 @@ import { defaultTransport, type Transport, type TransportResponse } from './tran
  * - URL: https://h5api.m.taobao.com/h5/{api 全小写}/{v}/2.0/?{query}
  * - sign = md5(token & t & appKey & data)，token 取 c 参数里 "_" 之前的部分
  * - 业务参数 data 放 query（GET）或表单体（POST）；顶层数组/对象要再 JSON.stringify 一次
- * - 令牌失效时响应体里带新的 c，换上重签一次即可
+ * - 令牌失效时响应体里带新的 c，只有只读请求自动重签再发
  */
 
 export type Credentials = {
@@ -30,6 +31,8 @@ export type MtopEnvelope<T> = {
 
 export type RequestOptions = {
   method?: 'GET' | 'POST';
+  /** 退款、关单也是 GET，不能按 HTTP 方法判断能否重放。 */
+  mutation?: boolean;
   /** 额外请求头，例如下单的 sign */
   headers?: Record<string, string>;
 };
@@ -117,6 +120,8 @@ export class MtopClient {
   lastLatencyMs = 0;
 
   private onRenew?: (c: string) => void;
+  private retryToken: boolean;
+  private observe?: (event: RequestObservation) => void;
   private transport: Transport;
 
   constructor(
@@ -127,6 +132,9 @@ export class MtopClient {
       verbose?: boolean;
       /** c 被网关换新时回调，用来把新 c 落盘，省掉下次启动的一次失败重试 */
       onRenew?: (c: string) => void;
+      /** 复盘补采有独立次数上限，令牌失效后不重发。 */
+      retryToken?: boolean;
+      observe?: (event: RequestObservation) => void;
       /** 缺省走 h2 长连接（见 transport.ts），单测可注入 */
       transport?: Transport;
     } = {},
@@ -136,6 +144,8 @@ export class MtopClient {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.verbose = options.verbose ?? false;
     this.onRenew = options.onRenew;
+    this.retryToken = options.retryToken ?? true;
+    this.observe = options.observe;
     this.transport = options.transport ?? defaultTransport;
   }
 
@@ -190,14 +200,31 @@ export class MtopClient {
       }
 
       const started = Date.now();
-      const res = await this.transport(url, { method, headers, body, timeoutMs: this.timeoutMs });
-      this.lastLatencyMs = Date.now() - started;
+      const begin = this.observe ? performance.now() : 0;
+      let res: TransportResponse;
+      try {
+        const pending = this.transport(url, { method, headers, body, timeoutMs: this.timeoutMs });
+        if (this.observe) observeRequest(this.observe, api, data, { sent: started });
+        res = await pending;
+      } catch (error) {
+        if (this.observe) observeRequest(this.observe, api, data, {
+          sent: started, received: Date.now(), elapsedMs: performance.now() - begin,
+          code: error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'NETWORK_ERROR',
+        });
+        throw error;
+      }
+      const received = Date.now();
+      this.lastLatencyMs = received - started;
+      const timing = this.observe
+        ? { sent: started, received, elapsedMs: performance.now() - begin, status: res.status }
+        : undefined;
 
       const text = res.text;
       let json: Record<string, unknown>;
       try {
         json = JSON.parse(text) as Record<string, unknown>;
       } catch {
+        if (this.observe && timing) observeRequest(this.observe, api, data, { ...timing, code: 'INVALID_JSON' });
         throw new MtopError(
           `${api} 返回的不是 JSON（HTTP ${res.status}）：${text.slice(0, 200)}`,
           api,
@@ -205,6 +232,7 @@ export class MtopClient {
         );
       }
 
+      if (this.observe && timing) observeRequest(this.observe, api, data, timing, json);
       const ret = Array.isArray(json.ret) ? (json.ret as string[]) : [];
       const joined = ret.join(',');
       if (this.verbose) console.error(`[mtop] ${api} ${v} -> ${joined} (${this.lastLatencyMs}ms)`);
@@ -213,14 +241,14 @@ export class MtopClient {
         return { api, v, ret, data: json.data as T, raw: json };
       }
 
-      // 令牌过期：响应体里带新 c，换掉再签一次
+      // 写操作只更新令牌供后续请求使用，原错误返回给业务层核对。
       if (!renewed && TOKEN_ERRORS.some((e) => joined.includes(e))) {
         const nextC = typeof json.c === 'string' && json.c ? json.c : this.cFromSetCookie(res);
         if (nextC) {
           this.credentials.c = nextC;
           this.onRenew?.(nextC);
           renewed = true;
-          continue;
+          if (this.retryToken && !options.mutation) continue;
         }
       }
 

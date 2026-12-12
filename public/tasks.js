@@ -59,10 +59,12 @@ function tasksOfMode(tasks, mode = state.mode) {
  * 结果未知：建单请求发出了但没拿到结论，必须到小程序核对、不能重复下单。
  * 三条路径的文案：scheduler.ts 写「建单结果未知」「服务重启时建单结果未知」，domain.ts OrderUnknownError 写「没拿到结果」
  */
-const isUnknownTask = (t) => t.status === 'failed' && /结果未知|没拿到结果/.test(t.message || '');
+const paymentPending = (t) => t.paymentUnknown && !['PAID', 'CLOSED'].includes(state.orderLive.get(t.orderId)?.order.status);
+const isUnknownTask = (t) => paymentPending(t) || (t.status === 'failed' && /结果未知|没拿到结果/.test(t.message || ''));
 
 /** 准点狙击：极速 + 真下单 + 每次 1 块（同 scheduler.ts canSnipe） */
-const isSnipeTask = (t) => t.mode !== 'watch' && t.fast && t.confirm && t.plan.courtsNeeded === 1;
+const isSnipeTask = (t) => t.mode !== 'watch' && t.fast && t.confirm && t.plan.courtsNeeded === 1 &&
+  t.releaseAt - t.createdAt >= 120_000;
 
 /** 成功单的付款情况：先看「查订单」查到的实时状态，再看建单后那条付款日志（domain.ts paymentNote 的三种写法） */
 function payState(task) {
@@ -81,12 +83,15 @@ function payState(task) {
 
 /** 订到的场和时段：轮询命中看「命中 …」日志，准点狙击看「狙击：」里最后一发（打中就停） */
 function bookedOf(task) {
+  if (task.bookedWindow && task.bookedCourt) {
+    return { window: task.bookedWindow.join('-'), courts: task.bookedCourt };
+  }
   const logs = [...task.logs].reverse();
   const hit = logs.find((l) => l.text.startsWith('命中 '))?.text.match(/^命中 (\S+?)：(\S+?)，/);
   if (hit) return { window: hit[1], courts: hit[2] };
   const shots = logs.find((l) => l.text.startsWith('狙击：'))?.text;
   const courts = shots ? [...shots.matchAll(/#\d+ (\S+) 发/g)].map((m) => m[1]) : [];
-  return { window: task.plan.windows[0].join('-'), courts: courts.at(-1) || '' };
+  return { window: task.plan.windows.length === 1 ? task.plan.windows[0].join('-') : '时段待核对', courts: courts.at(-1) || '' };
 }
 
 /** 捡漏节奏：离最早时段开场 36 小时以外每 60 秒查一次，之后按任务间隔（同 domain.ts watchHotFrom），都带 ±30% 抖动 */
@@ -118,7 +123,7 @@ function sectionOf(task) {
 }
 
 /**
- * 定时任务开售前的步骤（同 scheduler.ts）：准点狙击 T-5 分预检 → T-90 秒备单 → T-60 秒校时 → T-15 秒复核校时并保活 → 开枪；
+ * 定时任务开售前的步骤（同 scheduler.ts）：准点狙击 T-5 分预检 → T-90 秒备单 → T-60 秒校时保活 → T-15 秒复核 → 开枪；
  * 普通定时任务 T-5 分预检 → T-5 秒预热连接 → 开抢。phase 是步骤进行中时徽标上的字
  */
 function stepsOf(task) {
@@ -127,8 +132,8 @@ function stepsOf(task) {
     ? [
         { at: T - 300_000, name: '预检', label: '预检登录态', rel: '-5m', phase: '预检登录态' },
         { at: T - 90_000, name: '备单', label: '自动备单', rel: '-90s', phase: '备单中' },
-        { at: T - 60_000, name: '校时', label: '校时', rel: '-60s', phase: '校时中' },
-        { at: T - 15_000, name: '保活', label: '复核校时并保活', rel: '-15s', phase: '保活待发' },
+        { at: T - 60_000, name: '校时', label: '校时并保活', rel: '-60s', phase: '校时中' },
+        { at: T - 15_000, name: '复核', label: '复核校时', rel: '-15s', phase: '保活待发' },
         { at: T, name: '开枪', label: '开枪', rel: clockText(T).slice(0, 5), phase: '狙击中' },
       ]
     : [
@@ -150,6 +155,7 @@ const lastLog = (task, re) => [...task.logs].reverse().find((l) => re.test(l.tex
 function badgeOf(task) {
   const watch = task.mode === 'watch';
   const msg = task.message || '';
+  if (paymentPending(task)) return { text: '支付结果未知', cls: 'danger-solid', tone: 'unknown' };
   if (isUnknownTask(task)) return { text: '⚠ 结果未知', cls: 'danger-solid', tone: 'unknown' };
   if (isActiveTask(task)) {
     if (task.creatingAt) return { text: watch ? '建单中' : '狙击中', cls: 'info', tone: 'hot', dot: 'fast' };
@@ -246,7 +252,7 @@ function nearHTML(task) {
             return `<span class="cand-chip"><b class="rk">${'①②③④⑤⑥⑦⑧'[i] || i + 1}</b>${esc(m ? m[1] : c)}${m ? ` <span class="pr">${m[2]}</span>` : ''}</span>`;
           })
           .join('')
-      : `<span class="tele-label">${arm ? esc(arm) : `${hm(T - 90_000)} 自动挑前 4 个能开售的场`}</span>`;
+      : `<span class="tele-label">${arm ? esc(arm) : `${hm(T - 90_000)} 按顺位准备符合条件的场次`}</span>`;
     cand = `<div class="tele-row"><span class="tele-label">备单候选</span><div class="cand-list">${chips}</div></div>`;
   }
   return `${head}${stepper}<div class="telemetry-box">${cand}<div class="tele-kv">${kv.map((x) => `<span>${x}</span>`).join('')}</div></div>`;
@@ -257,7 +263,7 @@ function watchLiveHTML(task) {
   const now = nowMs();
   const untilText = `距截止 ${leftText(Math.max(0, (task.until || 0) - now))}`;
   if (task.creatingAt) {
-    return '<div class="milestone-line"><b>命中空场，正在建单付款…</b><span>这时不能取消</span></div>';
+    return '<div class="milestone-line"><b>命中空场，正在处理订单…</b><span>这时不能取消</span></div>';
   }
   if (task.loginPaused) {
     return `<div class="pause-box">
@@ -328,7 +334,14 @@ function metaHTML(task) {
     if (task.mode !== 'watch') tags.push(`<span class="meta-tag accent">${isSnipeTask(task) ? '准点狙击' : task.fast ? '极速轮询' : '定时轮询'}</span>`);
     tags.push(task.confirm ? '<span class="meta-tag">自动建单</span>' : '<span class="meta-tag dry">只探路 · 不下单</span>');
   }
-  tags.push(`<span class="meta-tag">上限 ${money(task.maxPrice)}</span>`);
+  if (task.plan.zoneFirst) tags.push('<span class="meta-tag">先 B 区再 A 区</span>');
+  tags.push(`<span class="meta-tag">原价上限 ${money(task.maxPrice)}</span>`);
+  if (task.confirm && task.cardPay) {
+    tags.push(`<span class="meta-tag">自动扣卡 ≤ ${money(task.maxCardPayment)}</span>`);
+    tags.push(`<span class="meta-tag">${task.allowFullPrice ? '可按原价建待付单' : '仅合格卡价'}</span>`);
+  } else if (task.confirm && task.cardPay === false) {
+    tags.push('<span class="meta-tag">手动付款</span>');
+  }
   return `<div class="meta-strip"><div class="courts-inline"><span>${isNearRelease(task) ? '顺位' : '场地'}</span><span class="courts-text">${shown.join(' › ')}</span>${more}</div>${tags.join('')}</div>`;
 }
 
@@ -340,14 +353,14 @@ function shotsOf(task) {
     .split('；')
     .map((s) => {
       const m = s.match(/^#(\d+) (\S+) 发 T([+-]\d+)ms(?: 到 T([+-]\d+)ms)? 回 T([+-]\d+)ms ?(.*)$/);
-      return m && { n: Number(m[1]), court: m[2], at: Number(m[4] ?? m[3]), result: m[6] };
+      return m && { n: Number(m[1]), court: m[2], at: m[4] ? Number(m[4]) : undefined, result: m[6] };
     })
     .filter(Boolean);
 }
 
-const offsetText = (ms) => `${ms >= 0 ? '+' : ''}${ms}ms`;
+const offsetText = (ms) => ms == null ? '未知' : `${ms >= 0 ? '+' : ''}${ms}ms`;
 
-/** 狙击弹道表：每一发的到达时刻（拿不到就用发出时刻）、场地、结果 */
+/** 狙击弹道表：每一发的到达时刻、场地、结果 */
 function shotsHTML(task) {
   const shots = shotsOf(task);
   if (!shots.length) return '';
@@ -357,7 +370,7 @@ function shotsHTML(task) {
     .map((s, i) => {
       const next = shots[i + 1];
       const cls =
-        s.result === 'SUCCESS' ? 'hit' : unknown && !next ? 'unknown' : /INVENTORY_NONE/.test(s.result) || (next && next.court !== s.court) ? 'taken' : '';
+        s.result === 'SUCCESS' ? 'hit' : unknown && !next ? 'unknown' : /INVENTORY_NONE/.test(s.result) ? 'taken' : '';
       const res = { hit: '✓ 命中建单', unknown: `? ${s.result}（结果未知）`, taken: '已被订 · 换候选' }[cls] || s.result;
       return `<div class="shot-row ${cls}" title="${esc(s.result)}"><span>#${s.n}</span><span>${offsetText(s.at)}</span><span class="shot-court">${esc(s.court)}</span><span class="shot-res">${esc(res)}</span></div>`;
     })
@@ -367,10 +380,14 @@ function shotsHTML(task) {
 
 /** 结果未知：红色警示盒，说清哪一发没拿到回执、为什么、去哪核对 */
 function unknownHTML(task) {
-  const why = task.message.match(/（(.+?)）/)?.[1];
+  if (paymentPending(task)) {
+    const b = bookedOf(task);
+    return `<div class="unknown-box"><div class="unknown-lead">${esc(b.courts)} 场 · ${esc(b.window.replace('-', '–'))}</div><div class="unknown-desc">已建单，请先核对原订单，切勿重复建单或付款。</div></div>`;
+  }
+  const why = task.message?.match(/（(.+?)）/)?.[1];
   const last = shotsOf(task).at(-1);
   const what = last
-    ? `第 ${last.n} 发（${esc(last.court)}，开售${last.at >= 0 ? '后' : '前'} ${Math.abs(last.at)}ms 到）发出后没拿到回执`
+    ? `第 ${last.n} 发（${esc(last.court)}，到达偏移 ${offsetText(last.at)}）发出后没拿到回执`
     : '建单请求发出后没拿到回执';
   return `<div class="unknown-box"><div class="unknown-lead">可能已下单成功 · 核对前切勿重复建单</div><div class="unknown-desc">${what}${why ? `（${esc(why)}）` : ''}。请立即到小程序「我的 → 场馆订单」核对。</div></div>`;
 }
@@ -394,7 +411,7 @@ function winHTML(task) {
   }
   const hit = shotsOf(task).find((s) => s.result === 'SUCCESS');
   const nth = lastLog(task, /^命中 /)?.text.match(/（第 (\d+) 次）/)?.[1];
-  const how = hit ? `第 ${hit.n} 发狙击命中（开售后 ${offsetText(hit.at)}）· ` : nth ? `第 ${nth} 次查询命中 · ` : '';
+  const how = hit ? `第 ${hit.n} 发狙击命中（到达偏移 ${offsetText(hit.at)}）· ` : nth ? `第 ${nth} 次查询命中 · ` : '';
   const cardFail = pay?.text?.match(/^储值卡支付失败（(.+?)）/)?.[1];
   const recap = `${how}${task.finishedAt ? `${clockText(task.finishedAt)} 完成` : ''}${cardFail ? ` · 卡付失败：${esc(cardFail)}` : ''}`;
   return `<div class="win-box">
@@ -481,7 +498,7 @@ function cardHTML(task) {
   const watch = task.mode === 'watch';
   const active = isActiveTask(task);
   const sec = sectionOf(task);
-  const wins = task.plan.windows.map(([s, e]) => `${s}–${e}`).join(' › ');
+  const wins = (task.bookedWindow ? [task.bookedWindow] : task.plan.windows).map(([s, e]) => `${s}–${e}`).join(' › ');
   // 进行中的捡漏把时段画成小方块，标题只写日期；其余都把时段写进标题
   const title = `${task.date.slice(5)} ${weekday(task.date)}${watch && active ? '' : ` ${wins}`}`;
   const parts = [
@@ -492,7 +509,7 @@ function cardHTML(task) {
   if (active) parts.push(`<div class="task-live" data-countdown="${task.id}">${liveHTML(task)}</div>`);
   if (task.status === 'success' && task.orderId && sec === 'p2') parts.push(winHTML(task));
   else if (!active && sec !== 'p0') parts.push(doneSummaryHTML(task));
-  if (active || sec === 'p0') parts.push(metaHTML(task));
+  if (active || (sec === 'p0' && !task.orderId)) parts.push(metaHTML(task));
   parts.push(logsHTML(task), footHTML(task));
   return `<article class="tcard tone-${badgeOf(task).tone}" data-task="${task.id}">${parts.join('')}</article>`;
 }
@@ -751,7 +768,7 @@ function taskPollDelay() {
   const now = nowMs();
   const urgent = (state.tasks || []).some(
     (t) =>
-      t.creatingAt ||
+      (isActiveTask(t) && t.creatingAt) ||
       (t.mode !== 'watch' &&
         (t.status === 'running' || (t.status === 'waiting' && now >= t.releaseAt - 90_000 && now <= t.releaseAt + 15_000))),
   );

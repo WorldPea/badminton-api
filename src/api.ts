@@ -288,7 +288,7 @@ export function createApi(mtop: MtopClient) {
         `${PREFIX}trade.order.create`,
         '2.0',
         params.data,
-        { method: 'POST', headers: { sign: params.sign } },
+        { method: 'POST', headers: { sign: params.sign }, mutation: true },
       );
       return { ...data, traceId: typeof raw.traceId === 'string' ? raw.traceId : undefined };
     },
@@ -336,7 +336,7 @@ export function createApi(mtop: MtopClient) {
           tyingSelectedDiscountItems: [],
           cardId: params.cardId,
         },
-        { method: 'POST' },
+        { method: 'POST', mutation: true },
       );
       return data;
     },
@@ -396,15 +396,16 @@ export function createApi(mtop: MtopClient) {
           refundMethod: params.refundMethod ?? 'ORIGIN',
           reason: params.reason ?? '用户主动申请退款',
         },
+        { mutation: true },
       );
       return data?.result ?? [];
     },
 
     /** 取消未支付订单，释放场次 */
     async closeOrder(orderId: string): Promise<boolean> {
-      const { data } = await call<{ result: boolean }>(`${PREFIX}trade.order.close`, '1.0', {
-        orderId,
-      });
+      const { data } = await mtop.call<{ result: boolean }>(
+        `${PREFIX}trade.order.close`, '1.0', { orderId }, { mutation: true },
+      );
       return data?.result === true;
     },
 

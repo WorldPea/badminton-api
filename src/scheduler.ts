@@ -1,16 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Api } from './api.ts';
+import { Replay, type Phase } from './replay.ts';
+import type { RequestObservation } from './requestObservation.ts';
+import type { Api, MatrixCourt, OrderInfo } from './api.ts';
 import { appendOrderLog, DATA_DIR, type AppConfig } from './config.ts';
 import { mtopPool, serverClock, type ServerClock } from './clock.ts';
 import {
   BURST_WINDOW_MS,
   currentAccount,
+  fetchMatrix,
   grab,
   orderNotice,
+  OrderRefusedError,
   OrderUnknownError,
   payByCard,
   paymentNote,
+  placeOrder,
   POLL_LEAD_MS,
   WATCH_SLOW_INTERVAL_MS,
   watchHotFrom,
@@ -18,9 +23,9 @@ import {
   type PlacedOrder,
 } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
-import type { Plan, Selection } from './select.ts';
+import { toMinutes, type Plan, type Selection } from './select.ts';
 import { fireChain, prearm, selectionOf, shotsText, type SnipeCandidate } from './snipe.ts';
-import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
+import { formatMs, money, notify, sleep, todayInTz, waitUntil } from './util.ts';
 
 /**
  * 定时抢场与捡漏：在服务端自己跑，不依赖浏览器是否开着。
@@ -29,7 +34,14 @@ import { formatMs, money, notify, sleep, waitUntil } from './util.ts';
 
 export type TaskStatus = 'waiting' | 'running' | 'success' | 'failed' | 'cancelled';
 
-export type Task = {
+type BookingLimits = {
+  accountKey?: string;
+  cardPay?: boolean;
+  maxCardPayment?: number;
+  allowFullPrice?: boolean;
+};
+
+export type Task = BookingLimits & {
   id: string;
   createdAt: number;
   date: string;
@@ -52,6 +64,7 @@ export type Task = {
   fast?: boolean;
   maxPrice: number;
   timeoutMs: number;
+  deadlineAt?: number;
   intervalMs: number;
   status: TaskStatus;
   attempts: number;
@@ -62,6 +75,12 @@ export type Task = {
   creatingAt?: number;
   finishedAt?: number;
   orderId?: string;
+  bookedWindow?: [string, string];
+  bookedCourt?: string;
+  paymentUnknown?: boolean;
+  immediate?: boolean;
+  hidden?: boolean;
+  orderClosed?: boolean;
   price?: number;
   message?: string;
   logs: { at: number; text: string }[];
@@ -92,7 +111,7 @@ const FINAL_LEAD_MS = 15_000;
 const SNIPE_MAX_SHOTS = 10;
 const SNIPE_WINDOW_MS = 5_000;
 
-export type TaskInput = {
+export type TaskInput = BookingLimits & {
   date: string;
   plan: Plan;
   mobile: string;
@@ -113,7 +132,10 @@ export type TaskInput = {
 
 export type SchedulerDeps = {
   /** 每次调用都重新读登录态和配置 */
-  getApi: () => { api: Api; config: AppConfig };
+  replayDir?: string;
+  sampleDelays?: [number, number];
+  getApi: (observe?: (event: RequestObservation) => void, sample?: boolean) => { api: Api; config: AppConfig; accountKey?: () => Promise<string> };
+  recordOrder?: typeof appendOrderLog;
   onEvent?: (text: string) => void;
   notify?: (title: string, text: string) => void;
   tasksPath?: string;
@@ -128,9 +150,13 @@ export type SchedulerDeps = {
 
 export class Scheduler {
   private tasks = new Map<string, Task>();
+  private replays = new WeakMap<Task, Replay>();
+  private replayDir?: string;
+  private sampleDelays: [number, number];
   private polls = new Map<string, { at: number; text: string }[]>();
   private running = new Set<string>();
   private getApi: SchedulerDeps['getApi'];
+  private recordOrder: typeof appendOrderLog;
   private onEvent?: (text: string) => void;
   private notify: (title: string, text: string) => void;
   private tasksPath: string;
@@ -141,6 +167,9 @@ export class Scheduler {
 
   constructor(deps: SchedulerDeps) {
     this.getApi = deps.getApi;
+    this.replayDir = deps.replayDir;
+    this.sampleDelays = deps.sampleDelays ?? [1000, 9000];
+    this.recordOrder = deps.recordOrder ?? appendOrderLog;
     this.onEvent = deps.onEvent;
     this.notify = deps.notify ?? notify;
     this.tasksPath = deps.tasksPath ?? TASKS_PATH;
@@ -151,18 +180,26 @@ export class Scheduler {
     this.load();
     for (const task of this.tasks.values()) {
       if (task.status !== 'waiting' && task.status !== 'running') continue;
-      if (task.creatingAt) {
+      this.startReplay(task, true);
+      if (task.orderId) {
+        task.paymentUnknown = true;
+        this.finish(task, 'success', '重启前已建单，支付结果待核对，请查看原订单');
+        this.notify('已建单，支付待核对', task.date + ' 请查看原订单，勿重复付款');
+      } else if (task.creatingAt) {
         this.finish(task, 'failed', '服务重启时建单结果未知，请到小程序「我的 → 场馆订单」核对');
         this.notify('建单结果未知', `${task.date} 的抢场任务在建单时服务被重启，请到小程序核对`);
+      } else if (task.confirm && !task.accountKey) {
+        this.finish(task, 'failed', '旧任务未绑定账号，已停止，请核对后重挂');
+        this.notify('请重新确认订场账号', task.date + ' 旧版自动任务已停止');
       } else if (task.mode === 'watch') {
         // 捡漏以 until 判断是否已错过，截止时间不随重启后移
-        if (Date.now() > (task.until ?? 0)) {
+        if (Date.now() >= (task.until ?? 0)) {
           this.finish(task, 'failed', `服务停机错过了捡漏截止时刻（${task.releaseText}）`);
         } else {
           task.loginPaused = false;
           this.launch(task);
         }
-      } else if (Date.now() > task.releaseAt + task.timeoutMs) {
+      } else if (Date.now() >= this.deadline(task)) {
         this.finish(task, 'failed', `服务停机错过了开抢窗口（${task.releaseText}）`);
       } else {
         this.launch(task);
@@ -176,17 +213,44 @@ export class Scheduler {
 
   /** 给网页的任务列表：捡漏任务带上内存里的查询流水 polls（不写进 tasks.json） */
   view(): (Task & { polls?: { at: number; text: string }[] })[] {
-    return this.list().map((task) => {
+    return this.list().filter(task =>
+      !task.hidden && (!task.immediate || task.status === 'failed' || task.paymentUnknown)
+    ).map((task) => {
       const polls = this.polls.get(task.id);
       return polls ? { ...task, polls } : task;
     });
   }
 
   create(input: TaskInput): Task {
+    if (input.confirm) this.assertAvailable(input);
+    const task = this.newTask(input);
+    this.note(
+      task,
+      `任务创建：${task.date} ${windowsText(task.plan)}，${
+        task.mode === 'watch'
+          ? `捡漏${task.confirm ? '（命中自动建单）' : '（只探路不下单）'}`
+          : task.confirm ? '到点自动建单' : '只探路不下单'
+      }${task.fast ? '（极速模式）' : ''}`,
+    );
+    for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
+    this.tasks.set(task.id, task);
+    try {
+      this.save();
+    } catch (error) {
+      this.tasks.delete(task.id);
+      throw error;
+    }
+    this.startReplay(task, false);
+    this.launch(task);
+    return task;
+  }
+
+  private newTask(input: TaskInput): Task {
     const watch = input.mode === 'watch';
-    const task: Task = {
+    const createdAt = Date.now();
+    return {
       id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-      createdAt: Date.now(),
+      createdAt,
       date: input.date,
       plan: input.plan,
       mobile: input.mobile,
@@ -197,28 +261,56 @@ export class Scheduler {
       releaseAt: input.releaseAt,
       releaseText: input.releaseText,
       confirm: input.confirm,
+      accountKey: input.accountKey,
+      cardPay: input.confirm && input.cardPay === true,
+      maxCardPayment: input.maxCardPayment,
+      allowFullPrice: input.cardPay ? input.allowFullPrice === true : true,
       // 极速模式对捡漏不可用
       fast: watch ? false : Boolean(input.fast),
       maxPrice: input.maxPrice,
       timeoutMs: input.timeoutMs ?? 120_000,
+      deadlineAt: watch ? input.until : Math.max(input.releaseAt, createdAt) + (input.timeoutMs ?? 120_000),
       intervalMs: input.intervalMs ?? (watch ? 10_000 : 300),
       status: 'waiting',
       attempts: 0,
       logs: [],
     };
-    this.tasks.set(task.id, task);
-    this.note(
-      task,
-      `任务创建：${task.date} ${windowsText(task.plan)}，${
-        watch
-          ? `捡漏${task.confirm ? '（命中自动建单）' : '（只探路不下单）'}`
-          : task.confirm ? '到点自动建单' : '只探路不下单'
-      }${task.fast ? '（极速模式）' : ''}`,
-    );
-    for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
-    this.save();
-    this.launch(task);
-    return task;
+  }
+
+  /** 即时单在提交前与后台任务共用同一个在途标记，恢复时只核对，绝不重新执行。 */
+  async bookNow(input: TaskInput, selection: Selection, api: Api, config: AppConfig, ignoreDiscounts: boolean) {
+    if (!input.confirm) throw new OrderRefusedError('未确认建单');
+    this.assertAvailable(input);
+    const task = this.newTask(input);
+    task.immediate = true;
+    task.status = 'running';
+    try {
+      const placed = await placeOrder(api, { ...config, cardPay: task.cardPay }, {
+        date: task.date,
+        mobile: task.mobile,
+        cells: selection.plans.flatMap(p => p.cells),
+        ignoreDiscounts,
+        maxPrice: task.maxPrice,
+        maxCardPayment: task.maxCardPayment,
+        allowFullPrice: task.allowFullPrice,
+        beforeCreate: () => {
+          this.assertAvailable(task);
+          this.tasks.set(task.id, task);
+          this.markCreating(task);
+        },
+        onCreated: (order) => this.recordCreated(task, order, selection),
+      });
+      await this.onOrdered(task, selection, placed, config, api, 'web');
+      return placed;
+    } catch (error) {
+      if (task.orderId) throw new Error('订单已生成，请核对原单，勿重复提交');
+      if (error instanceof OrderUnknownError) {
+        this.finish(task, 'failed', error.message);
+      } else if (this.tasks.delete(task.id)) {
+        this.save();
+      }
+      throw error;
+    }
   }
 
   cancel(id: string): Task {
@@ -228,6 +320,7 @@ export class Scheduler {
     if (task.creatingAt) throw new Error('建单请求已经发出，没法取消；等结果出来再到小程序处理');
     task.status = 'cancelled';
     task.finishedAt = Date.now();
+    this.replays.get(task)?.add('finish', { kind: 'end', outcome: '已取消' });
     this.note(task, '已手动取消');
     this.save();
     return task;
@@ -237,14 +330,87 @@ export class Scheduler {
     const task = this.tasks.get(id);
     if (!task) return;
     if (task.status === 'waiting' || task.status === 'running') this.cancel(id);
-    this.tasks.delete(id);
+    if (task.orderId && !task.orderClosed && task.date >= todayInTz()) {
+      task.hidden = true;
+    } else {
+      this.tasks.delete(id);
+    }
     this.polls.delete(id);
+    this.save();
+  }
+
+  observeOrder(order: Pick<OrderInfo, 'orderId' | 'status'> & Partial<Pick<OrderInfo, 'refundStatus'>>): void {
+    if (!order.orderId || !(order.status === 'CLOSED' || order.refundStatus === 'FULLY')) return;
+    const task = this.list().find(t => t.orderId === order.orderId && t.status === 'success');
+    if (!task || task.orderClosed) return;
+    if (task.hidden || task.immediate) this.tasks.delete(task.id);
+    else task.orderClosed = true;
     this.save();
   }
 
   /** 任务还该不该继续：被取消或被移除都算停 */
   private alive(task: Task): boolean {
-    return task.status !== 'cancelled' && this.tasks.get(task.id) === task;
+    return (task.status === 'waiting' || task.status === 'running') && this.tasks.get(task.id) === task;
+  }
+
+  private deadline(task: Task): number {
+    return task.mode === 'watch' ? (task.until ?? 0) : task.deadlineAt ?? task.releaseAt + task.timeoutMs;
+  }
+
+  private assertAvailable(input: TaskInput, self?: Task): void {
+    for (const other of this.tasks.values()) {
+      if (other === self || !other.confirm || other.date !== input.date || other.status === 'cancelled' || other.orderClosed) continue;
+      if (input.accountKey && other.accountKey && input.accountKey !== other.accountKey) continue;
+      if (other.status === 'waiting' || other.status === 'running' || other.orderId || other.creatingAt) {
+        throw new OrderRefusedError('该日期已有自动任务、已建订单或待核对结果，请先核对原任务');
+      }
+    }
+  }
+
+  private startReplay(task: Task, restored: boolean) {
+    if (!this.replayDir || task.immediate) return;
+    try {
+      this.replays.set(task, new Replay(this.replayDir, task, restored));
+    } catch {
+      console.error('复盘初始化失败，预约继续执行');
+    }
+  }
+
+  private async taskClient(task: Task, phase: Phase) {
+    const { api, config, accountKey } = this.getApi(this.replays.get(task)?.observer(phase));
+    if (task.accountKey && (await accountKey?.()) !== task.accountKey) {
+      throw new OrderRefusedError('登录账号与挂任务时不同，已停止，请核对账号');
+    }
+    if (task.cardPay && (config.cardPay !== true || !Number.isSafeInteger(task.maxCardPayment) || (task.maxCardPayment ?? 0) <= 0)) {
+      throw new OrderRefusedError('储值卡已停用或缺少支付上限，已停止');
+    }
+    return { api, config: { ...config, cardPay: task.cardPay === true } };
+  }
+
+  private markCreating(task: Task): void {
+    if (!this.alive(task) || task.orderId || Date.now() >= this.deadline(task)) {
+      throw new OrderRefusedError('任务已结束或已建单');
+    }
+    this.assertAvailable(task, task);
+    if (this.list().some(t => t !== task && t.status === 'running' && t.creatingAt)) {
+      throw new OrderRefusedError('正在处理另一张订单，已停止本次建单');
+    }
+    if (task.creatingAt) return;
+    task.creatingAt = Date.now();
+    try {
+      this.save();
+    } catch {
+      task.creatingAt = undefined;
+      throw new OrderRefusedError('无法保存建单状态，未发送请求');
+    }
+  }
+
+  private recordCreated(task: Task, order: OrderInfo, selection: Selection): void {
+    task.orderId = order.orderId;
+    task.price = order.price;
+    task.bookedWindow = selection.window;
+    task.bookedCourt = selection.plans.map(p => p.court).join('/');
+    this.save();
   }
 
   private launch(task: Task): void {
@@ -252,41 +418,80 @@ export class Scheduler {
     this.running.add(task.id);
     void this.run(task).finally(() => {
       this.running.delete(task.id);
-      this.save();
-    });
+      const replay = this.replays.get(task);
+      if (replay && task.confirm && task.mode !== 'watch' && task.startedAt &&
+          (task.status === 'success' || task.status === 'failed') &&
+          (task.creatingAt || task.attempts) && Date.now() >= task.releaseAt - POLL_LEAD_MS) {
+        void this.sampleAfterRun(task, replay);
+      }
+    }).catch(() => this.notify('任务状态保存异常', task.date + ' 请核对本人订单，勿重复下单'));
+  }
+
+  /** 只在交易流程退出后补采，持续轮询已有观测则不额外查询。 */
+  private async sampleAfterRun(task: Task, replay: Replay) {
+    try {
+      if (task.attempts > 1 && Date.now() > task.releaseAt + 12_000) return;
+      for (const delay of this.sampleDelays) {
+        await sleep(delay);
+        if (!replay.ready || this.tasks.get(task.id) !== task || task.hidden || task.orderClosed ||
+            this.list().some(t => t.status === 'running' || (t.status === 'waiting' && t.releaseAt - Date.now() <= PREARM_LEAD_MS))) return;
+        const { api, config, accountKey } = this.getApi(replay.observer('sample'), true);
+        if (task.accountKey && await accountKey?.() !== task.accountKey) return;
+        await fetchMatrix(api, config, task.date);
+      }
+    } catch {
+      replay.add('sample', { kind: 'stage', code: '补采异常，停止补采' });
+    }
   }
 
   private async run(task: Task): Promise<void> {
     try {
       // 极速定时抢场先打准点狙击；没打中（候选全被订走等）再落到下面的轮询兜底
-      if (this.canSnipe(task) && (await this.runSnipe(task))) return;
+      let initialRecords: MatrixCourt[] | undefined;
+      if (this.canSnipe(task) && (await this.runSnipe(task, rows => { initialRecords = rows; }))) return;
       // 捡漏 releaseAt = 创建时刻，prepare() 会直接返回，跳过开售前预检与预热
       if (!(await this.prepare(task))) return;
 
       const watch = task.mode === 'watch';
       task.status = 'running';
       task.startedAt = Date.now();
+      this.replays.get(task)?.add(watch ? 'watch' : 'poll', { kind: 'stage', code: watch ? '开始捡漏' : '查询实时库存' });
       this.note(task, watch ? '开始捡漏' : '开抢');
 
-      const outcome = await this.grabWithPause(task, watch);
-      if (!outcome || !this.alive(task)) return;
-      const { result, config, api } = outcome;
+      const runResult = await this.grabWithPause(task, watch, initialRecords);
+      if (!runResult || !this.alive(task)) return;
+      const { result, config, api } = runResult;
       task.attempts = result.attempts;
 
+      const outcome = {
+        'already-booked': '发现本人已有订单，已停止',
+        'all-started': '全部时段已截止',
+        'not-on-sale': '截止前未观测到开售',
+        'not-enough': '截止前无合格场地',
+        'over-price': '超过原价上限',
+        'dry-run': '试算命中，未下单',
+        ordered: '已建单', cancelled: '已取消',
+      }[result.kind];
       switch (result.kind) {
         case 'cancelled':
           return;
         case 'already-booked':
-          this.finish(task, 'success', '该时段已有你的订单，停止捡漏');
+          if (task.confirm) {
+            this.finish(task, 'failed', '发现与目标时段重叠的本人订单，请核对是否订满，不再建单', outcome);
+            this.notify('已有本人订单', task.date + ' 请核对原订单');
+            return;
+          }
+          this.finish(task, 'success', '该时段已有你的订单，停止捡漏', outcome);
           return;
         case 'all-started':
-          this.finish(task, 'failed', '目标时段都已开始');
+          this.finish(task, 'failed', '目标时段都已开始', outcome);
           return;
         case 'not-on-sale':
           this.finish(
             task,
             'failed',
             watch ? '截止前没捡到（目标日期还没开售）' : `${task.date} 还没开售（检查释放天数与时刻）`,
+            outcome,
           );
           return;
         case 'not-enough':
@@ -296,13 +501,14 @@ export class Scheduler {
             watch
               ? `截止前没捡到（轮询 ${result.attempts} 次）`
               : `轮询 ${result.attempts} 次没凑够 ${task.plan.courtsNeeded} 块场`,
+            outcome,
           );
           return;
         case 'over-price':
-          this.finish(task, 'failed', `合计 ${money(result.selection.totalPrice)} 超过上限 ${money(task.maxPrice)}，未下单`);
+          this.finish(task, 'failed', `合计 ${money(result.selection.totalPrice)} 超过上限 ${money(task.maxPrice)}，未下单`, outcome);
           return;
         case 'dry-run':
-          this.finish(task, 'success', `命中但未下单（只探路），合计 ${money(result.selection.totalPrice)}`);
+          this.finish(task, 'success', `命中但未下单（只探路），合计 ${money(result.selection.totalPrice)}`, outcome);
           return;
         case 'ordered':
           await this.onOrdered(task, result.selection, result.placed, config, api, watch ? 'watch' : 'scheduler');
@@ -310,9 +516,18 @@ export class Scheduler {
       }
     } catch (error) {
       if (!this.alive(task)) return;
+      if (task.orderId) {
+        task.paymentUnknown = true;
+        this.finish(task, 'success', '已建单，支付状态待核对');
+        this.notify('已建单，支付待核对', task.date + ' 请查看原订单');
+        return;
+      }
+      if (error instanceof OrderRefusedError || error instanceof LoginExpiredError) task.creatingAt = undefined;
       const message = (error as Error).message;
-      this.finish(task, 'failed', message);
+      this.finish(task, 'failed', message, error instanceof OrderUnknownError ? '建单结果未知' :
+        error instanceof LoginExpiredError ? '登录态失效' : error instanceof OrderRefusedError ? '建单被拒或保护条件未通过' : '执行异常');
       if (error instanceof OrderUnknownError) this.notify('建单结果未知', message);
+      else if (task.confirm) this.notify('订场任务停止', task.date + ' ' + message);
     }
   }
 
@@ -325,26 +540,29 @@ export class Scheduler {
     api: Api,
     via: string,
   ): Promise<void> {
-    task.orderId = placed.order.orderId;
-    task.price = placed.order.price;
-    this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`);
+    task.paymentUnknown = Boolean(placed.cardPay?.unknown || placed.persistenceError);
+    this.finish(task, 'success', `建单 ${placed.order.orderId}，${money(placed.order.price)}`, '已建单', placed);
     const deadline = formatMs(placed.cancelAt, config.release.tzOffset);
     this.note(task, paymentNote(placed, deadline));
     const notice = orderNotice(task.date, selection, placed, deadline);
-    this.notify(notice.title, notice.text);
-    appendOrderLog({
-      date: task.date,
-      orderId: placed.order.orderId,
-      status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
-      cardPay: placed.cardPay,
-      price: placed.order.price,
-      window: selection.window,
-      courts: selection.plans.map((p) => p.court),
-      reserveIds: placed.payload.reserveIds,
-      via,
-      taskId: task.id,
-      account: await currentAccount(api),
-    });
+    if (!task.immediate || task.paymentUnknown) this.notify(notice.title, notice.text);
+    try {
+      this.recordOrder({
+        date: task.date,
+        orderId: placed.order.orderId,
+        status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+        cardPay: placed.cardPay,
+        price: placed.order.price,
+        window: selection.window,
+        courts: selection.plans.map((p) => p.court),
+        reserveIds: placed.payload.reserveIds,
+        via,
+        taskId: task.id,
+        account: await currentAccount(api),
+      });
+    } catch {
+      this.note(task, '订单记录追加失败，已保留订单号，请核对原订单');
+    }
   }
 
   /** 准点狙击只用于：极速定时抢场、真下单、每次 1 块场、离开售还够时间备单校时 */
@@ -363,7 +581,7 @@ export class Scheduler {
    * → 第一发按服务器时间在开售后约一个往返到达 → 按返回逐发补枪。
    * 返回 true = 任务已有结论（成功 / 结果未知 / 取消）；false = 没打中，交给轮询兜底。
    */
-  private async runSnipe(task: Task): Promise<boolean> {
+  private async runSnipe(task: Task, onRecords: (rows: MatrixCourt[]) => void): Promise<boolean> {
     const T = task.releaseAt;
     this.note(task, `等待开售 ${task.releaseText}（准点狙击）`);
     if (!(await this.sleepUntil(task, T - PREFLIGHT_LEAD_MS))) return true;
@@ -372,14 +590,27 @@ export class Scheduler {
     if (!(await this.sleepUntil(task, T - PREARM_LEAD_MS))) return true;
     let candidates: SnipeCandidate[];
     try {
-      const { api, config } = this.getApi();
-      candidates = await prearm(api, config, task.date, task.plan, (t) => this.note(task, t));
+      const { api, config } = await this.taskClient(task, 'prearm');
+      candidates = await prearm(api, config, task.date, task.plan, (t) => this.note(task, t), {
+        maxPrice: Math.min(task.maxPrice, config.maxPrice),
+        quoteUntil: T - CALIBRATE_LEAD_MS,
+        onRecords: (rows) => {
+          checkExistingOrder(rows, task.plan);
+          onRecords(rows);
+        },
+      });
     } catch (error) {
+      if (error instanceof OrderRefusedError) throw error;
+      this.replays.get(task)?.add('prearm', { kind: 'stage', code: '备单失败，切换轮询' });
       this.note(task, `开售前备单失败：${(error as Error).message}，改用轮询`);
       return false;
     }
+    const replay = this.replays.get(task);
+    if (replay) replay.add('prearm', { kind: 'candidates', options: candidates.map(c => ({
+      court: c.court, window: c.window, original: c.cells.reduce((n, x) => n + x.price, 0), quote: c.card?.discountedPrice,
+    })) });
     if (!candidates.length) {
-      this.note(task, '开售前没有能抢的候选（目标场库存都是 0），改用轮询');
+      this.note(task, '备单无合格候选，改用轮询');
       return false;
     }
     this.note(
@@ -393,15 +624,15 @@ export class Scheduler {
     this.keepWarm(T + SNIPE_WINDOW_MS);
     if (!(await this.sleepUntil(task, T - FINAL_LEAD_MS))) return true;
     await this.calibrate(task, 4, '复核校时', true);
-
-    const { api, config } = this.getApi();
+    if (!this.alive(task)) return true;
+    const { api, config } = await this.taskClient(task, 'snipe');
+    if (!this.alive(task)) return true;
     const margin = config.snipeMarginMs ?? Math.max(5, Math.ceil(this.clock.rtt));
     const sendAt = T + margin - this.clock.rtt / 2;
     task.status = 'running';
     task.startedAt = Date.now();
-    // 开售前就落盘「建单中」：狙击期间服务重启，重启后按结果未知处理，不会再打一遍
-    task.creatingAt = Date.now();
     const rel = (ms: number) => `开售${ms < 0 ? '前' : '后'} ${Math.abs(ms).toFixed(1)}ms`;
+    replay?.add('snipe', { kind: 'aim', sendAt, marginMs: margin });
     this.note(task, `第一发定在${rel(sendAt - T)} 发出，预计${rel(margin)} 到达`);
     if (!(await this.clock.waitUntil(sendAt, () => this.alive(task)))) return true;
 
@@ -412,6 +643,15 @@ export class Scheduler {
         date: task.date,
         mobile: task.mobile,
         candidates,
+        maxPrice: Math.min(task.maxPrice, config.maxPrice),
+        maxCardPayment: task.maxCardPayment,
+        allowFullPrice: task.allowFullPrice ?? !task.cardPay,
+        refreshAfter: 2,
+        beforeCreate: (candidate) => {
+          this.markCreating(task);
+          replay?.add('snipe', { kind: 'choice', court: candidate.court, window: candidate.window,
+            original: candidate.cells.reduce((n, x) => n + x.price, 0) });
+        },
         releaseAt: T,
         now: () => this.clock.now(),
         maxShots: SNIPE_MAX_SHOTS,
@@ -419,31 +659,37 @@ export class Scheduler {
         isAlive: () => this.alive(task),
       });
     } catch (error) {
-      // 登录失效：建单被会话校验拒绝，订单没建成
-      task.creatingAt = undefined;
+      if (task.creatingAt && !(error instanceof LoginExpiredError || error instanceof OrderRefusedError)) {
+        throw new OrderUnknownError('建单结果未知，请核对本人订单');
+      }
       throw error;
     }
-    this.note(task, `狙击：${shotsText(chain.shots)}`);
 
     if (chain.kind === 'ordered') {
+      const selection = selectionOf(chain.candidate);
+      this.recordCreated(task, chain.order, selection);
+      this.note(task, `狙击：${shotsText(chain.shots)}`);
       const placed: PlacedOrder = {
         order: chain.order,
         payload: chain.payload,
         cancelAt: chain.order.orderCancelTime || chain.payload.timestamp + 15 * 60_000,
-        cardPay: chain.candidate.card
-          ? await payByCard(api, chain.order, chain.candidate.card, (t) => this.note(task, t))
+        cardPay: task.cardPay && chain.candidate.card
+          ? await payByCard(api, chain.order, chain.candidate.card, (t) => this.note(task, t), task.maxCardPayment)
           : undefined,
       };
-      await this.onOrdered(task, selectionOf(chain.candidate), placed, config, api, 'snipe');
+      await this.onOrdered(task, selection, placed, config, api, 'snipe');
       return true;
     }
+    this.note(task, `狙击：${shotsText(chain.shots)}`);
     if (chain.kind === 'unknown') {
       const message = `建单结果未知（${chain.reason}），请到小程序「我的 → 场馆订单」核对`;
-      this.finish(task, 'failed', message);
+      this.finish(task, 'failed', message, '建单结果未知');
       this.notify('建单结果未知', `${task.date}：${message}`);
       return true;
     }
     task.creatingAt = undefined;
+    replay?.add('snipe', { kind: 'stage', code: chain.reason.startsWith('锁失败') ? '锁失败后重查' :
+      chain.reason.startsWith('连续') ? '连续无货后重查' : '准点阶段结束后重查' });
     this.note(task, `狙击没中（${chain.reason}），转入轮询兜底`);
     return !this.alive(task);
   }
@@ -451,9 +697,12 @@ export class Scheduler {
   /** 校时失败不致命：沿用上一次的偏差（首次就是 0，等同信任本机时钟） */
   private async calibrate(task: Task, n: number, label: string, merge = false): Promise<void> {
     try {
-      const e = await this.clock.calibrate(n, merge);
+      const replay = this.replays.get(task);
+      const e = await this.clock.calibrate(n, merge, replay?.observer('calibration'));
+      replay?.add('calibration', { kind: 'clock', ...e });
       this.note(task, `${label}：服务器比本机${e.offset >= 0 ? '快' : '慢'} ${Math.abs(e.offset)}ms，最短往返 ${Math.round(e.rtt)}ms，${e.samples} 个样本`);
     } catch (error) {
+      this.replays.get(task)?.add('calibration', { kind: 'stage', code: '校时失败' });
       this.note(task, `${label}失败：${(error as Error).message}，沿用上次偏差`);
     }
   }
@@ -467,33 +716,39 @@ export class Scheduler {
   private async grabWithPause(
     task: Task,
     watch: boolean,
+    initialRecords?: MatrixCourt[],
   ): Promise<{ result: GrabResult; config: AppConfig; api: Api } | null> {
     const window = windowsText(task.plan);
     let pacingNoted = false;
     for (;;) {
-      const { api, config } = this.getApi();
-      if (watch && !pacingNoted && this.watchSlowIntervalMs) {
-        pacingNoted = true;
-        const hotFrom = watchHotFrom(task.date, task.plan, config.release.tzOffset);
-        if (Date.now() < hotFrom) {
-          this.note(
-            task,
-            `${formatMs(hotFrom, config.release.tzOffset).slice(5, 16)} 前每 ${this.watchSlowIntervalMs / 1000} 秒轮询一次，之后每 ${task.intervalMs / 1000} 秒`,
-          );
-        }
-      }
       try {
+        const { api, config } = await this.taskClient(task, watch ? 'watch' : 'poll');
+        if (!this.alive(task)) return null;
+        if (watch && !pacingNoted && this.watchSlowIntervalMs) {
+          pacingNoted = true;
+          const hotFrom = watchHotFrom(task.date, task.plan, config.release.tzOffset);
+          if (Date.now() < hotFrom) {
+            this.note(
+              task,
+              `${formatMs(hotFrom, config.release.tzOffset).slice(5, 16)} 前每 ${this.watchSlowIntervalMs / 1000} 秒轮询一次，之后每 ${task.intervalMs / 1000} 秒`,
+            );
+          }
+        }
+        let hit: Selection;
         const result = await grab(api, config, {
           date: task.date,
           plan: task.plan,
           // 捡漏的 deadline 固定用 until，不随重启/恢复后移
-          deadline: watch ? (task.until ?? 0) : Math.max(task.releaseAt, Date.now()) + task.timeoutMs,
+          deadline: this.deadline(task),
+          initialRecords,
           intervalMs: task.intervalMs,
-          maxPrice: task.maxPrice,
+          maxPrice: Math.min(task.maxPrice, config.maxPrice),
+          maxCardPayment: task.maxCardPayment,
+          allowFullPrice: task.allowFullPrice ?? !task.cardPay,
           confirm: task.confirm,
           fast: !watch && Boolean(task.fast),
           burstUntil: !watch && task.fast ? task.releaseAt + BURST_WINDOW_MS : undefined,
-          stopIfOwnOrder: watch || undefined,
+          stopIfOwnOrder: watch || task.confirm,
           pruneStarted: watch || undefined,
           pruneBeforeStartMs: watch ? task.cutoffBeforeStartMs : undefined,
           pruneFromLastHour: watch ? task.cutoffFromLastHour : undefined,
@@ -503,10 +758,8 @@ export class Scheduler {
           mobile: task.mobile,
           log: (text) => this.note(task, text),
           isAlive: () => this.alive(task),
-          beforeCreate: () => {
-            task.creatingAt = Date.now();
-            this.save();
-          },
+          beforeCreate: () => this.markCreating(task),
+          onCreated: (order) => this.recordCreated(task, order, hit),
           onSlotTaken: () => {
             if (task.creatingAt) {
               task.creatingAt = undefined;
@@ -514,6 +767,9 @@ export class Scheduler {
             }
           },
           onHit: (selection, attempts) => {
+            hit = selection;
+            this.replays.get(task)?.add(watch ? 'watch' : 'poll', { kind: 'choice',
+              court: selection.plans.map(p => p.court).join('/'), window: selection.window, original: selection.totalPrice });
             task.attempts = attempts;
             this.note(
               task,
@@ -566,7 +822,7 @@ export class Scheduler {
         return false;
       }
       try {
-        const { api, config } = this.getApi();
+        const { api, config } = this.getApi(this.replays.get(task)?.observer('preflight'));
         await api.stadiumDetail(config.stadiumId);
         return true;
       } catch {
@@ -609,7 +865,7 @@ export class Scheduler {
   /** 开抢前几秒打一次轻请求，把 HTTPS keep-alive 连接热好并刷新 c 令牌；失败不终止任务 */
   private async warmup(task: Task): Promise<void> {
     try {
-      const { api, config } = this.getApi();
+      const { api, config } = this.getApi(this.replays.get(task)?.observer('preflight'));
       const started = Date.now();
       await api.stadiumDetail(config.stadiumId);
       this.note(task, `连接预热完成（${Date.now() - started}ms）`);
@@ -621,7 +877,7 @@ export class Scheduler {
   /** 用一个轻接口验证登录态；失败只提醒，不终止任务，留时间重新抓 token */
   private async preflight(task: Task, shouldNotify: boolean): Promise<boolean> {
     try {
-      const { api, config } = this.getApi();
+      const { api, config } = this.getApi(this.replays.get(task)?.observer('preflight'));
       const started = Date.now();
       await api.stadiumDetail(config.stadiumId);
       this.note(task, `预检通过：登录态有效（${Date.now() - started}ms）`);
@@ -646,27 +902,34 @@ export class Scheduler {
     return this.alive(task);
   }
 
-  private finish(task: Task, status: 'success' | 'failed', message: string): void {
+  private finish(task: Task, status: 'success' | 'failed', message: string, outcome?: string, placed?: PlacedOrder): void {
     task.status = status;
     task.finishedAt = Date.now();
     task.message = message;
+    const paid = placed?.cardPay?.paid || placed?.order.status === 'PAID';
+    this.replays.get(task)?.add('finish', {
+      kind: 'end', outcome: outcome ?? (task.orderId ? '已建单' : task.creatingAt ? '建单结果未知' : '未完成'),
+      court: task.bookedCourt, window: task.bookedWindow,
+      payment: !task.orderId ? undefined : task.paymentUnknown ? '支付待核对' : paid ? '已支付' : '待付款',
+      amount: task.paymentUnknown ? undefined : placed?.cardPay?.payment ?? task.price,
+    });
     this.note(task, status === 'failed' ? `失败：${message}` : message);
   }
 
   private note(task: Task, text: string): void {
     task.logs.push({ at: Date.now(), text });
     if (task.logs.length > MAX_LOGS) task.logs.splice(0, task.logs.length - MAX_LOGS);
-    this.save();
+    if (this.tasks.has(task.id)) this.save();
     this.onEvent?.(`[${task.id}] ${text}`);
   }
 
   private load(): void {
     if (!fs.existsSync(this.tasksPath)) return;
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.tasksPath, 'utf8')) as Task[];
-      for (const task of raw) this.tasks.set(task.id, task);
-    } catch {
-      /* 坏文件就当没有 */
+    const raw = JSON.parse(fs.readFileSync(this.tasksPath, 'utf8')) as Task[];
+    if (!Array.isArray(raw)) throw new Error('任务文件格式错误，停止恢复');
+    for (const task of raw) {
+      if (!task?.id || !Array.isArray(task.logs) || this.tasks.has(task.id)) throw new Error('任务记录异常，停止恢复');
+      this.tasks.set(task.id, task);
     }
   }
 
@@ -676,6 +939,17 @@ export class Scheduler {
     const tmp = `${this.tasksPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.list(), null, 2) + '\n', { mode: 0o600 });
     fs.renameSync(tmp, this.tasksPath);
+  }
+}
+
+export function checkExistingOrder(rows: MatrixCourt[], plan: Plan): void {
+  for (const court of rows) {
+    for (const row of court.rowList) {
+      if (row.curUserOrder && plan.windows.some(([start, end]) =>
+        toMinutes(row.startTime) < toMinutes(end) && toMinutes(row.endTime) > toMinutes(start))) {
+        throw new OrderRefusedError('已有同一时段的本人订单，请核对后再订');
+      }
+    }
   }
 }
 

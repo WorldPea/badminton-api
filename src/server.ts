@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -7,7 +8,6 @@ delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
 import { createApi, type MatrixCourt } from './api.ts';
 import {
-  appendOrderLog,
   loadConfig,
   loadCredentials,
   saveConfig,
@@ -15,10 +15,11 @@ import {
   DATA_DIR,
   type AppConfig,
 } from './config.ts';
-import { cardDiscount, currentAccount, fetchMatrix, paymentNote, pickSelection, placeOrder } from './domain.ts';
-import { Scheduler } from './scheduler.ts';
+import { cardDiscount, currentAccount, fetchMatrix, paymentNote, pickSelection } from './domain.ts';
+import { Scheduler, checkExistingOrder, type Task } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import type { Plan } from './select.ts';
+import type { RequestObservation } from './requestObservation.ts';
 import { availabilityGrid, cellOf, isBookable } from './select.ts';
 import { addDays, dateFromMs, defaultWatchUntil, isWeekend, watchAnchorMs, watchCutoffBeforeStartMs, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
 
@@ -63,16 +64,31 @@ function readBody(req: http.IncomingMessage): Promise<Json> {
   });
 }
 
-function client() {
+let boundAccount: { token: string; key: string } | undefined;
+
+function client(observe?: (event: RequestObservation) => void, sample = false) {
   const credentials = loadCredentials();
   if (!credentials) throw new Error('还没有登录态，先运行 npm run token');
   const mtop = new MtopClient(credentials, {
-    onRenew: (c) => {
+    observe,
+    retryToken: !sample,
+    timeoutMs: sample ? 3000 : undefined,
+    onRenew: sample ? undefined : (c) => {
       credentials.c = c;
       saveCredentials(credentials);
     },
   });
-  return { mtop, api: createApi(mtop), credentials };
+  const api = createApi(mtop);
+  const accountKey = async () => {
+    if (boundAccount?.token === credentials.xCentreToken) return boundAccount.key;
+    if (sample) throw new Error('账号已变化，停止补采');
+    const { mobile } = await api.myInfo();
+    if (!mobile) throw new Error('无法确认当前订场账号，请先核对登录态');
+    const key = createHash('sha256').update(String(mobile)).digest('hex');
+    boundAccount = { token: credentials.xCentreToken, key };
+    return key;
+  };
+  return { api, accountKey };
 }
 
 /**
@@ -138,29 +154,76 @@ function bounded(value: unknown, fallback: number, min: number, max: number): nu
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
+function bookingDate(value: unknown): string {
+  const date = String(value ?? '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || addDays(date, 0) !== date) {
+    throw new Error('日期无效');
+  }
+  return date;
+}
+
 function planFromBody(body: Json, config: AppConfig): Plan {
-  // windows（多个窗口，按优先级）目前只开放给捡漏；其余仍是单个 window
-  const windows =
-    body.mode === 'watch' && Array.isArray(body.windows) && body.windows.length
-      ? (body.windows as [string, string][])
-      : [(body.window as [string, string] | undefined) ?? config.plan.windows[0]];
-  for (const window of windows) {
-    if (!window.every((t) => /^([01]\d|2[0-3]):00$/.test(String(t)))) {
-      throw new Error(`时间窗口只能选整点，收到 ${window.join('-')}`);
+  if (body.windows !== undefined && body.window !== undefined) throw new Error('不能同时提交单时段和多时段');
+  const windows = body.windows === undefined ? [body.window ?? config.plan.windows[0]] : body.windows;
+  if (!Array.isArray(windows) || !windows.length) throw new Error('缺少有效时段');
+  for (const w of windows) {
+    if (!Array.isArray(w) || w.length !== 2 || w[0] >= w[1] ||
+        !w.every(t => typeof t === 'string' && /^([01]\d|2[0-3]):00$/.test(t))) {
+      throw new Error('时间窗口必须为正向整点时段');
     }
   }
-  const courts = (body.courts as string[] | undefined) ?? config.plan.courts;
-  return {
-    windows,
-    courts,
-    courtsNeeded: Number(body.courtsNeeded ?? config.plan.courtsNeeded),
-  };
+  if (new Set(windows.map(w => w.join('-'))).size !== windows.length) throw new Error('时段重复');
+  const courts = body.courts ?? config.plan.courts;
+  const courtsNeeded = body.courtsNeeded ?? config.plan.courtsNeeded;
+  if (!Array.isArray(courts) || !courts.length || courts.some(c => typeof c !== 'string' || !c.trim()) ||
+      new Set(courts).size !== courts.length || typeof courtsNeeded !== 'number' ||
+      !Number.isSafeInteger(courtsNeeded) || courtsNeeded < 1 || courtsNeeded > courts.length) {
+    throw new Error('请核对场地列表和所需块数，场地不能重复');
+  }
+  if (body.zoneFirst !== undefined && typeof body.zoneFirst !== 'boolean') throw new Error('选场偏好无效');
+  const zoneFirst = body.zoneFirst === true;
+  if (zoneFirst) {
+    const allowed = ['14:00-16:00', '10:00-12:00', '12:00-14:00', '16:00-18:00'];
+    if (courtsNeeded !== 1 || !isWeekend(bookingDate(body.date)) || courts.some(c => !/^[BA][2-7]$/.test(c)) ||
+        windows.some(w => !allowed.includes(w.join('-')))) throw new Error('周末模式仅支持白天四个时段和 B2–B7、A2–A7 中的一块场');
+    windows.sort((a, b) => allowed.indexOf(a.join('-')) - allowed.indexOf(b.join('-')));
+    courts.sort((a, b) => b.localeCompare(a));
+  } else if (windows.length > 1 && body.mode !== 'watch') {
+    throw new Error('定时多时段请明确使用周末单块模式');
+  }
+  return { windows: windows as Plan['windows'], courts, courtsNeeded, zoneFirst };
+}
+
+function cents(value: unknown, ceiling: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(ceiling)) throw new Error('金额格式错误');
+  const n = Math.round(value * 100);
+  if (!Number.isSafeInteger(n) || n <= 0 || n / 100 !== value || n > ceiling) throw new Error('金额无效或超过上限');
+  return n;
+}
+
+async function bookingOptions(body: Json, config: AppConfig, getAccount: () => Promise<string>) {
+  for (const key of ['confirm', 'fast', 'cardPay', 'allowFullPrice', 'ignoreDiscounts']) {
+    if (body[key] !== undefined && typeof body[key] !== 'boolean') throw new Error(key + ' 必须是布尔值');
+  }
+  const confirm = body.confirm === true;
+  const cardPay = body.cardPay === true;
+  const maxPrice = cents(body.maxPrice === undefined ? config.maxPrice / 100 : body.maxPrice, config.maxPrice);
+  if (cardPay && (!confirm || config.cardPay !== true)) throw new Error('储值卡支付未启用或未确认建单');
+  if (!cardPay && body.allowFullPrice === false) throw new Error('未选择可用的付款方式');
+  const maxCardPayment = cardPay ? cents(body.maxCardPayment, maxPrice) : undefined;
+  const accountKey = confirm ? await getAccount() : undefined;
+  return { confirm, cardPay, maxPrice, maxCardPayment, allowFullPrice: !cardPay || body.allowFullPrice === true, accountKey };
 }
 
 const scheduler = new Scheduler({
-  getApi: () => ({ api: client().api, config: loadConfig() }),
+  getApi: (observe, sample) => ({ ...client(observe, sample), config: loadConfig() }),
+  replayDir: path.join(DATA_DIR, 'replays'),
   onEvent: (line) => console.log(`[task] ${line}`),
 });
+
+function visibleTask({ accountKey, mobile, ...visible }: Task) {
+  return visible;
+}
 
 const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
   'GET /api/state': async () => {
@@ -173,7 +236,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     ]);
     return {
       stadium,
-      config,
+      config: { ...config, serverChanKey: undefined },
       credentials: credentials
         ? (() => {
             const refreshed = credentials.updatedAt ? Date.parse(credentials.updatedAt) : null;
@@ -241,42 +304,28 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
   },
 
   'POST /api/book': async (body) => {
+    if (body.confirm !== true) throw new Error('未确认建单');
     const config = loadConfig();
-    const { api } = client();
-    const date = String(body.date);
+    const date = bookingDate(body.date);
     const plan = planFromBody(body, config);
     const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
     if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
-
+    const { api, accountKey } = client();
+    const limits = await bookingOptions(body, config, accountKey);
     const records = await fetchMatrix(api, config, date);
+    checkExistingOrder(records, plan);
     const selection = pickSelection(records, plan);
     if (!selection) throw new Error('没凑够想要的场次');
-
-    const placed = await placeOrder(api, config, {
-      date,
-      cells: selection.plans.flatMap((p) => p.cells),
-      mobile,
-      ignoreDiscounts: Boolean(body.ignoreDiscounts),
-    });
-
-    appendOrderLog({
-      date,
-      orderId: placed.order.orderId,
-      status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
-      cardPay: placed.cardPay,
-      price: placed.order.price,
-      window: selection.window,
-      courts: selection.plans.map((p) => p.court),
-      reserveIds: placed.payload.reserveIds,
-      via: 'web',
-      account: await currentAccount(api),
-    });
+    const placed = await scheduler.bookNow({
+      date, plan, mobile, ...limits, releaseAt: Date.now(), releaseText: '立即预约',
+    }, selection, api, config, body.ignoreDiscounts === true);
 
     return {
       order: placed.order,
       cancelAt: placed.cancelAt,
       cancelAtText: formatMs(placed.cancelAt, config.release.tzOffset),
       cardPay: placed.cardPay,
+      paymentUnknown: Boolean(placed.persistenceError || placed.cardPay?.unknown),
       paymentNote: paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset)),
     };
   },
@@ -290,6 +339,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     if (order.status === 'UNPAID') {
       const ok = await api.closeOrder(id);
       if (!ok) throw new Error('取消失败');
+      scheduler.observeOrder({ orderId: id, status: 'CLOSED' });
       return { action: 'closed', message: `已取消未支付订单 ${id}，场次已释放` };
     }
     if (order.status !== 'PAID') throw new Error(`订单状态 ${order.status}，无法取消`);
@@ -324,7 +374,9 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const { api } = client();
     const id = url.searchParams.get('id') ?? '';
     if (!id) throw new Error('缺 orderId');
-    return api.orderById(id);
+    const result = await api.orderById(id);
+    scheduler.observeOrder(result.order);
+    return result;
   },
 
   'GET /api/orders': async () => ({ account: await accountOfCredentials(), orders: readOrderLog() }),
@@ -334,24 +386,24 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     return {
       now: Date.now(),
       tzOffset: config.release.tzOffset,
-      tasks: scheduler.view(),
+      tasks: scheduler.view().map(visibleTask),
     };
   },
 
   'POST /api/task': async (body) => {
     const config = loadConfig();
-    const date = String(body.date ?? '');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('日期格式不对');
+    const date = bookingDate(body.date);
+    if (body.mode !== undefined && !['watch', 'release'].includes(String(body.mode))) throw new Error('任务模式不正确');
     const plan = planFromBody(body, config);
     if (!plan.courts.length) throw new Error('场地列表为空');
     const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
     if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
-    const maxPrice = Math.round(Number(body.maxPrice ?? config.maxPrice / 100) * 100);
+    const limits = await bookingOptions(body, config, () => client().accountKey());
 
     // 捡漏：创建后立即低频轮询到截止时刻；daysBefore/at/fast 不适用
     if (body.mode === 'watch') {
       // 截止可以是 YYYY-MM-DDTHH:mm（可早于目标日期，如捡周六的场盯到周五晚），也兼容只给 HH:mm（目标日期当天）；
-      // 缺省 = 每个窗口各自停在自己的截止线（工作日：时段开场的全额退款线前 10 分钟；周六日：时段最后 1 小时的全额退款线）；有窗口已过这条线就全部盯到开场
+      // 缺省 = 每个窗口各自停在自己的截止线（工作日：时段开场的全额退款线前 10 分钟；周六日：时段最后 1 小时的全额退款线）；多窗口独立计算，已过线的窗口不再参与
       const starts = plan.windows.map(([start]) => epochOf(date, start, config.release.tzOffset));
       const untilText = body.until == null || body.until === '' ? null : String(body.until);
       let until: number;
@@ -361,7 +413,9 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
         const fromLastHour = isWeekend(date);
         const cutoffMs = watchCutoffBeforeStartMs(date);
         const lines = plan.windows.map(([, end], i) =>
-          defaultWatchUntil(watchAnchorMs(starts[i], epochOf(date, end, config.release.tzOffset), fromLastHour), cutoffMs, starts[i]),
+          plan.windows.length === 1
+            ? defaultWatchUntil(watchAnchorMs(starts[i], epochOf(date, end, config.release.tzOffset), fromLastHour), cutoffMs, starts[i])
+            : watchAnchorMs(starts[i], epochOf(date, end, config.release.tzOffset), fromLastHour) - cutoffMs,
         );
         const allBeforeLine = lines.every((line, i) => line < starts[i]);
         until = Math.max(...lines);
@@ -376,7 +430,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       } else {
         throw new Error('截止时间格式应为 YYYY-MM-DDTHH:mm');
       }
-      if (until <= Date.now()) throw new Error('截止时刻必须晚于当前时间');
+      if (!Number.isFinite(until) || until <= Date.now()) throw new Error('截止时刻必须晚于当前时间');
       const task = scheduler.create({
         mode: 'watch',
         until,
@@ -389,15 +443,16 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
         releaseText: cutoffBeforeStartMs
           ? `各时段捡到${cutoffFromLastHour ? '最后 1 小时的' : ''}全额退款线${cutoffBeforeStartMs > 24 * 3600_000 ? `前 ${Math.round((cutoffBeforeStartMs - 24 * 3600_000) / 60_000)} 分钟` : ''}（最晚 ${formatMs(until, config.release.tzOffset).slice(5, 16)}）`
           : `捡漏至 ${formatMs(until, config.release.tzOffset).slice(5, 16)}`,
-        confirm: Boolean(body.confirm),
-        maxPrice,
+        ...limits,
         intervalMs: bounded(body.intervalMs, 10_000, 3000, 60_000),
       });
-      return { task };
+      return { task: visibleTask(task) };
     }
 
     const daysBefore = Number(body.daysBefore ?? config.release.daysBefore);
     const at = String(body.at ?? config.release.time);
+    if (!Number.isSafeInteger(daysBefore) || daysBefore < 0 || daysBefore > 14 ||
+        !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(at)) throw new Error('开售时间无效');
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
     const task = scheduler.create({
@@ -406,18 +461,17 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       mobile,
       releaseAt,
       releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
-      confirm: Boolean(body.confirm),
-      fast: Boolean(body.fast),
-      maxPrice,
+      ...limits,
+      fast: body.fast === true,
       timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
       intervalMs: bounded(body.intervalMs, 300, 300, 5000),
     });
-    return { task };
+    return { task: visibleTask(task) };
   },
 
   'POST /api/task/cancel': async (body) => {
     const task = scheduler.cancel(String(body.id ?? ''));
-    return { task };
+    return { task: visibleTask(task) };
   },
 
   'POST /api/task/remove': async (body) => {
@@ -442,7 +496,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       },
     };
     saveConfig(next);
-    return { ok: true, config: next };
+    return { ok: true, config: { ...next, serverChanKey: undefined } };
   },
 };
 

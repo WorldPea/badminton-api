@@ -1,3 +1,4 @@
+import type { RequestObservation } from './requestObservation.ts';
 import { mtopPool, MTOP_ORIGIN, type Transport, defaultTransport } from './transport.ts';
 
 /**
@@ -70,14 +71,23 @@ export class ServerClock {
    * 顺序采样 n 次（第一个样本可能带握手，丢掉）；失败的样本跳过。
    * merge = 和上一次校时的样本合在一起取往返最短的：2026-12-11 复核只采 4 次就直接覆盖，把精校结果拉偏了 18ms。
    */
-  async calibrate(n: number, merge = false): Promise<ClockEstimate> {
+  async calibrate(n: number, merge = false, observe?: (event: RequestObservation & { sampleOffset?: number }) => void): Promise<ClockEstimate> {
     const fresh: ClockSample[] = [];
     for (let i = 0; i <= n; i++) {
+      const sent = Date.now();
+      const start = performance.now();
+      let sample: ClockSample | undefined;
       try {
-        const s = await sampleOnce(this.transport);
-        if (i > 0) fresh.push(s);
+        sample = await sampleOnce(this.transport);
+        if (i > 0) fresh.push(sample);
       } catch {
         /* 单次失败不影响 */
+      }
+      if (observe) {
+        try {
+          observe({ kind: 'request', api: 'mtop.common.gettimestamp', sent, received: Date.now(),
+            elapsedMs: performance.now() - start, sampleOffset: sample?.offset, code: sample ? 'SUCCESS' : 'NETWORK_ERROR' });
+        } catch { /* 监控不能改变校时结果 */ }
       }
     }
     const samples = merge ? [...this.samples, ...fresh] : fresh;

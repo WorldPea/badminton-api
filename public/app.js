@@ -22,6 +22,8 @@ const $ = (id) => document.getElementById(id);
 /** 不考虑的场地（A1、B1 不选，A8–A10 场地质量差，V1–V3 价格高）：场次矩阵和选场下拉里默认折叠 */
 const FOLDED_COURTS = new Set(['A1', 'B1', 'A8', 'A9', 'A10', 'V1', 'V2', 'V3']);
 const FOLDED_REASON = 'A1、B1 不选，A8–A10 质量差，V1–V3 价格高';
+const WEEKEND_WINDOWS = [['14:00', '16:00'], ['10:00', '12:00'], ['12:00', '14:00'], ['16:00', '18:00']];
+const WEEKEND_COURTS = ['B7', 'B6', 'B5', 'B4', 'B3', 'B2', 'A7', 'A6', 'A5', 'A4', 'A3', 'A2'];
 
 function toast(message) {
   const el = $('toast');
@@ -52,7 +54,7 @@ function money(cents) {
 
 function weekday(dateStr) {
   return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][
-    new Date(`${dateStr}T00:00:00+08:00`).getDay()
+    new Date(`${dateStr}T00:00:00Z`).getUTCDay()
   ];
 }
 
@@ -214,17 +216,44 @@ function renderMatrix(data) {
 
 /** 切换订场模式：立即抢场 / 定时抢场 / 捡漏 */
 function setBookMode(mode) {
+  if (mode !== state.mode) {
+    $('card-pay').checked = false;
+    $('weekend-plan').checked = false;
+    $('task-confirm').checked = false;
+    $('watch-confirm').checked = false;
+    state.watchUntilManual = false;
+  }
   state.mode = mode === 'schedule' || mode === 'watch' ? mode : 'now';
   $('book-panel').dataset.mode = state.mode;
   document.querySelectorAll('[data-mode-set]').forEach((btn) => {
     btn.setAttribute('aria-selected', String(btn.dataset.modeSet === state.mode));
   });
-  setCourtPopover(false);
-  if (state.mode === 'watch') {
-    syncWatchUntil();
-    updateWatchPreview();
-  }
+  syncWeekendPlan();
+  syncPayment();
   if (state.tasks) renderTasks({ tasks: state.tasks });
+}
+
+function syncWeekendPlan() {
+  const active = $('weekend-plan').checked;
+  $('book-panel').dataset.weekend = String(active);
+  $('weekend-summary').hidden = !active;
+  $('save-defaults').disabled = active;
+  setCourtPopover(false);
+  syncWatchUntil();
+  updateWatchPreview();
+}
+
+function syncPayment() {
+  const card = $('card-pay');
+  const book = state.mode === 'now' || $(state.mode === 'watch' ? 'watch-confirm' : 'task-confirm').checked;
+  card.disabled = !book || state.config?.cardPay !== true;
+  if (card.disabled) card.checked = false;
+  $('card-options').hidden = !card.checked;
+  if (!card.checked) $('allow-full-price').checked = false;
+  $('book').textContent = card.checked ? '下单并扣储值卡' : '下单（待付款）';
+  $('payment-hint').textContent = !book ? '只探路，不建单也不付款。勾选自动建单后可选支付方式。'
+    : card.checked ? '仅在卡价不超过扣款上限时自动支付。未允许原价建单时，缺少合格卡价就不订。'
+    : (card.disabled ? '配置未开启储值卡。' : '') + '按原价建待付款单，需在小程序付款。';
 }
 
 /** 分段按钮：每个窗口要几块场 */
@@ -393,11 +422,14 @@ function renderCourtPicker() {
 
 /** 点击矩阵可订格，快速把该时段与场地置顶填入右侧「订场」表单 */
 function pickCellIntoForm(court, cell) {
+  if ($('weekend-plan').checked) return toast('请先取消周末四时段，再选择单个场次');
   const fromEl = $('from');
   const toEl = $('to');
   if ([...fromEl.options].some((o) => o.value === cell.startTime)) fromEl.value = cell.startTime;
   if ([...toEl.options].some((o) => o.value === cell.endTime)) toEl.value = cell.endTime;
   setSelectedCourts([court, ...state.selectedCourts.filter((c) => c !== court)]);
+  syncWatchUntil();
+  updateWatchPreview();
   toast(`已填入：${court} ${cell.startTime}-${cell.endTime}`);
 }
 
@@ -409,6 +441,31 @@ function formPayload() {
     courtsNeeded: state.courtsNeeded,
     mobile: $('mobile').value.trim(),
   };
+}
+
+function confirmBooking(payload, action) {
+  const validAmount = (n) => Number.isFinite(n) && n > 0 && Math.round(n * 100) / 100 === n;
+  if (!validAmount(payload.maxPrice) || !(payload.maxPrice <= state.config?.maxPrice / 100)) {
+    toast(`原价上限必须大于 0，最多两位小数，且不超过配置的 ${money(state.config?.maxPrice)}`);
+    return false;
+  }
+  payload.cardPay = payload.confirm && $('card-pay').checked;
+  payload.allowFullPrice = !payload.cardPay || $('allow-full-price').checked;
+  if (!payload.confirm) return true;
+  if (payload.cardPay) {
+    payload.maxCardPayment = Number($('card-max').value);
+    if (!state.config.cardPay || !validAmount(payload.maxCardPayment) || payload.maxCardPayment > payload.maxPrice) {
+      toast('请检查储值卡授权。扣款上限必须大于 0，最多两位小数，且不超过原价上限');
+      return false;
+    }
+  }
+  const slots = (payload.windows ?? [payload.window]).map((w) => w.join('–')).join(' › ');
+  const payment = payload.cardPay
+    ? `允许自动扣储值卡，最高 ¥${payload.maxCardPayment}。无合格卡价时${payload.allowFullPrice ? '按原价建待付款单' : '不建单'}。`
+    : '按原价建待付款单，需到小程序支付。';
+  return confirm(`${action} · ${payload.date} ${weekday(payload.date)} · ${payload.courtsNeeded} 块场\n` +
+    `${payload.zoneFirst ? '先 B 区再 A 区，区内按时段选场，订到一块即停。\n' : ''}${slots}\n` +
+    `${payload.courts.join(' › ')}\n原价上限 ¥${payload.maxPrice}。\n${payment}`);
 }
 
 /** 保存当前常用参数为默认配置（写入 data/config.json） */
@@ -464,32 +521,44 @@ async function onPreview() {
 }
 
 async function onBook() {
-  const payload = formPayload();
+  if ($('book').disabled) return;
+  const payload = { ...formPayload(), confirm: true, maxPrice: Number($('book-max').value) };
+  if (!payload.date) return toast('先选目标日期');
   if (!payload.courts.length) return toast('请至少选 1 块场地');
   if (!/^1[3-9]\d{9}$/.test(payload.mobile)) return toast('手机号看起来不对');
-  if (!confirm(`按 ${payload.date.slice(5)} ${weekday(payload.date)} ${payload.window.join('-')} 建单？\n建好是未支付状态，15 分钟内不付会自动取消。`)) return;
+  if (!confirmBooking(payload, '立即建单')) return;
 
+  $('book').disabled = true;
+  $('preview').disabled = true;
   const box = $('result');
   box.className = 'result';
   box.textContent = '下单中…';
   try {
     const data = await api('/api/book', { method: 'POST', body: JSON.stringify(payload) });
     const order = data.order;
-    box.className = 'result ok';
+    const paid = data.cardPay?.paid || order.status === 'PAID';
+    const unknown = !paid && (data.paymentUnknown || data.persistenceError || data.cardPay?.unknown || order.status !== 'UNPAID');
+    const status = paid ? '已支付' : unknown ? '支付结果未知' : '待支付';
+    box.className = unknown ? 'result err' : 'result ok';
     box.innerHTML = `<div class="order-card">
-        <div>建单成功：<code>${order.orderId}</code></div>
-        <div>${money(order.price)}｜${orderStatus(order.status).text}｜子订单 ${order.subOrders.length} 张</div>
-        ${data.cardPay?.paid
-          ? `<div>${data.paymentNote}</div>`
-          : `${data.cardPay ? `<div>储值卡支付失败：${data.cardPay.error}</div>` : ''}<div>请在 <b id="deadline">${data.cancelAtText}</b> 前到小程序支付（<span id="left"></span>）</div>`}
+        <div>建单成功：<code>${esc(order.orderId)}</code></div>
+        <div>${money(data.cardPay?.paid ? data.cardPay.payment : order.price)}｜${status}｜子订单 ${order.subOrders?.length ?? 0} 张</div>
+        ${paid ? (data.cardPay?.paid ? esc(data.paymentNote) : '')
+          : unknown ? '<div>请先到小程序核对原订单，切勿重复建单或付款。</div>'
+          : `${data.cardPay ? `<div>储值卡支付失败：${esc(data.cardPay.error)}</div>` : ''}<div>请在 <b id="deadline">${esc(data.cancelAtText)}</b> 前到小程序支付（<span id="left"></span>）</div>`}
       </div>
-      <div style="margin-top:10px"><button class="small danger" id="cancel-order">取消这张单</button></div>`;
-    if (!data.cardPay?.paid) startCountdown(data.cancelAt);
-    $('cancel-order').onclick = () => refundOrder(order.orderId);
+      ${unknown ? '' : `<div style="margin-top:10px"><button class="small danger" id="cancel-order">${paid ? '查看退款金额' : '取消这张单'}</button></div>`}`;
+    if (!paid && !unknown) startCountdown(data.cancelAt);
+    if (!unknown) $('cancel-order').onclick = () => refundOrder(order.orderId);
     loadOrders();
   } catch (error) {
     box.className = 'result err';
-    box.textContent = error.message;
+    box.textContent = error.status ? error.message : '未收到有效建单结果，请先到小程序核对订单，切勿重复提交。';
+  } finally {
+    $('book').disabled = false;
+    $('preview').disabled = false;
+    $('card-pay').checked = false;
+    syncPayment();
   }
 }
 
@@ -512,7 +581,7 @@ const ORDER_STATUS = {
   CLOSED: { text: '已关闭', tone: 'muted' },
 };
 const REFUND_STATUS = { PROCESSING: '退款中', FULLY: '全额' };
-const ORDER_VIA = { web: '网页', scheduler: '定时任务', watch: '捡漏任务', cli: '命令行' };
+const ORDER_VIA = { web: '网页', scheduler: '定时任务', snipe: '定时任务', watch: '捡漏任务', cli: '命令行' };
 
 function orderStatus(code) {
   return ORDER_STATUS[code] ?? { text: code || '未知', tone: 'muted' };
@@ -559,7 +628,7 @@ function shortTime(ms) {
 /** 查单结果里值得一说的：实付、退款、支付截止 */
 function orderDetail(o) {
   const parts = [];
-  if (o.payment) parts.push(`实付 ${money(o.payment)}`);
+  if (o.status === 'PAID' && o.payment) parts.push(`实付 ${money(o.payment)}`);
   if (o.refund || (o.refundStatus && o.refundStatus !== 'NONE')) {
     const refundText = REFUND_STATUS[o.refundStatus] ?? o.refundStatus;
     parts.push(`退款 ${money(o.refund)}${refundText ? `（${refundText}）` : ''}`);
@@ -584,33 +653,48 @@ async function queryOrder(orderId) {
   }
 }
 
-async function addTask() {
+async function addTask(watch) {
+  const button = $(watch ? 'watch-add' : 'task-add');
+  if (button.disabled) return;
+  const weekend = $('weekend-plan').checked;
+  const date = $('task-date').value;
+  if (!date) return toast('先选目标日期');
+  if (weekend && !isWeekendDate(date)) return toast('四时段预约仅限周六、周日');
   const payload = {
-    date: $('task-date').value,
-    window: [$('from').value, $('to').value],
-    courts: [...state.selectedCourts],
-    courtsNeeded: state.courtsNeeded,
+    date,
+    ...(weekend
+      ? { windows: WEEKEND_WINDOWS, courts: WEEKEND_COURTS, courtsNeeded: 1, zoneFirst: true }
+      : { window: [$('from').value, $('to').value], courts: state.selectedCourts, courtsNeeded: state.courtsNeeded }),
     mobile: $('mobile').value.trim(),
-    daysBefore: Number($('task-days').value),
-    at: `${$('task-at').value}:00`,
-    confirm: $('task-confirm').checked,
-    fast: $('task-fast').checked,
-    maxPrice: Number($('task-max').value),
+    confirm: $(watch ? 'watch-confirm' : 'task-confirm').checked,
+    maxPrice: Number($(watch ? 'watch-max' : 'task-max').value),
   };
-  if (!payload.date) return toast('先选目标日期');
   if (!payload.courts.length) return toast('请至少选 1 块场地');
+  if (watch) {
+    payload.mode = 'watch';
+    payload.intervalMs = Math.round(Number($('watch-interval').value) * 1000);
+    if (state.watchUntilManual) {
+      payload.until = $('watch-until').value;
+      if (!(Date.parse(`${payload.until}:00+08:00`) > Date.now())) return toast('截止时刻必须晚于当前时间');
+    }
+  } else {
+    payload.daysBefore = Number($('task-days').value);
+    payload.at = `${$('task-at').value}:00`;
+    payload.fast = $('task-fast').checked;
+  }
+  if (!confirmBooking(payload, watch ? '捡漏自动建单' : '定时自动建单')) return;
+  button.disabled = true;
   try {
     const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
-    toast(
-      data.task.confirm
-        ? data.task.fast
-          ? '任务已挂上，到点极速建单'
-          : '任务已挂上，到点自动建单'
-        : '任务已挂上，只探路',
-    );
+    const action = !data.task.confirm ? '只探路' : data.task.cardPay ? '已授权自动扣卡' : '建单后需手动付款';
+    toast(`${watch ? '捡漏' : '定时'}任务已挂上，${action}`);
+    $(watch ? 'watch-confirm' : 'task-confirm').checked = false;
+    syncPayment();
     await loadTasks();
   } catch (error) {
     toast(error.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -623,7 +707,7 @@ const toLocalInput = (ms) => new Date(ms + 8 * HOUR_MS).toISOString().slice(0, 1
 const watchEndMs = () => Date.parse(`${$('task-date').value}T${$('to').value}:00+08:00`);
 
 function isWeekendDate(dateStr) {
-  const day = new Date(`${dateStr}T00:00:00+08:00`).getDay();
+  const day = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
   return day === 0 || day === 6;
 }
 
@@ -645,6 +729,10 @@ function watchAnchorMs() {
 
 function syncWatchUntil() {
   if (state.watchUntilManual) return;
+  if ($('weekend-plan').checked) {
+    $('watch-until').value = '';
+    return;
+  }
   const start = watchStartMs();
   if (!Number.isFinite(start)) return;
   const line = watchAnchorMs() - 24 * HOUR_MS - refundBufferMs($('task-date').value);
@@ -665,6 +753,16 @@ function updateWatchPreview() {
   const untilMs = Date.parse(`${until}:00+08:00`);
   const interval = Math.max(3, Number($('watch-interval').value) || 10);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
+  if ($('weekend-plan').checked) {
+    const invalid = !isWeekendDate(dateStr);
+    el.classList.toggle('warn', invalid || state.watchUntilManual);
+    el.textContent = invalid ? `${prefix} · 四时段预约仅限周六、周日`
+      : `${prefix} · ` + (state.watchUntilManual
+        ? `所有时段统一截止于 ${until.replace('T', ' ')}，最晚不超过各自开场`
+        : '截止留空时按各时段分别停在前一天 15:00、11:00、13:00、17:00，已过线的时段跳过') +
+        '。第一小时可能无法全额退款。';
+    return;
+  }
   if (!Number.isFinite(untilMs)) {
     el.classList.add('warn');
     el.textContent = `${prefix} · 先填截止时间`;
@@ -693,34 +791,6 @@ function updateWatchPreview() {
               : '｜周末不留缓冲，捡到全额退款线为止');
 }
 
-async function addWatchTask() {
-  const date = $('task-date').value;
-  const until = $('watch-until').value;
-  const payload = {
-    mode: 'watch',
-    date,
-    window: [$('from').value, $('to').value],
-    courts: [...state.selectedCourts],
-    courtsNeeded: state.courtsNeeded,
-    mobile: $('mobile').value.trim(),
-    until,
-    intervalMs: Math.round(Number($('watch-interval').value) * 1000),
-    confirm: $('watch-confirm').checked,
-    maxPrice: Number($('watch-max').value),
-  };
-  if (!payload.date) return toast('先选目标日期');
-  if (!payload.courts.length) return toast('请至少选 1 块场地');
-  if (!until) return toast('先填截止时间');
-  if (Date.parse(`${until}:00+08:00`) <= Date.now()) return toast('截止时间必须晚于当前时间');
-  try {
-    const data = await api('/api/task', { method: 'POST', body: JSON.stringify(payload) });
-    toast(data.task.confirm ? '捡漏任务已挂上，命中自动建单' : '捡漏任务已挂上，只探路');
-    await loadTasks();
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
 /** 把实时查到的状态写回订单行，并同步该行操作按钮状态 */
 function showLiveStatus(o, fetchedAt = Date.now()) {
   state.orderLive.set(o.orderId, { order: o, fetchedAt });
@@ -747,7 +817,8 @@ function showFallbackStatus(o, reason) {
   const el = document.querySelector(`[data-status="${o.orderId}"]`);
   if (!el) return;
   const note = reason ? `<span class="o-detail"><span class="o-detail-item">${reason}</span></span>` : '';
-  el.innerHTML = `<span class="chip stale">建单时：${orderStatus(o.status).text}</span>${note}`;
+  const status = o.cardPay?.unknown ? '支付结果未知，请核对原单' : `建单时：${orderStatus(o.status).text}`;
+  el.innerHTML = `<span class="chip stale">${esc(status)}</span>${note}`;
 }
 
 /** 退款：先查实时状态和可退金额，确认后才提交；未支付的单改为取消 */
@@ -1013,8 +1084,9 @@ async function refreshAll() {
 
       $('task-days').value = header.config.release.daysBefore;
       $('task-at').value = header.config.release.time.slice(0, 5);
-      $('task-max').value = (header.config.maxPrice / 100).toFixed(0);
-      $('watch-max').value = (header.config.maxPrice / 100).toFixed(0);
+      for (const id of ['book-max', 'task-max', 'watch-max']) {
+        $(id).value = $(id).max = String(header.config.maxPrice / 100);
+      }
       syncWatchUntil();
       if (!$('task-date').value) {
         $('task-date').value =
@@ -1028,6 +1100,7 @@ async function refreshAll() {
     updateTaskReleasePreview();
     syncWatchUntil();
     updateWatchPreview();
+    syncPayment();
 
     renderHeader();
     renderDates();
@@ -1054,7 +1127,16 @@ $('from').addEventListener('change', () => {
   syncWatchUntil();
   updateWatchPreview();
 });
-$('to').addEventListener('change', () => syncWindowBounds('to'));
+$('to').addEventListener('change', () => {
+  syncWindowBounds('to');
+  syncWatchUntil();
+  updateWatchPreview();
+});
+$('weekend-plan').onchange = () => {
+  state.watchUntilManual = false;
+  syncWeekendPlan();
+};
+for (const id of ['task-confirm', 'watch-confirm', 'card-pay']) $(id).onchange = syncPayment;
 document.querySelectorAll('[data-mode-set]').forEach((btn) => {
   btn.onclick = () => setBookMode(btn.dataset.modeSet);
 });
@@ -1092,12 +1174,16 @@ $('save-defaults').onclick = saveDefaults;
 $('tasks-clear-done').onclick = clearFinishedTasks;
 $('preview').onclick = onPreview;
 $('book').onclick = onBook;
-$('task-add').onclick = addTask;
-$('watch-add').onclick = addWatchTask;
+$('task-add').onclick = () => addTask(false);
+$('watch-add').onclick = () => addTask(true);
 $('watch-until').addEventListener('input', () => {
-  state.watchUntilManual = true;
+  state.watchUntilManual = Boolean($('watch-until').value);
   updateWatchPreview();
 });
+$('watch-until').onchange = () => {
+  syncWatchUntil();
+  updateWatchPreview();
+};
 $('watch-interval').addEventListener('input', updateWatchPreview);
 $('task-date').addEventListener('input', () => {
   state.taskDateManual = true;

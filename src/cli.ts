@@ -58,6 +58,7 @@ book 的可选项
   --interval 300         轮询间隔（毫秒）
   --mobile 13800138000   本次下单用的预留手机号（覆盖 data/config.json）
   --max-price 500        金额上限（元）
+  --card-max 220         显式授权自动扣卡的上限（元），无合格卡价则不下单
   --confirm              真的建单；不加就是 dry-run，只探路不下单
 `;
 
@@ -329,14 +330,27 @@ async function cmdBook(args: Args): Promise<void> {
   const { api, config, client } = clientOrFail(!!args.flags.get('verbose'));
   const plan = planFromArgs(config, args);
   const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), config.release.daysBefore);
-  const confirm = Boolean(args.flags.get('confirm'));
-  const fast = Boolean(args.flags.get('fast'));
-  const now = Boolean(args.flags.get('now'));
+  for (const name of ['confirm', 'fast', 'now', 'ignore-discounts']) {
+    if (args.flags.has(name) && args.flags.get(name) !== true) fail(`--${name} 不接受参数，不启用时请省略`);
+  }
+  const confirm = args.flags.get('confirm') === true;
+  const fast = args.flags.get('fast') === true;
+  const now = args.flags.get('now') === true;
   const daysBefore = flagNumber(args, 'days-before', config.release.daysBefore);
   const at = flagString(args, 'at') ?? config.release.time;
   const interval = flagNumber(args, 'interval', config.pollIntervalMs);
   const timeoutMs = flagNumber(args, 'timeout', now ? 0 : 120) * 1000;
-  const maxPrice = Math.round(flagNumber(args, 'max-price', config.maxPrice / 100) * 100);
+  const amount = (name: string, limit: number) => {
+    if (!args.flags.has(name)) return limit;
+    const yuan = Number(flagString(args, name));
+    const value = Math.round(yuan * 100);
+    if (!Number.isSafeInteger(value) || value <= 0 || value / 100 !== yuan || value > limit) fail(`--${name} 金额无效或超限`);
+    return value;
+  };
+  const maxPrice = amount('max-price', config.maxPrice);
+  const cardPay = args.flags.has('card-max');
+  const maxCardPayment = amount('card-max', maxPrice);
+  if (cardPay && (!confirm || config.cardPay !== true)) fail('请核对自动扣卡配置和建单授权');
 
   const mobile = flagString(args, 'mobile') ?? config.contactMobile;
   if (mobile && !isMobile(mobile)) fail(`手机号格式不对：${maskMobile(mobile)}（要 11 位大陆手机号）`);
@@ -369,12 +383,15 @@ async function cmdBook(args: Args): Promise<void> {
 
   const startedAt = Date.now();
   const result = await guard(() =>
-    grab(api, config, {
+    grab(api, { ...config, cardPay }, {
       date,
       plan,
       deadline: (now ? Date.now() : Math.max(releaseAt, Date.now())) + Math.max(timeoutMs, 0),
       intervalMs: interval,
       maxPrice,
+      maxCardPayment,
+      allowFullPrice: cardPay ? false : undefined,
+      singleAttempt: timeoutMs === 0,
       confirm,
       fast,
       burstUntil: fast ? releaseAt + BURST_WINDOW_MS : undefined,

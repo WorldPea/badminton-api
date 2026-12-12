@@ -74,13 +74,19 @@
           </div>
 
           <div class="form">
-            <label>窗口
+            <div class="field field-full task-only">
+              <label class="check"><input type="checkbox" id="weekend-plan" /> 周末四时段 · 只订一块连续两小时</label>
+              <span class="hint" id="weekend-summary" hidden>
+                先 B 区，再 A 区。每区按 14–16 › 10–12 › 12–14 › 16–18 选择，每个时段按 7 › 6 › 5 › 4 › 3 › 2 选场。
+              </span>
+            </div>
+            <label class="custom-plan">窗口
               <span class="pair">
                 <select id="from"></select>
                 <select id="to"></select>
               </span>
             </label>
-            <label>每个窗口要几块场
+            <label class="custom-plan">每个窗口要几块场
               <span class="seg" id="needed-seg" role="group" aria-label="每个窗口要几块场">
                 <button type="button" data-needed="1" aria-pressed="false">1</button>
                 <button type="button" data-needed="2" aria-pressed="true">2</button>
@@ -89,7 +95,7 @@
               </span>
             </label>
 
-            <div class="field field-full">
+            <div class="field field-full custom-plan">
               <span class="field-label">场地优先级 <span class="hint">按顺位选取，点击展开可按序点选或拖拽调序</span></span>
               <div class="court-picker" id="court-picker">
                 <div class="court-trigger" id="court-trigger" tabindex="0" role="button" aria-expanded="false" aria-haspopup="listbox">
@@ -120,9 +126,12 @@
               <input id="mobile" type="tel" placeholder="13800138000" />
             </label>
 
+            <label class="now-only field-full">原价上限（元）
+              <input id="book-max" type="number" min="0.01" step="0.01" value="500" />
+            </label>
             <div class="form-3 field-full schedule-only">
-              <label>金额上限（元）
-                <input id="task-max" type="number" min="0" value="500" />
+              <label>原价上限（元）
+                <input id="task-max" type="number" min="0.01" step="0.01" value="500" />
               </label>
               <div class="field">
                 <span class="field-label">提前天数
@@ -139,8 +148,8 @@
             </div>
 
             <div class="form-3 field-full watch-only">
-              <label>金额上限（元）
-                <input id="watch-max" type="number" min="0" value="500" />
+              <label>原价上限（元）
+                <input id="watch-max" type="number" min="0.01" step="0.01" value="500" />
               </label>
               <label>截止时间
                 <input id="watch-until" type="datetime-local" />
@@ -149,12 +158,22 @@
                 <input id="watch-interval" type="number" min="3" max="60" value="10" />
               </label>
             </div>
+            <div class="field field-full">
+              <label class="check"><input id="card-pay" type="checkbox" disabled /> 允许本次建单后自动扣储值卡</label>
+              <span class="hint" id="payment-hint"></span>
+              <div id="card-options" hidden>
+                <label>储值卡最高扣款（元）
+                  <input id="card-max" type="number" min="0.01" step="0.01" value="220" />
+                </label>
+                <label class="check"><input id="allow-full-price" type="checkbox" /> 无合格卡价时允许按原价建待付款单</label>
+              </div>
+            </div>
           </div>
 
           <div class="now-only">
             <div class="actions">
               <button type="button" id="preview" class="primary">试算</button>
-              <button type="button" id="book" class="danger">下单（建未支付单）</button>
+              <button type="button" id="book" class="danger">下单（待付款）</button>
               <span class="hint now-tip">试算只读，下单才会建单</span>
             </div>
             <div id="result" class="result"></div>

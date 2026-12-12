@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { Api, MatrixCourt } from './api.ts';
 import type { AppConfig } from './config.ts';
-import { LoginExpiredError } from './mtop.ts';
+import { LoginExpiredError, MtopError } from './mtop.ts';
 import { Scheduler, type Task, type TaskInput } from './scheduler.ts';
 
 const config: AppConfig = {
@@ -94,7 +94,7 @@ test('取消或移除后，到点也不跑', async () => {
   const { seen, getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }) });
   const scheduler = new Scheduler({ watchSlowIntervalMs: 0, getApi, notify, tasksPath: tasksFile() });
   const cancelled = scheduler.create(input({ confirm: true }));
-  const removed = scheduler.create(input({ confirm: true }));
+  const removed = scheduler.create(input({ confirm: true, date: '2026-12-11' }));
   scheduler.cancel(cancelled.id);
   scheduler.remove(removed.id);
 
@@ -388,4 +388,223 @@ test('老格式任务（无 mode）仍按定时抢场处理', async () => {
   assert.equal(task.mode, undefined);
   await until(() => task.status === 'success');
   assert.match(task.message ?? '', /只探路/);
+});
+
+test('同日自动任务防重，只探路仍可建立，取消后可重新挂', () => {
+  const { getApi, notify } = fakeDeps();
+  const s = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const first = s.create(input({ confirm: true }));
+  try {
+    assert.throws(() => s.create(input({ confirm: true, mode: 'watch', until: Date.now() + 5000 })), /已有/);
+    const preview = s.create(input());
+    s.remove(preview.id);
+    s.cancel(first.id);
+    const next = s.create(input({ confirm: true }));
+    s.cancel(next.id);
+  } finally {
+    for (const t of s.list()) if (t.status === 'waiting' || t.status === 'running') s.cancel(t.id);
+  }
+});
+
+test('任务文件损坏禁止当空任务覆盖', () => {
+  const file = tasksFile();
+  fs.writeFileSync(file, '[{');
+  const { getApi, notify } = fakeDeps();
+  assert.throws(() => new Scheduler({ getApi, notify, tasksPath: file }));
+  assert.equal(fs.readFileSync(file, 'utf8'), '[{');
+});
+
+test('已有订单号的在途任务重启只核对原单，禁止同日另建', () => {
+  const file = tasksFile();
+  fs.writeFileSync(file, JSON.stringify([{ ...input({ confirm: true }), id: 'pending',
+    createdAt: Date.now(), status: 'running', attempts: 1, logs: [], orderId: 'pending-order',
+    creatingAt: Date.now() }]));
+  const { getApi, notify, seen } = fakeDeps();
+  const s = new Scheduler({ getApi, notify, tasksPath: file });
+  assert.equal(s.list()[0].status, 'success');
+  assert.equal(s.list()[0].paymentUnknown, true);
+  assert.throws(() => s.create(input({ confirm: true })), /已有/);
+  assert.equal(seen.getApi, 0);
+});
+
+test('自动任务换账号后不允许下单', async () => {
+  const { getApi, notify, seen } = fakeDeps({ matrixPrice: () => ({ records }) });
+  const s = new Scheduler({ getApi: () => ({ ...getApi(), accountKey: async () => 'second' }), notify, tasksPath: tasksFile() });
+  const t = s.create(input({ releaseAt: Date.now(), confirm: true, fast: true, accountKey: 'first' }));
+  await until(() => t.status === 'failed');
+  assert.match(t.message ?? '', /账号/);
+  assert.equal(seen.calls.includes('createOrder'), false);
+});
+
+test('复核校时期间取消，不得复活任务或建单', async (ctx) => {
+  const start = Date.now();
+  const releaseAt = start + 180_000;
+  const { seen, getApi, notify } = fakeDeps({
+    matrixPrice: () => ({ records }), stadiumDetail: () => ({}),
+    createOrder: () => { throw new Error('unexpected order'); },
+  });
+  const pause = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const clock = {
+    rtt: 12,
+    now: () => releaseAt,
+    waitUntil: async (_at: number, alive?: () => boolean) => alive?.() ?? true,
+    calibrate: async (n: number) => {
+      if (n === 4) { reached.resolve(); await pause.promise; }
+      return { offset: 0, rtt: 12, samples: n };
+    },
+  };
+  const s = new Scheduler({ getApi, notify, tasksPath: tasksFile(), clock, keepWarm: () => {} });
+  ctx.mock.method(s as any, 'sleepUntil', async () => true);
+  const t = s.create(input({ releaseAt, confirm: true, fast: true }));
+  await reached.promise;
+  s.cancel(t.id);
+  pause.resolve();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(t.status, 'cancelled');
+  assert.equal(seen.calls.includes('createOrder'), false);
+});
+
+test('准点任务原价超限不得发单', async (ctx) => {
+  const releaseAt = Date.now() + 180_000;
+  const { seen, getApi, notify } = fakeDeps({
+    matrixPrice: () => ({ records }), stadiumDetail: () => ({}),
+    createOrder: () => { throw new Error('unexpected order'); },
+  });
+  const clock = {
+    rtt: 12, now: () => releaseAt, waitUntil: async () => true,
+    calibrate: async (n: number) => ({ offset: 0, rtt: 12, samples: n }),
+  };
+  const s = new Scheduler({ getApi, notify, tasksPath: tasksFile(), clock, keepWarm: () => {} });
+  ctx.mock.method(s as any, 'sleepUntil', async () => true);
+  const t = s.create(input({ releaseAt, confirm: true, fast: true, maxPrice: 5000 }));
+  await until(() => t.status === 'failed');
+  assert.equal(seen.calls.includes('createOrder'), false);
+  assert.match(t.message ?? '', /上限/);
+});
+
+test('旧自动任务没有账号信息时重启不得代新账号建单', async () => {
+  const file = tasksFile();
+  const { getApi, notify, seen } = fakeDeps({ matrixPrice: () => ({ records }) });
+  fs.writeFileSync(file, JSON.stringify([{ ...input({ releaseAt: Date.now(), confirm: true, fast: true }),
+    id: 'legacy-auto', createdAt: Date.now(), status: 'running', attempts: 0, logs: [] }]));
+  const s = new Scheduler({ getApi, notify, tasksPath: file });
+  await until(() => s.list()[0].status === 'failed');
+  assert.match(s.list()[0].message ?? '', /账号/);
+  assert.equal(seen.calls.includes('createOrder'), false);
+});
+
+test('捡漏查询账号时登录失效走暂停恢复，不直接结束', async () => {
+  let valid = false;
+  const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records }), stadiumDetail: () => ({}) });
+  const s = new Scheduler({ getApi: () => ({ ...getApi(), accountKey: async () => {
+    if (!valid) throw new LoginExpiredError('test', ['FAIL_BIZ_SESSION_EXPIRED']);
+    return 'same';
+  } }), notify, tasksPath: tasksFile(), loginRetryMs: 20 });
+  const task = s.create(watchInput({ accountKey: 'same' }));
+  await until(() => task.loginPaused || task.status === 'failed');
+  assert.equal(task.loginPaused, true);
+  valid = true;
+  await until(() => task.status === 'success');
+});
+
+test('删除面板记录不会解除已成交的同日保护，确认已关闭后可重订', () => {
+  const file = tasksFile();
+  const { getApi, notify } = fakeDeps();
+  const req = input({ date: '2099-12-19', confirm: true, accountKey: 'first' });
+  fs.writeFileSync(file, JSON.stringify([{ ...req, id: 'done', createdAt: Date.now(), status: 'success',
+    attempts: 1, logs: [], orderId: 'existing', creatingAt: Date.now() }]));
+  const s = new Scheduler({ getApi, notify, tasksPath: file });
+  s.remove('done');
+  assert.equal(s.view().length, 0);
+  assert.throws(() => s.create(req), /已有/);
+  const recovered = new Scheduler({ getApi, notify, tasksPath: file });
+  assert.throws(() => recovered.create(req), /已有/);
+  recovered.observeOrder({ orderId: 'existing', status: 'CLOSED' } as any);
+  const next = recovered.create(req);
+  recovered.cancel(next.id);
+});
+
+test('周六预约从整页备单到支付，超卡价只产生待付单，未知结果停止', async ctx => {
+  for (const scenario of ['首选卡价', '超卡价', '两次无货后重查', '建单未知', '支付未知'] as const) {
+    await ctx.test(scenario, async t => {
+      const releaseAt = Date.now() + 180_000;
+      const file = tasksFile();
+      const saved = (): Task => JSON.parse(fs.readFileSync(file, 'utf8'))[0];
+      const clock = { rtt: 12, now: () => releaseAt, waitUntil: async () => true,
+        calibrate: async (n: number) => ({ offset: 0, rtt: 12, samples: n }) };
+      const names = ['A1','A2','A3','A4','A5','A6','A7','A8','A9','A10','B1','B2','B3','B4','B5','B6','B7','V1','V2','V3'];
+      const plan: TaskInput['plan'] = { zoneFirst: true, courtsNeeded: 1,
+        windows: [['14:00','16:00'],['10:00','12:00'],['12:00','14:00'],['16:00','18:00']],
+        courts: ['B7','B6','B5','B4','B3','B2','A7','A6','A5','A4','A3','A2'] };
+      const submitted: [string, number][] = [];
+      const pages: string[] = [];
+      const stored: Record<string, unknown>[] = [];
+      let paid = 0;
+      let orderSavedBeforePay = false;
+      let durableBeforeSubmit = true;
+      const api = {
+        stadiumDetail: async () => ({}),
+        myInfo: async () => ({}),
+        matrixPrice: async ({pageNo, pageSize}: {pageNo?: number;pageSize?:number}) => {
+          const first = pageNo == null;
+          pages.push(first ? 'full' : pageNo + '/' + pageSize);
+          const rows = names.map(name => ({ name, capacity: 6, rowList: Array.from({ length: 8 }, (_, j) => {
+            const hour = 10 + j;
+            const stocked = first ? hour === 12 || hour === 13 || name === 'B3' || (name[0] === 'B' && hour < 12)
+              : hour === 12 || hour === 13;
+            return { ...records[0].rowList[0], startTime: hour + ':00', endTime: (hour + 1) + ':00',
+              inSell: first ? 'NO_AVALIABLE_FOR_SALE' : 'AVALIABLE_FOR_SALE',
+              inventory: Number(stocked), reserveId: name + '-' + hour, price: 12500, originPrice: 12500 };
+          }) }));
+          return { records: first ? rows : rows.slice(pageNo * pageSize!, (pageNo + 1) * pageSize!) };
+        },
+        optimumDiscount: async () => ({ originPrice: 25000, discountedPrice: scenario === '超卡价' ? 22001 : 22000,
+          discountItems: [{ discountType: 'CARDS', code: 'test' }] }),
+        createOrder: async ({data}: { data: { payment:number;reserveItems:string } }) => {
+          durableBeforeSubmit &&= Boolean(saved().creatingAt);
+          submitted.push([JSON.parse(data.reserveItems).map((item: any) => item.reserveId).join('/'), data.payment]);
+          if (scenario === '建单未知') throw new Error('timeout');
+          if (scenario === '两次无货后重查' && submitted.length <= 2) {
+            throw new MtopError('无货', 'test', ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          }
+          return { order: { orderId: 'mock-order', price: 25000, payment: 0, status: 'UNPAID', companyId: 1 } };
+        },
+        startCardPay: async () => {
+          paid++;
+          orderSavedBeforePay = saved().orderId === 'mock-order';
+          if (scenario === '支付未知') throw new Error('timeout');
+          return { status: 'PAID', payment: 22000 };
+        },
+      } as unknown as Api;
+      const scheduler = new Scheduler({
+        getApi: () => ({ api, config: { ...config, cardPay: true }, accountKey: async () => 'same' }),
+        tasksPath: file, clock, keepWarm: () => {}, notify: () => {}, recordOrder: o => stored.push(o),
+      });
+      t.mock.method(scheduler as any, 'sleepUntil', async () => true);
+      const task = scheduler.create(input({ releaseAt, date: '2099-12-19', plan, confirm: true, fast: true, maxPrice: 25000,
+        cardPay: true, allowFullPrice: true, maxCardPayment: 22000, accountKey: 'same' }));
+      await until(() => task.status === 'success' || task.status === 'failed');
+      assert.equal(durableBeforeSubmit, true);
+      const refresh = scenario === '两次无货后重查';
+      assert.deepEqual(pages, refresh ? ['full','0/7','1/9'] : ['full']);
+      assert.deepEqual(submitted, refresh ?
+        [['B3-14/B3-15',22000], ['B7-10/B7-11',22000], ['B7-12/B7-13',22000]] :
+        [['B3-14/B3-15', scenario === '超卡价' ? 25000 : 22000]]);
+      assert.equal(paid, scenario === '超卡价' || scenario === '建单未知' ? 0 : 1);
+      if (paid) assert.equal(orderSavedBeforePay, true);
+      if (scenario === '建单未知') {
+        assert.equal(task.status, 'failed');
+        assert.match(task.message ?? '', /结果未知/);
+        assert.equal(stored.length, 0);
+      } else {
+        assert.equal(saved().status, 'success');
+        assert.equal(saved().paymentUnknown, scenario === '支付未知');
+        assert.deepEqual(saved().bookedWindow, refresh ? ['12:00','14:00'] : ['14:00','16:00']);
+        assert.equal(stored.length, 1);
+        assert.equal(stored[0].status, paid && scenario !== '支付未知' ? 'PAID' : 'UNPAID');
+      }
+      assert.throws(() => scheduler.create(input({ confirm:true, date:'2099-12-19', accountKey: 'same' })), /已有/);
+    });
+  }
 });

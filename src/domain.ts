@@ -2,7 +2,7 @@ import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.t
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, reserveItemsOf, type OrderPayload } from './orderPayload.ts';
-import { select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+import { courtCandidates, select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
 import { epochOf, maskMobile, money, sleep, watchAnchorMs } from './util.ts';
 
 /** CLI 和本地服务共用的订场流程，避免两处实现漂移 */
@@ -19,9 +19,12 @@ const MAX_BACKOFF_MS = 2000;
 export class SlotTakenError extends Error {}
 /** 账户状态或优惠导致不能按本流程下单：重试没用 */
 export class OrderRefusedError extends Error {}
+/** 只有当前组合不满足卡价且尚未发单，可以继续检查同轮的其他候选。 */
+class CardQuoteUnavailableError extends OrderRefusedError {}
 /** 建单请求已经发出但没拿到结果：服务端可能已经建好单，绝不能重试 */
 export class OrderUnknownError extends Error {}
 class CancelledError extends Error {}
+class WindowExpiredError extends Error {}
 
 export async function fetchMatrix(
   api: Api,
@@ -77,7 +80,7 @@ export function pagePlan(positions: number[]): { pageNo: number; pageSize: numbe
 }
 
 /**
- * 按任务复用的矩阵读取器：首轮取整页并记下场地名 → 序号索引，之后只取覆盖目标场地的
+ * 按任务复用的矩阵读取器：备单或首轮取整页并记下场地名 → 序号索引，之后只取覆盖目标场地的
  * 1~2 个分页（2 段并发）。分页结果缺目标场地时本轮退回整页并重建索引。
  * 目标场地全都不在矩阵里时一直用整页。局限：分页模式下只看得到目标场地的数据，
  * 「本人已有订单」检测（stopIfOwnOrder）也只能覆盖目标场地。
@@ -88,22 +91,28 @@ export function createMatrixFetcher(
   date: string,
   courts: string[],
   log?: (text: string) => void,
+  initialRecords?: MatrixCourt[],
+  requireAll = false,
 ): () => Promise<MatrixCourt[]> {
-  let index: Map<string, number> | null = null;
+  let index = new Map<string, number>();
   let pages: { pageNo: number; pageSize: number }[] | null = null;
 
-  const full = async (): Promise<MatrixCourt[]> => {
-    const records = await fetchMatrix(api, config, date);
+  const buildIndex = (records: MatrixCourt[], strict: boolean) => {
     index = new Map(records.map((c, i) => [c.name, i]));
     const positions = courts
-      .map((c) => index!.get(c))
+      .map((c) => index.get(c))
       .filter((p): p is number => p !== undefined);
-    pages = positions.length ? pagePlan(positions) : null;
+    pages = positions.length && (!strict || positions.length === courts.length) ? pagePlan(positions) : null;
+  };
+  if (initialRecords) buildIndex(initialRecords, true);
+  const full = async (): Promise<MatrixCourt[]> => {
+    const records = await fetchMatrix(api, config, date);
+    buildIndex(records, requireAll);
     return records;
   };
 
   return async () => {
-    if (!index || !pages) return full();
+    if (!pages) return full();
     const parts = await Promise.all(
       pages.map((p) =>
         api.matrixPrice({
@@ -117,7 +126,7 @@ export function createMatrixFetcher(
     );
     const records = parts.flatMap((d) => d?.records ?? []);
     const names = new Set(records.map((c) => c.name));
-    const missing = [...new Set(courts.filter((c) => index!.has(c) && !names.has(c)))];
+    const missing = [...new Set(courts.filter((c) => index.has(c) && !names.has(c)))];
     if (missing.length) {
       log?.(`分页结果缺少目标场地 ${missing.join('/')}，本轮退回整页并重建索引`);
       return full();
@@ -144,6 +153,10 @@ export type PlaceOrderOptions = {
   date: string;
   cells: Cell[];
   mobile: string;
+  maxPrice?: number;
+  maxCardPayment?: number;
+  allowFullPrice?: boolean;
+  onCreated?: (order: OrderInfo, payload: OrderPayload) => void;
   /** 账户有券时仍然按原价下单 */
   ignoreDiscounts?: boolean;
   /** 极速模式：跳过 3 项只读前置校验直接建单 */
@@ -157,12 +170,13 @@ export type PlacedOrder = {
   order: OrderInfo;
   payload: OrderPayload;
   cancelAt: number;
-  /** 走了储值卡才有：paid=false 时订单仍是待支付，需在 cancelAt 前手动付款 */
+  persistenceError?: string;
   cardPay?: CardPayOutcome;
 };
 
 export type CardPayOutcome = {
   paid: boolean;
+  unknown?: boolean;
   /** 折后应付（分） */
   payment: number;
   /** 支付后卡内余额（分） */
@@ -172,7 +186,7 @@ export type CardPayOutcome = {
 
 /**
  * 按小程序确认订单页的方式算储值卡折扣。只接受「恰好一张储值卡、没有别的优惠、原价与本地一致」的结果，
- * 其余情况（无卡、券、计价不一致、接口报错）一律返回 null，退回原价建单。
+ * 其余情况返回 null，由调用方依据任务授权决定能否按原价建单。
  */
 export async function cardDiscount(
   api: Api,
@@ -196,49 +210,62 @@ export async function cardDiscount(
       card.discountType === 'CARDS' &&
       card.code &&
       r.originPrice === total &&
-      r.discountedPrice > 0 &&
-      r.discountedPrice <= total
+      validPrice(r.discountedPrice, total)
     ) {
-      step(`储值卡「${card.name ?? card.code}」折后 ${money(r.discountedPrice)}（原价 ${money(total)}）`);
+      step(`储值卡折后 ${money(r.discountedPrice)}（原价 ${money(total)}）`);
       return r;
     }
     step(
       items.length
-        ? `优惠计算结果不是单张储值卡（${items.map((i) => i.discountType).join('、')}），按原价建单`
-        : '账户没有可用储值卡，按原价建单',
+        ? `储值卡或报价不符合条件（${items.map((i) => i.discountType).join('、')}）`
+        : '账户没有可用储值卡',
     );
   } catch (error) {
     if (error instanceof LoginExpiredError) throw error;
-    step(`储值卡优惠计算失败（${(error as Error).message}），按原价建单`);
+    step(`储值卡优惠计算失败（${(error as Error).message}）`);
   }
   return null;
 }
 
-export const SLOT_TAKEN_RE = /已被|已订|已占|库存|不可订|售罄|锁定|无场|occupied|sold|stock|inventory/i;
 export const AMBIGUOUS_RET_RE = /FAIL_SYS_|TIMEOUT|TIME_OUT|UNKNOWN|LIMIT_FLOW|TRAFFIC/i;
 
-/**
- * 区分 createOrder 的报错：
- * - 系统/网络/超时类错误一律按 OrderUnknownError 处理，绝不重试（防止重复建单）；
- * - 极速模式下，仅当服务端明确返回业务拒单（非 FAIL_SYS_）时才按槽位被抢重选或直接拒单终止。
- */
-function classifyCreateError(error: unknown, fast: boolean): Error {
+export function validPrice(value: number, max: number): boolean {
+  return Number.isSafeInteger(value) && Number.isSafeInteger(max) && value > 0 && value <= max;
+}
+
+/** 只有明确的场次拒单才可重选，不能仅凭文案里的「库存」等字样判断。 */
+export function slotRejection(error: unknown): 'taken' | 'locked' | undefined {
+  if (!(error instanceof MtopError) || error.ret.length !== 1) return;
+  const ret = error.ret[0];
+  if (typeof ret !== 'string' || AMBIGUOUS_RET_RE.test(ret)) return;
+  const code = ret.split('::', 1)[0];
+  if (code === 'FAIL_BIZ_PIECE_INVENTORY_NONE' || ret === 'FAIL_BIZ_RESERVE::该场次已被预订') return 'taken';
+  if (code === 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED' || code === 'FAIL_BIZ_PIECE_LOCKED') return 'locked';
+}
+
+function classifyCreateError(error: unknown): Error {
   if (error instanceof LoginExpiredError) return error;
-  if (fast && error instanceof MtopError && error.ret.length > 0) {
-    const joined = error.ret.join(',');
-    if (!AMBIGUOUS_RET_RE.test(joined)) {
-      if (SLOT_TAKEN_RE.test(joined)) {
-        return new SlotTakenError(`建单时场已被抢走（${joined}）`);
-      }
-      if (/FAIL_BIZ_/i.test(joined)) {
-        return new OrderRefusedError(`建单被服务端拒绝（${joined}）`);
-      }
+  const rejection = slotRejection(error);
+  if (rejection) return new SlotTakenError(rejection === 'locked' ? '本次建单锁定失败' : '建单时场已被抢走');
+  if (error instanceof MtopError && error.ret.length === 1) {
+    const ret = error.ret[0];
+    if (!AMBIGUOUS_RET_RE.test(ret) && /^FAIL_BIZ_LIMIT(::|$)/.test(ret)) {
+      return new OrderRefusedError(`建单被服务端拒绝（${ret}）`);
     }
   }
   return new OrderUnknownError(
-    `建单请求已发出但没拿到结果（${(error as Error).message}），服务端可能已经建单，请到小程序「我的 → 场馆订单」核对`,
+    `建单请求已发出但没拿到结果（${(error as Error)?.message ?? '响应异常'}），服务端可能已经建单，请到小程序「我的 → 场馆订单」核对`,
     { cause: error },
   );
+}
+
+function recordOutcome(step: (message: string) => void, message: string): void {
+  try {
+    step(message);
+  } catch {
+    // 请求已完成，日志故障不能触发重试或把成功改为失败。
+    console.error('订单结果日志写入失败');
+  }
 }
 
 export async function placeOrder(
@@ -249,6 +276,12 @@ export async function placeOrder(
   const step = options.onStep ?? (() => {});
   const { cells, date, mobile } = options;
   const fast = Boolean(options.fast);
+  const maxPrice = options.maxPrice ?? config.maxPrice;
+  const maxCardPayment = options.maxCardPayment ?? maxPrice;
+  const localOriginPrice = cells.reduce((sum, c) => sum + c.price, 0);
+  if (!validPrice(localOriginPrice, maxPrice) || cells.some((cell) => !validPrice(cell.price, maxPrice))) {
+    throw new OrderRefusedError('场次原价无效或超过上限，未建单');
+  }
 
   let card: OptimumDiscountResult | null = null;
   if (fast) {
@@ -256,7 +289,6 @@ export async function placeOrder(
     card = await cardDiscount(api, config, cells, date, step);
   } else {
     const skus = [...new Set(cells.map((c) => c.sku))];
-    const localOriginPrice = cells.reduce((sum, c) => sum + c.price, 0);
 
     // 三项只读前置校验互不依赖，并发发出省掉两次串行网络往返
     const [check, condition, initialDiscounts, cardResult] = await Promise.all([
@@ -285,6 +317,9 @@ export async function placeOrder(
         `下单前置校验没通过：${condition.notPassMsg ?? condition.notPassCode ?? '未知原因'}`,
       );
     }
+    if (!validPrice(check.orderPrice.originPrice, maxPrice)) {
+      throw new OrderRefusedError('服务端原价无效或超过上限，未建单');
+    }
 
     let discounts = initialDiscounts;
     if (!options.ignoreDiscounts && check.orderPrice.originPrice !== localOriginPrice) {
@@ -295,12 +330,19 @@ export async function placeOrder(
       });
     }
     // 走储值卡时只用 optimumDiscount 选出的那张卡，账户里别的优惠不会被带上
-    if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts && !card) {
+    if ((discounts.discountItems ?? []).length > 0 && !options.ignoreDiscounts && !card && options.allowFullPrice === undefined) {
       throw new OrderRefusedError('账户有可用优惠，本流程不会自动选券；要按原价下单请显式忽略优惠');
+    }
+    if (check.orderPrice.originPrice !== localOriginPrice) {
+      throw new OrderRefusedError('服务端原价与选场时不同，请重新确认价格');
     }
     step(`前置校验通过（服务端计价 ${money(check.orderPrice.discountedPrice)}）`);
   }
 
+  if (card && !validPrice(card.discountedPrice, maxCardPayment)) card = null;
+  if (!card && options.allowFullPrice === false) {
+    throw new CardQuoteUnavailableError('没有符合支付上限的储值卡报价，未授权原价建单');
+  }
   const payload = buildOrderPayload({
     stadiumId: config.stadiumId,
     date,
@@ -315,23 +357,36 @@ export async function placeOrder(
   try {
     result = await api.createOrder({ data: payload.data, sign: payload.sign });
   } catch (error) {
-    throw classifyCreateError(error, fast);
+    throw classifyCreateError(error);
   }
-  const order = result.order;
-  step(`建单成功 ${order.orderId}（${order.status} ${money(order.price)}）`);
-
-  return {
+  const order = result?.order;
+  if (typeof order?.orderId !== 'string' || !order.orderId.trim()) {
+    throw new OrderUnknownError('建单结果未知，返回缺少订单号，请到小程序核对');
+  }
+  const placed: PlacedOrder = {
     order,
     payload,
     cancelAt: order.orderCancelTime || payload.timestamp + 15 * 60_000,
-    cardPay: card ? await payByCard(api, order, card, step) : undefined,
   };
+  try {
+    options.onCreated?.(order, payload);
+  } catch (error) {
+    placed.persistenceError = (error as Error)?.message || '订单记录未能保存';
+    return placed;
+  }
+  recordOutcome(step, `建单成功 ${order.orderId}（${order.status} ${money(order.price)}）`);
+  if (card) placed.cardPay = await payByCard(api, order, card, step, maxCardPayment);
+  return placed;
 }
 
-/** 建单结果的一句话付款说明：储值卡已付 / 储值卡失败要手动付 / 原价待支付 */
+/** 未确认付款状态时提示核对原订单，避免把响应丢失误报为未付款。 */
 export function paymentNote(placed: PlacedOrder, deadline: string): string {
   const c = placed.cardPay;
+  if (placed.persistenceError) return '订单已创建但保存失败，已停止自动付款，请到小程序核对原单';
+  if (c?.unknown) return '储值卡支付结果待核对，请先在小程序核对原单，切勿重复付款';
   if (c?.paid) return `已用储值卡支付 ${money(c.payment)}${c.balance === undefined ? '' : `，余额 ${money(c.balance)}`}`;
+  if (placed.order.status === 'PAID') return '订单已支付';
+  if (placed.order.status !== 'UNPAID') return '请先在小程序核对原订单状态';
   if (c) return `储值卡支付失败（${c.error}），请在 ${deadline} 前到小程序手动支付`;
   return `请在 ${deadline} 前到小程序支付，超时自动取消`;
 }
@@ -363,30 +418,42 @@ export function orderNotice(
   };
 }
 
-/** 建单后立刻用储值卡付款。只调一次、失败不重试也不抛错：订单已建好，最坏情况是退回手动支付 */
+/** 只对已验证的待付单扣卡一次，结果不明时保留原单待核对。 */
 export async function payByCard(
   api: Api,
   order: OrderInfo,
   card: OptimumDiscountResult,
   step: (message: string) => void,
+  maxCardPayment: number = card.originPrice,
 ): Promise<CardPayOutcome> {
   const payment = card.discountedPrice;
+  const uncertain = (error: string): CardPayOutcome => {
+    recordOutcome(step, `储值卡支付待核对（${error}），请先查原单，切勿重复付款`);
+    return { paid: false, unknown: true, payment, error };
+  };
+  // 未支付订单的 price 可能仍为原价，payment 此时是已支付金额（通常为 0）。
+  if (!order.orderId || !order.companyId || order.status !== 'UNPAID') return uncertain('订单信息或状态异常');
+  if (!validPrice(payment, maxCardPayment) || !validPrice(payment, card.originPrice) ||
+      (order.price !== card.originPrice && order.price !== payment) ||
+      (order.payment != null && order.payment !== 0 && order.payment !== payment)) {
+    return uncertain('订单金额与报价或授权不符，未发起支付');
+  }
   try {
-    if (order.status !== 'UNPAID') throw new Error(`订单状态是 ${order.status}，不是待支付`);
-    if (!order.companyId) throw new Error('建单结果里没有 companyId');
     const r = await api.startCardPay({
       orderId: order.orderId,
       franchiseCompanyId: order.companyId,
       selectedDiscountItems: card.discountItems,
       cardId: card.discountItems[0].code,
     });
-    if (r?.status !== 'PAID') throw new Error(`支付返回状态 ${r?.status ?? '空'}`);
+    if (r?.status !== 'PAID') return uncertain(`支付返回状态 ${r?.status ?? '空'}`);
     const balance = r.cardShowInfo?.balance ?? undefined;
-    step(`储值卡已支付 ${money(r.payment ?? payment)}${balance === undefined ? '' : `，余额 ${money(balance)}`}`);
+    recordOutcome(step, `储值卡已支付 ${money(r.payment ?? payment)}${balance === undefined ? '' : `，余额 ${money(balance)}`}`);
     return { paid: true, payment: r.payment ?? payment, balance };
   } catch (error) {
-    const message = (error as Error).message;
-    step(`储值卡支付失败（${message}），订单仍待支付，请在 15 分钟内到小程序手动付款`);
+    const message = (error as Error)?.message || '支付响应异常';
+    if (!(error instanceof MtopError) || error.ret.length !== 1 || !/^FAIL_BIZ_\w+::余额不足$/.test(error.ret[0]) ||
+        AMBIGUOUS_RET_RE.test(error.ret[0])) return uncertain(message);
+    recordOutcome(step, `储值卡支付失败（${message}），请在小程序核对待支付订单`);
     return { paid: false, payment, error: message };
   }
 }
@@ -396,8 +463,15 @@ export type GrabOptions = {
   plan: Plan;
   /** 轮询到这个时刻为止（毫秒） */
   deadline: number;
+  /** CLI --now 只做一次，允许不设置等待时间。 */
+  singleAttempt?: boolean;
+  /** 开售前的整页只可用于规划分页，不能作为现在的库存。 */
+  initialRecords?: MatrixCourt[];
   intervalMs: number;
   maxPrice: number;
+  maxCardPayment?: number;
+  allowFullPrice?: boolean;
+  onCreated?: PlaceOrderOptions['onCreated'];
   /** false = 只探路，命中后不下单 */
   confirm: boolean;
   mobile: string;
@@ -428,7 +502,7 @@ export type GrabOptions = {
   isAlive?: () => boolean;
   /** 发建单请求前一刻调用，用来落盘「建单中」 */
   beforeCreate?: () => void;
-  /** 确认场被抢走、即将回到下一轮重选时调用（用来清除 creatingAt） */
+  /** 确认没有建单、即将回到下一轮重选时调用（用来清除 creatingAt） */
   onSlotTaken?: () => void;
   onHit?: (selection: Selection, attempts: number) => void;
   onPolled?: (attempts: number, ms: number) => void;
@@ -439,51 +513,73 @@ export type GrabResult =
   | { kind: 'over-price' | 'dry-run'; attempts: number; selection: Selection }
   | { kind: 'ordered'; attempts: number; selection: Selection; placed: PlacedOrder };
 
+function roundSelections(records: MatrixCourt[], plan: Plan, o: GrabOptions): Selection[] {
+  if (plan.zoneFirst && plan.courtsNeeded === 1 && o.confirm && o.allowFullPrice === false) {
+    const choices: Selection[] = [];
+    for (const { court, cells, window } of courtCandidates(records, plan)) {
+      const totalPrice = cells.reduce((sum, c) => sum + c.price, 0);
+      if (validPrice(totalPrice, o.maxPrice)) {
+        choices.push({ window, plans: [{ court, cells }], totalPrice, hours: (toMinutes(window[1]) - toMinutes(window[0])) / 60 });
+      }
+    }
+    if (choices.length) return choices;
+  }
+  const first = pickSelection(records, plan);
+  if (!first) return [];
+  if (first.totalPrice > o.maxPrice && (plan.zoneFirst || plan.windows.length > 1) && plan.courtsNeeded === 1) {
+    return [select(records, plan, o.maxPrice) ?? first];
+  }
+  return [first];
+}
+
 /**
  * 抢场主循环：轮询矩阵 → 选场 → 校验 → 建单。
  * - 查询出错（超时、限流、非 JSON）退避后继续，登录态失效立刻抛出；
  * - 校验时场被抢走，回去重新选场；
- * - 建单请求一旦发出，出任何错都不重试（OrderUnknownError）。
+ * - 建单请求发出后仅明确的场次拒单允许重选，结果未知则终止。
  */
 export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise<GrabResult> {
   const alive = o.isAlive ?? (() => true);
   const now = o.now ?? Date.now;
   const random = o.random ?? Math.random;
-  // 首轮整页建索引，之后只取覆盖目标场地的分页；定时抢场、捡漏、CLI book 共用
-  const fetchRecords = createMatrixFetcher(api, config, o.date, o.plan.courts, o.log);
+  const fetchRecords = createMatrixFetcher(api, config, o.date, o.plan.courts, o.log, o.initialRecords, o.plan.zoneFirst);
   let attempts = 0;
   let errors = 0;
   let onSale = false;
   let ownOrderLogged = false;
+  const timeout = (): GrabResult => ({ kind: onSale ? 'not-enough' : 'not-on-sale', attempts });
+  const expired = () => !o.singleAttempt && !(now() < o.deadline);
+  const windowOpen = ([start, end]: [string, string]) => {
+    if (!o.pruneStarted) return true;
+    const tz = config.release.tzOffset;
+    const startAt = epochOf(o.date, start, tz);
+    const anchor = watchAnchorMs(startAt, epochOf(o.date, end, tz), Boolean(o.pruneFromLastHour));
+    return now() < Math.min(startAt, anchor - (o.pruneBeforeStartMs ?? 0));
+  };
 
-  for (;;) {
+  poll: for (;;) {
     if (!alive()) return { kind: 'cancelled', attempts };
+    if (expired() || (o.singleAttempt && attempts > 0)) return timeout();
     attempts += 1;
 
     // 捡漏：已经开打的时段不再订
-    let plan = o.plan;
-    if (o.pruneStarted) {
-      const tz = config.release.tzOffset;
-      const windows = o.plan.windows.filter(([start, end]) => {
-        const anchor = watchAnchorMs(epochOf(o.date, start, tz), epochOf(o.date, end, tz), Boolean(o.pruneFromLastHour));
-        return anchor - (o.pruneBeforeStartMs ?? 0) > now();
-      });
-      if (!windows.length) return { kind: 'all-started', attempts };
-      plan = { ...o.plan, windows };
-    }
+    if (!o.plan.windows.some(windowOpen)) return { kind: 'all-started', attempts };
 
-    let selection: Selection | null = null;
+    let selections: Selection[] = [];
     try {
       const started = now();
       const records = await fetchRecords();
+      if (!alive()) return { kind: 'cancelled', attempts };
       o.onPolled?.(attempts, now() - started);
       onSale = records.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
+      if (expired()) return timeout();
+      const plan = o.pruneStarted ? { ...o.plan, windows: o.plan.windows.filter(windowOpen) } : o.plan;
+      if (!plan.windows.length) return { kind: 'all-started', attempts };
       if (o.stopIfOwnOrder) {
-        // 分页模式下只看得到目标场地上的本人订单（已知局限）
         const targets = new Set(plan.courts);
         let ownHit = false;
         for (const court of records) {
-          if (!targets.has(court.name)) continue;
+          if (!plan.zoneFirst && !targets.has(court.name)) continue;
           for (const row of court.rowList) {
             if (!row.curUserOrder) continue;
             if (!ownOrderLogged) {
@@ -493,7 +589,8 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
             }
             const s = toMinutes(row.startTime);
             const e = toMinutes(row.endTime);
-            if (plan.windows.some(([ws, we]) => s < toMinutes(we) && e > toMinutes(ws))) {
+            const targetWindows = plan.zoneFirst ? o.plan.windows : plan.windows;
+            if (targetWindows.some(([ws, we]) => s < toMinutes(we) && e > toMinutes(ws))) {
               ownHit = true;
               break;
             }
@@ -502,7 +599,10 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         }
         if (ownHit) return { kind: 'already-booked', attempts };
       }
-      selection = pickSelection(records, plan);
+      if (plan.zoneFirst && plan.courts.some(name => !records.some(c => c.name === name))) {
+        throw new Error('目标场地数据不完整，待重新查询');
+      }
+      selections = roundSelections(records, plan, o);
       errors = 0;
     } catch (error) {
       if (error instanceof LoginExpiredError) throw error;
@@ -512,27 +612,46 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
       }
     }
 
-    if (selection) {
-      o.onHit?.(selection, attempts);
-      if (selection.totalPrice > o.maxPrice) return { kind: 'over-price', attempts, selection };
-      if (!o.confirm) return { kind: 'dry-run', attempts, selection };
+    for (const selection of selections) {
       if (!alive()) return { kind: 'cancelled', attempts };
+      if (expired() || !windowOpen(selection.window)) continue poll;
+      o.onHit?.(selection, attempts);
+      if (!validPrice(selection.totalPrice, o.maxPrice)) return { kind: 'over-price', attempts, selection };
+      if (o.confirm !== true) return { kind: 'dry-run', attempts, selection };
+      if (!alive()) return { kind: 'cancelled', attempts };
+      const { window } = selection;
       try {
         const placed = await placeOrder(api, config, {
           date: o.date,
           cells: selection.plans.flatMap((p) => p.cells),
           mobile: o.mobile,
+          maxPrice: o.maxPrice,
+          maxCardPayment: o.maxCardPayment,
+          allowFullPrice: o.allowFullPrice,
+          onCreated: o.onCreated,
           ignoreDiscounts: o.ignoreDiscounts,
           fast: o.fast,
           onStep: o.log,
           beforeCreate: () => {
             if (!alive()) throw new CancelledError();
-            o.beforeCreate?.();
+            if (expired() || !windowOpen(window)) throw new WindowExpiredError();
+            try {
+              o.beforeCreate?.();
+            } catch (error) {
+              if (error instanceof OrderRefusedError || error instanceof OrderUnknownError) throw error;
+              throw new OrderRefusedError(`建单前保护失败，未提交：${(error as Error)?.message}`, { cause: error });
+            }
+            if (o.beforeCreate && (!alive() || expired() || !windowOpen(window))) {
+              o.onSlotTaken?.();
+              throw new WindowExpiredError();
+            }
           },
         });
         return { kind: 'ordered', attempts, selection, placed };
       } catch (error) {
         if (error instanceof CancelledError) return { kind: 'cancelled', attempts };
+        if (error instanceof WindowExpiredError) continue poll;
+        if (error instanceof CardQuoteUnavailableError && selection !== selections.at(-1)) continue;
         if (
           error instanceof LoginExpiredError ||
           error instanceof OrderRefusedError ||
@@ -547,10 +666,11 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
           errors += 1;
           o.log(`建单前的校验出错：${(error as Error).message}，重试`);
         }
+        break;
       }
     }
 
-    if (now() >= o.deadline) return { kind: onSale ? 'not-enough' : 'not-on-sale', attempts };
+    if (o.singleAttempt || expired()) return timeout();
     if (attempts % 20 === 0 && errors === 0) {
       o.log(`第 ${attempts} 次轮询，还没凑够 ${o.plan.courtsNeeded} 块场`);
     }
@@ -563,9 +683,9 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     if (errors) {
       // 捡漏基础间隔（默认 10s）比 MAX_BACKOFF_MS 大，退避上限放宽到不小于基础间隔
       const cap = o.jitter ? Math.max(MAX_BACKOFF_MS, baseInterval) : MAX_BACKOFF_MS;
-      await sleep(Math.min(baseInterval * 2 ** errors, cap));
+      await sleep(Math.min(baseInterval * 2 ** errors, cap, o.deadline - now()));
     } else {
-      await sleep(o.jitter ? baseInterval * (0.7 + 0.6 * random()) : baseInterval);
+      await sleep(Math.min(o.jitter ? baseInterval * (0.7 + 0.6 * random()) : baseInterval, o.deadline - now()));
     }
   }
 }

@@ -349,7 +349,9 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .book-panel[data-mode="schedule"] .now-only,
 .book-panel[data-mode="schedule"] .watch-only { display: none; }
 .book-panel[data-mode="watch"] .now-only,
-.book-panel[data-mode="watch"] .schedule-only { display: none; }
+.book-panel[data-mode="watch"] .schedule-only,
+.book-panel[data-weekend="true"] .custom-plan { display: none; }
+#card-options:not([hidden]) { display: grid; grid-template-columns: 1fr 1.4fr; align-items: center; gap: 10px; }
 
 /* ---------- 表单 ---------- */
 .form {

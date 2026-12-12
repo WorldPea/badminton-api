@@ -4,7 +4,9 @@ import type { Api, MatrixCourt, MatrixRow } from './api.ts';
 import { estimateOffset, localNow, ServerClock } from './clock.ts';
 import type { Transport } from './transport.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
-import { classifyShot, fireChain, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
+import { DEFAULT_CONFIG } from './config.ts';
+import { select, type Plan } from './select.ts';
+import { classifyShot, fireChain, prearm, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
 
 function row(startTime: string, endTime: string, over: Partial<MatrixRow> = {}): MatrixRow {
   return {
@@ -38,6 +40,114 @@ test('snipeTargets：开售前（inSell 未开售）也列出候选，库存 0 �
     snipeTargets(records, plan).map((t) => `${t.window[0]} ${t.court}`),
     ['20:00 B7', '20:00 B6', '18:00 B6', '18:00 B5'],
   );
+});
+
+const weekend: Plan = {
+  courts: 'B7 B6 B5 B4 B3 B2 A7 A6 A5 A4 A3 A2'.split(' '),
+  windows: [['14:00', '16:00'], ['10:00', '12:00'], ['12:00', '14:00'], ['16:00', '18:00']],
+  courtsNeeded: 1,
+  zoneFirst: true,
+};
+
+function weekendRecords(saturday: boolean): MatrixCourt[] {
+  const b: Record<string, number[]> = saturday
+    ? { B7: [10, 12], B6: [10, 12], B5: [10, 12], B4: [10, 12], B3: [10, 12, 14, 16], B2: [10, 12] }
+    : { B7: [12, 14, 16], B6: [12], B5: [12], B4: [10, 12, 14, 16], B3: [10, 12], B2: [10, 12] };
+  return weekend.courts.map((name) => {
+    const slots = b[name] ?? [12];
+    return court(name, slots.flatMap((start) => [start, start + 1].map((h) =>
+      row(h + ':00', (h + 1) + ':00', { price: 12500, originPrice: 12500, reserveId: name + '-' + h }),
+    )));
+  });
+}
+
+test('12 月 19、20 日周末库存回放，区域、时段、场号全序，备单和开售后重选一致', () => {
+  for (const [saturday, expected] of [
+    [true, 'B3@14 B7@10 B6@10 B5@10 B4@10 B3@10 B2@10 B7@12 B6@12 B5@12 B4@12 B3@12 B2@12 B3@16 A7@12 A6@12 A5@12 A4@12 A3@12 A2@12'],
+    [false, 'B7@14 B4@14 B4@10 B3@10 B2@10 B7@12 B6@12 B5@12 B4@12 B3@12 B2@12 B7@16 B4@16 A7@12 A6@12 A5@12 A4@12 A3@12 A2@12'],
+  ] as const) {
+    const records = weekendRecords(saturday);
+    const targets = snipeTargets(records, weekend);
+    assert.deepEqual(targets.map((t) => t.court + '@' + t.window[0].slice(0, 2)), expected.split(' '));
+    for (const c of records) for (const r of c.rowList) r.inSell = 'AVALIABLE_FOR_SALE';
+    for (const t of targets) {
+      const selected = select(records, weekend)!;
+      assert.equal(selected.plans[0].court, t.court);
+      assert.deepEqual(selected.window, t.window);
+      assert.equal(selected.totalPrice, 25000);
+      records.find((c) => c.name === t.court)!.rowList.find((r) => r.startTime === t.window[0])!.inventory = 0;
+    }
+    assert.equal(select(records, weekend), null);
+  }
+});
+
+test('备单保留同场不同时段，但不重复提交同一组合', () => {
+  const plan = { ...weekend, courts: ['B3', 'B3'], windows: [...weekend.windows, weekend.windows[0]] };
+  assert.equal(snipeTargets(weekendRecords(true), plan).length, 4);
+});
+
+test('备单复用整页、原价超限不询价，最多同时询三组且不乱序', async () => {
+  const records = weekendRecords(true);
+  records.find((c) => c.name === 'B3')!.rowList.find((r) => r.startTime === '14:00')!.price++;
+  let full: MatrixCourt[] = [];
+  let peak = 0;
+  let n = 0;
+  let inFlight = 0;
+  const api = {
+    matrixPrice: async () => ({ records }),
+    optimumDiscount: async () => {
+      peak = Math.max(peak, ++inFlight);
+      const seq = n++;
+      await new Promise((resolve) => setTimeout(resolve, seq === 0 ? 10 : 1));
+      inFlight--;
+      return { ...cand('B3').card!, discountedPrice: 22000 + seq };
+    },
+  } as unknown as Api;
+  const candidates = await prearm(api, { ...DEFAULT_CONFIG, cardPay: true }, '2026-12-19', weekend, () => {}, {
+    maxPrice: 25000,
+    onRecords: (rows) => { full = rows; },
+  });
+  assert.equal(peak, 3);
+  assert.equal(n, 19);
+  assert.equal(full, records);
+  assert.equal(candidates.length, 19);
+  assert.equal(candidates[0].court, 'B7');
+  assert.equal(candidates[0].card?.discountedPrice, 22000);
+  assert.equal(candidates[18].court, 'A2');
+});
+
+test('读取库存发现本人订单时，询价之前可立即中止', async () => {
+  const api = { matrixPrice: async () => ({ records: weekendRecords(true) }) } as unknown as Api;
+  await assert.rejects(prearm(api, DEFAULT_CONFIG, '2026-12-19', weekend, () => {}, {
+    onRecords: () => { throw new Error('核对已有订单'); },
+  }), /核对已有订单/);
+});
+
+test('区域优先备单缺少目标场地时回到查库存，不自动降低顺位', async () => {
+  const records = weekendRecords(true).filter((c) => c.name !== 'B3');
+  const api = { matrixPrice: async () => ({ records }) } as unknown as Api;
+  const candidates = await prearm(api, DEFAULT_CONFIG, '2026-12-19', weekend, () => {});
+  assert.equal(candidates.length, 0);
+});
+
+test('备单截止后不再等待慢询价或补写卡价，未授权原价的候选不可发单', async () => {
+  const quote = Promise.withResolvers<NonNullable<SnipeCandidate['card']>>();
+  const api = {
+    matrixPrice: async () => ({ records: weekendRecords(true) }),
+    optimumDiscount: () => quote.promise,
+  } as unknown as Api;
+  const timer = setTimeout(() => quote.resolve(cand('B3').card!), 200);
+  const candidates = await prearm(api, { ...DEFAULT_CONFIG, cardPay: true }, '2026-12-19', weekend, () => {}, {
+    quoteUntil: Date.now() + 5,
+  });
+  clearTimeout(timer);
+  quote.resolve(cand('B3').card!);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(candidates.length, 20);
+  assert.ok(candidates.every((c) => c.card === null));
+  const { api: writer, sent } = chainApi(['ok']);
+  await fireChain(writer, opts(candidates, { allowFullPrice: false }));
+  assert.equal(sent.length, 0);
 });
 
 const bizError = (ret: string) => new MtopError('x', 'mtop.sports.centre.c.trade.order.create', [ret]);
@@ -159,9 +269,9 @@ test('fireChain：成功冷却码（说明之前有单建成了）→ unknown', 
   assert.equal((await fireChain(api, opts([cand('B7')]))).kind, 'unknown');
 });
 
-test('fireChain：储值卡被拒就去掉折扣按原价再打', async () => {
+test('fireChain：明确允许时储值卡被拒可去掉折扣按原价再打', async () => {
   const { api, sent } = chainApi([bizError('FAIL_BIZ_DISCOUNT_INVALID::优惠不可用'), 'ok']);
-  const r = await fireChain(api, opts([cand('B7')]));
+  const r = await fireChain(api, opts([cand('B7')], { allowFullPrice: true }));
   assert.equal(r.kind, 'ordered');
   assert.equal(sent[0].payment, 22000);
   assert.equal(sent[1].payment, 25000);
@@ -235,6 +345,79 @@ test('fireChain：拿不到 traceId 时按发出时刻判开售前', async () =>
 });
 
 const LOCK = 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED::系统繁忙';
+
+test('准点发送前检查原价上限、卡价上限，优惠失败不擅自回退原价', async () => {
+  for (const guard of [{ maxPrice: 24000 }, { maxPrice: NaN }, { maxCardPayment: 21999 }]) {
+    const { api, sent } = chainApi(['ok']);
+    const r = await fireChain(api, opts([cand('B7')], { ...guard, allowFullPrice: false }));
+    assert.equal(sent.length, 0);
+    assert.equal(r.kind, 'exhausted');
+  }
+  const { api, sent } = chainApi([bizError('FAIL_BIZ_DISCOUNT_INVALID::优惠不可用'), 'ok']);
+  const r = await fireChain(api, opts([cand('B7')]));
+  assert.equal(r.kind, 'exhausted');
+  assert.equal(sent.length, 1);
+});
+
+test('换候选时按原价限额重新验证，每次发单前都必须通过最后检查', async () => {
+  const { api, sent } = chainApi([bizError('FAIL_BIZ_PIECE_INVENTORY_NONE'), 'ok']);
+  const expensive = cand('B6');
+  expensive.cells[0].price++;
+  let checks = 0;
+  await assert.rejects(fireChain(api, opts([cand('B7'), expensive, cand('B5')], {
+    maxPrice: 25000, maxCardPayment: 22000,
+    beforeCreate: () => { if (++checks === 2) throw new Error('cancelled'); },
+  })), /cancelled/);
+  assert.equal(sent.length, 1);
+  const retry = chainApi(['ok']);
+  const r = await fireChain(retry.api, opts([expensive, cand('B5')], { maxPrice: 25000, allowFullPrice: true }));
+  assert.equal(r.kind === 'ordered' && r.candidate.court, 'B5');
+});
+
+test('明确锁失败立即回查，连续两次明确无货也应停止使用旧库存', async () => {
+  const none = bizError('FAIL_BIZ_PIECE_INVENTORY_NONE');
+  for (const rejects of [[bizError(LOCK)], [bizError('FAIL_BIZ_PIECE_LOCKED')], [none, none]]) {
+    const { api, sent } = chainApi([...rejects, 'ok']);
+    const r = await fireChain(api, opts([cand('B7'), cand('B6'), cand('A7')], { refreshAfter: 2, now: () => 50 }));
+    assert.equal(r.kind, 'exhausted');
+    assert.equal(sent.length, rejects.length);
+  }
+});
+
+test('已启用重查的任务，提前到达时明确卡价拒绝也不能原地重打失效卡价', async () => {
+  const { api, sent } = chainApi([bizError('FAIL_BIZ_DISCOUNT_INVALID::优惠不可用'), 'ok']);
+  const r = await fireChain(api, opts([cand('B7')], { refreshAfter: 2, now: () => 50, allowFullPrice: false }));
+  assert.equal(r.kind, 'exhausted');
+  assert.equal(sent.length, 1);
+});
+
+test('原价授权仅允许待付单，超卡付上限时不使用该卡价', async () => {
+  const { api, sent } = chainApi(['ok']);
+  const r = await fireChain(api, opts([cand('B7')], { allowFullPrice: true, maxCardPayment: 21999, maxPrice: 25000 }));
+  assert.equal(r.kind === 'ordered' && r.candidate.card, null);
+  assert.equal(sent[0].payment, 25000);
+});
+
+test('未识别的业务响应或混合错误即使在开售前也不重复下单', async () => {
+  for (const e of [
+    bizError('FAIL_BIZ_NEW_CODE::库存服务异常'),
+    new MtopError('混合错误', 'createOrder', ['FAIL_BIZ_PIECE_INVENTORY_NONE', 'FAIL_BIZ_NEW_CODE']),
+  ]) {
+    const { api, sent } = chainApi([e, 'ok']);
+    const r = await fireChain(api, opts([cand('B7'), cand('B6')], { now: () => 50 }));
+    assert.equal(r.kind, 'unknown');
+    assert.equal(sent.length, 1);
+  }
+});
+
+test('建单响应缺少有效订单号必须停在结果未知', async () => {
+  for (const order of [undefined, { orderId: '' }]) {
+    const api = { createOrder: async () => ({ order }) } as unknown as Api;
+    const r = await fireChain(api, opts([cand('B7'), cand('A5')]));
+    assert.equal(r.kind, 'unknown');
+    assert.equal(r.shots.length, 1);
+  }
+});
 
 test('classifyShot：锁失败过了开售后 150ms 才回就换场，不论何时到达；更早回仍按开售前重打', () => {
   // 2026-12-11 演练 1 第一发：到 T-131、回 T+376

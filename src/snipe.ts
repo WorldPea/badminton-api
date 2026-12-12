@@ -1,9 +1,9 @@
 import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
-import { AMBIGUOUS_RET_RE, cardDiscount, fetchMatrix } from './domain.ts';
+import { AMBIGUOUS_RET_RE, cardDiscount, fetchMatrix, slotRejection, validPrice } from './domain.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
-import { isPreSellable, tileCourt, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+import { courtCandidates, isPreSellable, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
 
 /**
  * 准点狙击：开售前把候选场和储值卡折扣备好，按服务器时间让第一张建单刚好在开售后到达，之后按返回结果逐发补枪。
@@ -22,7 +22,7 @@ export type SnipeTarget = {
 };
 
 export type SnipeCandidate = SnipeTarget & {
-  /** 预先算好的储值卡折扣；null = 原价建单 */
+  /** 预先算好的储值卡折扣。无卡价时仍需单独授权原价建单。 */
   card: OptimumDiscountResult | null;
 };
 
@@ -44,19 +44,9 @@ export type ChainResult =
   /** 结果说不清（超时、系统错误、成功冷却）：服务端可能已建单，不能再发 */
   | { kind: 'unknown'; reason: string; shots: Shot[] };
 
-/** 纯函数：按窗口优先级、再按场地优先级列出开售前就能确定的候选（只支持每次 1 块场） */
+/** 只支持每次 1 块场，开售前不检查在售标记。 */
 export function snipeTargets(records: MatrixCourt[], plan: Plan): SnipeTarget[] {
-  const byName = new Map(records.map((c) => [c.name, c]));
-  const out: SnipeTarget[] = [];
-  for (const window of plan.windows) {
-    for (const court of plan.courts) {
-      const c = byName.get(court);
-      if (!c) continue;
-      const cells = tileCourt(c, window, isPreSellable);
-      if (cells) out.push({ window, court, cells });
-    }
-  }
-  return out;
+  return [...courtCandidates(records, plan, isPreSellable)];
 }
 
 /**
@@ -69,18 +59,55 @@ export async function prearm(
   date: string,
   plan: Plan,
   log: (text: string) => void,
+  options: {
+    onRecords?: (records: MatrixCourt[]) => void;
+    quoteUntil?: number;
+    maxPrice?: number;
+  } = {},
 ): Promise<SnipeCandidate[]> {
-  const targets = snipeTargets(await fetchMatrix(api, config, date), plan);
-  const quiet = () => {};
-  return Promise.all(
-    targets.map(async (t) => ({ ...t, card: await cardDiscount(api, config, t.cells, date, quiet) })),
-  );
-}
+  const records = await fetchMatrix(api, config, date);
+  options.onRecords?.(records);
+  if (plan.zoneFirst && plan.courts.some((name) => !records.some((c) => c.name === name))) {
+    log('目标场地数据不完整，暂不备单');
+    return [];
+  }
+  const max = options.maxPrice ?? config.maxPrice;
+  const targets: SnipeCandidate[] = snipeTargets(records, plan)
+    .filter((t) => validPrice(t.cells.reduce((n, c) => n + c.price, 0), max))
+    .map((t) => ({ ...t, card: null }));
+  if (!config.cardPay || !targets.length) return targets;
 
-/** 场被别人订走（窄口径：「不可订」「无场」可能是未开售的措辞，不算） */
-const TAKEN_RE = /INVENTORY|已被|已订|已占|售罄|锁定|库存|occupied|sold/i;
-/** 储值卡/计价相关的拒单：去掉折扣按原价再打 */
-const CARD_RE = /DISCOUNT|CARD|PAYMENT|PRICE|优惠|储值|金额|价格/i;
+  // 各候选占用独立槽位，先返回的报价不能改变顺位。截止后不再补写报价。
+  const until = options.quoteUntil ?? Infinity;
+  const quiet = () => {};
+  let next = 0;
+  let stopped = false;
+  const quote = async () => {
+    while (!stopped && next < targets.length && Date.now() < until) {
+      const target = targets[next++];
+      const card = await cardDiscount(api, config, target.cells, date, quiet);
+      if (!stopped && Date.now() < until) target.card = card;
+    }
+  };
+  const done = Promise.all(Array.from({ length: Math.min(3, targets.length) }, quote));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    if (Number.isFinite(until)) {
+      const cutoff = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, until - Date.now()));
+      });
+      await Promise.race([done, cutoff]);
+    } else {
+      await done;
+    }
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+  }
+  const priced = targets.filter((t) => t.card).length;
+  if (priced < targets.length) log(`储值卡询价完成，取得 ${priced}/${targets.length} 组有效报价`);
+  return targets;
+}
 
 export type ShotKind = 'taken' | 'locked' | 'busy' | 'cooldown' | 'unknown' | 'card' | 'retry';
 
@@ -90,11 +117,7 @@ export type ShotKind = 'taken' | 'locked' | 'busy' | 'cooldown' | 'unknown' | 'c
  */
 export const PRE_OPEN_GRACE_MS = 100;
 
-/**
- * 锁失败（FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED::系统繁忙）在开售后这么多毫秒之后才返回：
- * 这块场正被别人下单锁着，先打下一块，把它挪到候选末尾（对方没成交放出来还能再打）。
- * 2026-12-11 演练 1 第一发 B5 到达 T-131、T+376 才回锁失败，原场再打 T+405 到已无库存。
- */
+/** 旧任务依据回包时刻调整顺位，新任务改为遇到锁失败即回查。 */
 export const LOCK_SWITCH_AFTER_MS = 150;
 
 /** traceId 形如 8 位十六进制 IP + 13 位毫秒时间戳 + …，时间戳是网关收到请求的时刻（服务器时钟） */
@@ -103,23 +126,23 @@ export function traceTime(traceId: unknown): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
-/**
- * 纯函数：一发建单失败后怎么办。
- * preOpen = 这一发在开售前（含 PRE_OPEN_GRACE_MS 余量）到达：开售前的拒单措辞没见过，
- * 除了明确的「已被预订」，业务拒单一律当「还没开售」重打同一块场（也不去掉储值卡）。
- * backAt = 这一发返回时刻（相对开售）；锁失败过了 LOCK_SWITCH_AFTER_MS 才回，不论何时到达都换场。
- */
+/** 只处理能确认未成交的拒单码，未知响应即使早到也不重发。 */
 export function classifyShot(error: unknown, preOpen = false, backAt = 0): ShotKind {
-  if (!(error instanceof MtopError) || error.ret.length === 0) return 'unknown';
-  const joined = error.ret.join(',');
-  if (/ACTION_TOO_FREQUENT/.test(joined)) return 'busy';
-  if (/ORDER_CREATE_RATE_LIMIT/.test(joined)) return 'cooldown';
-  if (AMBIGUOUS_RET_RE.test(joined) || !/FAIL_BIZ_/.test(joined)) return 'unknown';
-  if (/PIECE_USER_RESERVE_LOCK_FAILED/.test(joined) && backAt > LOCK_SWITCH_AFTER_MS) return 'locked';
-  if (preOpen && !/PIECE_INVENTORY_NONE/.test(joined)) return 'retry';
-  if (TAKEN_RE.test(joined)) return 'taken';
-  if (CARD_RE.test(joined)) return 'card';
-  return 'retry';
+  if (!(error instanceof MtopError) || error.ret.length !== 1) return 'unknown';
+  const ret = error.ret[0];
+  if (typeof ret !== 'string' || AMBIGUOUS_RET_RE.test(ret)) return 'unknown';
+  const code = ret.split('::', 1)[0];
+  if (code === 'FAIL_BIZ_ACTION_TOO_FREQUENT') return 'busy';
+  if (code === 'FAIL_BIZ_ORDER_CREATE_RATE_LIMIT') return 'cooldown';
+  const slot = slotRejection(error);
+  if (slot === 'taken') return 'taken';
+  if (slot === 'locked') {
+    if (code === 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED' && backAt > LOCK_SWITCH_AFTER_MS) return 'locked';
+    return preOpen ? 'retry' : 'taken';
+  }
+  if (code === 'FAIL_BIZ_DISCOUNT_INVALID') return preOpen ? 'retry' : 'card';
+  if (code === 'FAIL_BIZ_NOT_ON_SALE' || code === 'FAIL_BIZ_RESERVE_MAX_DAY_OFFSET') return 'retry';
+  return 'unknown';
 }
 
 export type ChainOptions = {
@@ -136,25 +159,46 @@ export type ChainOptions = {
   /** 过了这个服务器时刻不再补枪 */
   deadline: number;
   isAlive?: () => boolean;
+  maxPrice?: number;
+  maxCardPayment?: number;
+  allowFullPrice?: boolean;
+  /** 连续无货达到此次数，或一次明确锁失败，转入查询新库存。 */
+  refreshAfter?: number;
+  beforeCreate?: (candidate: SnipeCandidate) => void;
 };
 
 /**
- * 从第一个候选开始逐发建单，每发返回后立刻决定下一发：
- * 成功 → 结束；被订走 → 换下一个候选；锁失败且开售后才回 → 挪到末尾先打下一个；未开售等业务拒单 → 同一候选再打；
- * 名额被占（busy）→ 稍等 20ms 再打；卡/计价拒单 → 去掉折扣再打；
- * 超时 / 系统错误 / 成功冷却 → 结果未知，停。登录失效直接抛出。
+ * 逐发建单，只有确认未成交才会尝试下一次。无货或锁失败时按任务设置换场或回查。
+ * 仅明确授权才允许去掉折扣改为原价建单。
  */
 export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult> {
   const alive = o.isAlive ?? (() => true);
   const shots: Shot[] = [];
   const cands = o.candidates.map((c) => ({ ...c }));
+  const maxPrice = o.maxPrice ?? Number.MAX_SAFE_INTEGER;
+  let consecutiveTaken = 0;
   let i = 0;
   while (i < cands.length) {
     if (shots.length >= o.maxShots) return { kind: 'exhausted', reason: `打满 ${o.maxShots} 发`, shots };
-    if (o.now() > o.deadline) return { kind: 'exhausted', reason: '过了补枪截止时刻', shots };
     if (!alive()) return { kind: 'exhausted', reason: '任务已取消', shots };
 
     const c = cands[i];
+    const total = c.cells.reduce((n, cell) => n + cell.price, 0);
+    if (!validPrice(total, maxPrice) || c.cells.some((cell) => !validPrice(cell.price, maxPrice))) {
+      i++;
+      continue;
+    }
+    if (c.card && (
+      c.card.originPrice !== total ||
+      c.card.discountedPrice > total ||
+      !validPrice(c.card.discountedPrice, o.maxCardPayment ?? maxPrice)
+    )) {
+      c.card = null;
+    }
+    if (!c.card && o.allowFullPrice !== true) {
+      i++;
+      continue;
+    }
     const payload = buildOrderPayload({
       stadiumId: o.stadiumId,
       date: o.date,
@@ -163,26 +207,42 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
       discountItems: c.card?.discountItems,
       payment: c.card?.discountedPrice,
     });
+    if (o.beforeCreate) {
+      if (o.now() >= o.deadline) return { kind: 'exhausted', reason: '过了补枪截止时刻', shots };
+      o.beforeCreate(c);
+    }
     const sent = o.now();
+    if (sent >= o.deadline) return { kind: 'exhausted', reason: '过了补枪截止时刻', shots };
     const shot: Shot = { n: shots.length + 1, court: c.court, sentAt: sent - o.releaseAt, backAt: 0, result: '' };
     shots.push(shot);
     try {
       const r = await api.createOrder({ data: payload.data, sign: payload.sign });
       shot.backAt = o.now() - o.releaseAt;
       shot.arrivedAt = relative(traceTime(r.traceId), o.releaseAt);
+      if (typeof r.order?.orderId !== 'string' || !r.order.orderId.trim()) {
+        shot.result = '建单响应缺少订单号';
+        return { kind: 'unknown', reason: shot.result, shots };
+      }
       shot.result = 'SUCCESS';
       return { kind: 'ordered', candidate: c, order: r.order, payload, shots };
     } catch (error) {
       shot.backAt = o.now() - o.releaseAt;
       if (error instanceof LoginExpiredError) throw error;
-      shot.result = error instanceof MtopError ? error.ret.join(',') || error.message : (error as Error).message;
+      shot.result = error instanceof MtopError ? error.ret.join(',') || error.message : String(error);
       if (error instanceof MtopError) {
         shot.arrivedAt = relative(traceTime((error.detail as { traceId?: unknown } | undefined)?.traceId), o.releaseAt);
       }
-      // 拿不到到达时刻就用发出时刻（只会更早），宁可多当一次「未开售」重打
-      const preOpen = (shot.arrivedAt ?? shot.sentAt) < PRE_OPEN_GRACE_MS;
-      switch (classifyShot(error, preOpen, shot.backAt)) {
+      if (o.refreshAfter && slotRejection(error) === 'locked') {
+        return { kind: 'exhausted', reason: '锁失败，重新查询库存', shots };
+      }
+      const preOpen = !o.refreshAfter && (shot.arrivedAt ?? shot.sentAt) < PRE_OPEN_GRACE_MS;
+      const kind = classifyShot(error, preOpen, shot.backAt);
+      if (kind !== 'taken') consecutiveTaken = 0;
+      switch (kind) {
         case 'taken':
+          if (o.refreshAfter && ++consecutiveTaken >= o.refreshAfter) {
+            return { kind: 'exhausted', reason: `连续 ${consecutiveTaken} 次无货，重新查询库存`, shots };
+          }
           i += 1;
           break;
         case 'locked':
@@ -203,7 +263,7 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
       }
     }
   }
-  return { kind: 'exhausted', reason: '候选场都被订走了', shots };
+  return { kind: 'exhausted', reason: '没有剩余的合格候选', shots };
 }
 
 function relative(at: number | undefined, releaseAt: number): number | undefined {

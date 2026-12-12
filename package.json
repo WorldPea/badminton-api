@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "乐动力（阿里体育）场馆订场客户端：MTOP 签名 + 未支付订单，支付保持人工",
+  "description": "乐动力（阿里体育）场馆订场客户端：即时预约、定时抢场与捡漏，支持按次授权储值卡支付",
   "engines": {
     "node": ">=22.18"
   },
