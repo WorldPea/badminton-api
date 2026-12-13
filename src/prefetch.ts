@@ -1,6 +1,6 @@
 import { createApi, type Api, type MatrixCourt, type MatrixData } from './api.ts';
 import { LoginExpiredError, MtopClient, MtopError, type Credentials } from './mtop.ts';
-import { defaultTransport, fetchTransport, type Transport } from './transport.ts';
+import { defaultTransport, fetchTransport, type PrefetchLog, type Transport } from './transport.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import { choiceSelections, tileCourt, type Plan } from './select.ts';
 
@@ -12,9 +12,11 @@ export type Snapshot = { sent: number; received: number; records: MatrixCourt[] 
 
 export function orderTransport(credentials: Credentials, onOrderSent: (read: PrefetchRead) => void): Transport {
   const read: PrefetchRead = (params, signal, observe) => {
+    const prefetchLog: PrefetchLog = {};
     const client = new MtopClient({ ...credentials }, {
-      retryToken: false, observe, timeoutMs: QUERY_TIMEOUT_MS,
-      transport: (url, req) => fetchTransport(url, { ...req, signal }),
+      retryToken: false, timeoutMs: QUERY_TIMEOUT_MS,
+      observe: observe && (event => observe({ ...event, ...prefetchLog })),
+      transport: (url, req) => fetchTransport(url, { ...req, signal, prefetchLog }),
     });
     return createApi(client).matrixPrice(params);
   };

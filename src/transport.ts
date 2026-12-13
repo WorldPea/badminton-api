@@ -10,6 +10,11 @@ import zlib from 'node:zlib';
  * 由调用方按「结果未知」处理，绝不在这里重发（建单不能重放）。
  */
 
+export type PrefetchLog = {
+  status?: number;
+  code?: 'HTTP_UNAUTHORIZED' | 'HTTP_FORBIDDEN' | 'HTTP_RATE_LIMITED' | 'CLIENT_CANCELLED' | 'TIMEOUT';
+};
+
 export type TransportRequest = {
   method: 'GET' | 'POST';
   headers: Record<string, string>;
@@ -19,6 +24,8 @@ export type TransportRequest = {
   onSent?: () => void;
   /** 供独立 fetch 预取使用，不取消交易连接。 */
   signal?: AbortSignal;
+  /** 每次预取独享，只补充复盘字段，不改变抛给业务层的异常。 */
+  prefetchLog?: PrefetchLog;
 };
 
 export type TransportResponse = {
@@ -38,24 +45,37 @@ function timeoutError(ms: number): Error {
 
 export const fetchTransport: Transport = async (url, req) => {
   const timeout = AbortSignal.timeout(req.timeoutMs);
-  const res = await fetch(url, {
-    method: req.method,
-    headers: req.headers,
-    body: req.body,
-    signal: req.signal ? AbortSignal.any([req.signal, timeout]) : timeout,
-    redirect: req.signal ? 'error' : 'follow',
-  });
-  // 独立预取收到拒绝响应头后即停止，避免读正文超时掩盖限流或认证失败。
-  if (req.signal && [401, 403, 429].includes(res.status)) {
-    void res.body?.cancel().catch(() => {});
-    throw new Error(`库存预取被拒绝（HTTP ${res.status}）`);
+  const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
+  const log = req.prefetchLog;
+  try {
+    const res = await fetch(url, {
+      method: req.method,
+      headers: req.headers,
+      body: req.body,
+      signal,
+      redirect: req.signal ? 'error' : 'follow',
+    });
+    if (log) log.status = res.status;
+    // 独立预取收到拒绝响应头后即停止，避免读正文超时掩盖限流或认证失败。
+    if (req.signal && [401, 403, 429].includes(res.status)) {
+      if (log) log.code = res.status === 429 ? 'HTTP_RATE_LIMITED' : res.status === 403 ? 'HTTP_FORBIDDEN' : 'HTTP_UNAUTHORIZED';
+      void res.body?.cancel().catch(() => {});
+      throw new Error(`库存预取被拒绝（HTTP ${res.status}）`);
+    }
+    const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+    return {
+      status: res.status,
+      text: await res.text(),
+      setCookies: getSetCookie ? getSetCookie.call(res.headers) : [],
+    };
+  } catch (error) {
+    // 读取正文时超时也可能抛 AbortError，以组合信号的首次中止原因区分。
+    if (log && !log.code && signal.aborted && error instanceof Error && error.name === 'AbortError') {
+      if (signal.reason?.name === 'TimeoutError') log.code = 'TIMEOUT';
+      else if (signal.reason?.name === 'AbortError') log.code = 'CLIENT_CANCELLED';
+    }
+    throw error;
   }
-  const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
-  return {
-    status: res.status,
-    text: await res.text(),
-    setCookies: getSetCookie ? getSetCookie.call(res.headers) : [],
-  };
 };
 
 /** 连接阶段的失败：请求还没发出，可以安全地换 fetch 再发 */

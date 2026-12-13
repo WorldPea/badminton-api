@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createApi, type MatrixCourt } from './api.ts';
 import { LoginExpiredError, MtopClient, MtopError } from './mtop.ts';
 import { mtopPool } from './transport.ts';
+import type { RequestObservation } from './requestObservation.ts';
 import type { Plan } from './select.ts';
 import { orderTransport, prefetchBudget, startPrefetch, usableInventory, type PrefetchRead } from './prefetch.ts';
 
@@ -51,6 +52,59 @@ test('真实建单客户端只在写完建单后交出独立只读请求，不�
   sent = undefined;
   await api.createOrder({data: {}, sign: 'second'});
   assert.equal(typeof sent, 'function', '轮询中的每次建单写完都应能触发预取');
+});
+
+test('独立预取记录拒绝状态、主动取消、超时和网络错误，保留原异常且每次只记一条', async t => {
+  const auth = { xCentreToken: 'private-token', altySsoToken: 'private-auth', c: 'private-c_1' };
+  let reader: PrefetchRead | undefined;
+  t.mock.method(mtopPool, 'request', async (_path, req) => {
+    req.onSent?.();
+    return { status: 200, text: JSON.stringify({ ret: ['SUCCESS'], data: {} }), setCookies: [] };
+  });
+  const api = createApi(new MtopClient(auth, { transport: orderTransport(auth, read => { reader = read; }) }));
+  await api.createOrder({ data: {}, sign: 'private-sign' });
+  assert.ok(reader);
+  const params = { stadiumId: 1, propertyValueId: 2, date: '2099-12-20' };
+  const events: RequestObservation[] = [];
+  const log = (e: RequestObservation) => { events.push(e); throw Error('private-observer'); };
+  let reply: (signal: AbortSignal) => Response;
+  const fetches = t.mock.method(globalThis, 'fetch', async (_url, opts) => reply(opts.signal));
+  for (const status of [401, 403, 429]) {
+    reply = () => new Response('private-denial', { status });
+    await assert.rejects(reader(params, new AbortController().signal, log), new RegExp('HTTP ' + status));
+  }
+  for (const name of ['AbortError', 'TimeoutError']) {
+    const controller = new AbortController();
+    const original = new DOMException('private-reason', name);
+    reply = signal => { controller.abort(original); throw signal.reason; };
+    await assert.rejects(reader(params, controller.signal, log), e => e === original);
+  }
+  const network = new TypeError('private-network');
+  reply = () => { throw network; };
+  await assert.rejects(reader(params, new AbortController().signal, log), e => e === network);
+  reply = () => new Response(new ReadableStream({ start(c) { c.error(network); } }), {status: 502});
+  await assert.rejects(reader(params, new AbortController().signal, log), e => e === network);
+  const interrupted = new DOMException('private-body', 'AbortError');
+  for (const reason of ['TimeoutError', 'AbortError', 'no-signal']) {
+    const controller = new AbortController();
+    reply = () => new Response(new ReadableStream({ start(c) {
+      if (reason !== 'no-signal') controller.abort(new DOMException('private-cause', reason));
+      c.error(interrupted);
+    } }), { status: 200 });
+    await assert.rejects(reader(params, controller.signal, log), e => e === interrupted);
+  }
+  reply = () => Response.json({ret:['FAIL_SYS_TRAFFIC_LIMIT::private-description']});
+  await assert.rejects(reader(params, new AbortController().signal, log), MtopError);
+  reply = () => Response.json({ret:['SUCCESS'], data:{records:[]}});
+  assert.deepEqual((await reader(params, new AbortController().signal, log)).records, []);
+  assert.equal(fetches.mock.callCount(), 12);
+  assert.deepEqual(events.map(e => [e.status, e.code]), [
+    [401, 'HTTP_UNAUTHORIZED'], [403, 'HTTP_FORBIDDEN'], [429, 'HTTP_RATE_LIMITED'],
+    [undefined, 'CLIENT_CANCELLED'], [undefined, 'TIMEOUT'], [undefined, 'NETWORK_ERROR'],
+    [502, 'NETWORK_ERROR'], [200, 'TIMEOUT'], [200, 'CLIENT_CANCELLED'], [200, 'NETWORK_ERROR'],
+    [200, 'FAIL_SYS_TRAFFIC_LIMIT'], [200, 'SUCCESS'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /private-|signal|headers|reason/i);
 });
 
 const matrix = (): MatrixCourt[] => plan.courts.map(name => ({
