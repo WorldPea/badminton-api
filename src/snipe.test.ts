@@ -6,7 +6,7 @@ import type { Transport } from './transport.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { select, type Plan } from './select.ts';
-import { classifyShot, fireChain, prearm, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
+import { classifyShot, fireChain, prearm, selectionOf, shotsText, snipeTargets, traceTime, type ChainOptions, type SnipeCandidate } from './snipe.ts';
 
 function row(startTime: string, endTime: string, over: Partial<MatrixRow> = {}): MatrixRow {
   return {
@@ -278,11 +278,27 @@ test('fireChain：明确允许时储值卡被拒可去掉折扣按原价再打',
   assert.equal(r.kind === 'ordered' && r.candidate.card, null);
 });
 
+test('重试后仅明确无货或锁失败才交给库存重选，使用最终一发的时间和组合', async () => {
+  for (const [code, kind] of [['FAIL_BIZ_PIECE_INVENTORY_NONE', 'taken'], ['FAIL_BIZ_PIECE_LOCKED', 'locked']]) {
+    const { api, sent } = chainApi([
+      bizError('FAIL_BIZ_RESERVE_MAX_DAY_OFFSET'), bizError('FAIL_BIZ_NOT_ON_SALE'), bizError(code),
+    ]);
+    const r = await fireChain(api, opts([cand('B7'), cand('B4')], {
+      refreshAfter: 1, releaseAt: 1000, deadline: 2000, now: () => 1000 + sent.length * 200,
+    }));
+    assert.equal(r.kind, 'exhausted');
+    if (r.kind !== 'exhausted') return;
+    assert.deepEqual(r.rejected, { court: 'B7', window: ['20:00','22:00'], sent: 1400, kind });
+    assert.equal(sent.length, 3);
+  }
+});
+
 test('fireChain：打满发数就停', async () => {
   const notYet = bizError('FAIL_BIZ_NOT_ON_SALE::未开售');
   const { api, sent } = chainApi([notYet, notYet, notYet]);
   const r = await fireChain(api, opts([cand('B7')], { maxShots: 3 }));
   assert.equal(r.kind, 'exhausted');
+  if (r.kind === 'exhausted') assert.equal(r.rejected, undefined);
   assert.equal(sent.length, 3);
 });
 
@@ -386,9 +402,14 @@ test('明确锁失败立即回查，连续两次明确无货也应停止使用�
 
 test('已启用重查的任务，提前到达时明确卡价拒绝也不能原地重打失效卡价', async () => {
   const { api, sent } = chainApi([bizError('FAIL_BIZ_DISCOUNT_INVALID::优惠不可用'), 'ok']);
-  const r = await fireChain(api, opts([cand('B7')], { refreshAfter: 2, now: () => 50, allowFullPrice: false }));
+  let invalidated = false;
+  const r = await fireChain(api, opts([cand('B7')], {
+    refreshAfter: 2, now: () => 50, allowFullPrice: false,
+    onCardRejected: () => { invalidated = true; },
+  }));
   assert.equal(r.kind, 'exhausted');
   assert.equal(sent.length, 1);
+  assert.ok(invalidated);
 });
 
 test('原价授权仅允许待付单，超卡付上限时不使用该卡价', async () => {
@@ -434,4 +455,172 @@ test('fireChain：锁失败把这块场挪到末尾先打下一块，下一块�
     ['B5', 'B4', 'B5'].map((c) => JSON.stringify({ reserveIds: [`r-${c}`] })),
   );
   assert.equal(r.kind === 'ordered' && r.candidate.court, 'B5');
+});
+
+const weekendFlex = { ...weekend, courtsNeeded: 2, allowSingleFallback: true };
+const flexLimits = { allowSingleFallback: true, maxPrice: 50000, maxCardPayment: 44000, allowFullPrice: true, refreshAfter: 1 };
+
+test('灵活双场周日备单按时段只询最高优的一对，四格合并一单并还原两块场地', async () => {
+  const quotes: string[][] = [];
+  const api = {
+    matrixPrice: async () => ({ records: weekendRecords(false) }),
+    optimumDiscount: async ({ reserveItems, originalPrice }: { reserveItems: { reserveId: string }[]; originalPrice: number }) => {
+      quotes.push(reserveItems.map(r => r.reserveId));
+      return { ...cand('B7').card!, originPrice: originalPrice, discountedPrice: 44000 };
+    },
+  } as unknown as Api;
+  const candidates = await prearm(api, { ...DEFAULT_CONFIG, cardPay: true }, '2026-12-20', weekendFlex, () => {});
+  assert.deepEqual(candidates.map(c => c.court+'@'+c.window[0]), ['B7/B4@14:00','B4/B3@10:00','B7/B6@12:00','B7/B4@16:00']);
+  assert.equal(quotes.length, 4);
+  assert.deepEqual(quotes[0], ['B7-14','B7-15','B4-14','B4-15']);
+  const { api: writer, sent } = chainApi(['ok']);
+  const result = await fireChain(writer, opts(candidates, flexLimits));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payment, 44000);
+  assert.equal(sent[0].totalAmount, 50000);
+  assert.deepEqual(JSON.parse(sent[0].businessInfo as string).reserveIds, ['B7-14','B7-15','B4-14','B4-15']);
+  const selected = selectionOf(result.candidate);
+  assert.equal(selected.hours, 4);
+  assert.deepEqual(selected.plans.map(p => [p.court, p.cells.length]), [['B7',2],['B4',2]]);
+});
+
+test('灵活双场备单只有其他时段够两块时，不会先订更喜欢的单场', () => {
+  const records = weekendRecords(true);
+  assert.deepEqual(snipeTargets(records, weekendFlex).map(c => c.court+'@'+c.window[0]), ['B7/B6@10:00','B7/B6@12:00']);
+  for (const name of weekend.courts) {
+    if (name !== 'B3') records.find(c => c.name === name)!.rowList.forEach(r => { r.inventory = 0; });
+  }
+  assert.deepEqual(snipeTargets(records, weekendFlex).map(c => c.court+'@'+c.window[0]), ['B3@14:00','B3@10:00','B3@12:00','B3@16:00']);
+  for (const c of records) for (const r of c.rowList) r.price++;
+  assert.equal(snipeTargets(records, weekendFlex, 50000).length, 0);
+});
+
+function dualCandidate(): SnipeCandidate {
+  const a = cand('B7'), b = cand('B4');
+  return { ...a, court: 'B7/B4', cells: [...a.cells,...b.cells],
+    card: { ...a.card!, originPrice: 50000, discountedPrice: 44000 } };
+}
+
+test('灵活双场发单前拒绝不同时段、重复编号、同场拼单、第三块、超单场原价和无双场授权', async () => {
+  const bad = Array.from({length: 5}, dualCandidate);
+  bad[0].cells[1].startTime = '21:00';
+  bad[1].cells[1].reserveId = bad[1].cells[0].reserveId;
+  bad[2].cells[1].court = 'B7';
+  bad[3].cells.push(...cand('A7').cells);
+  bad[4].cells[1].price++;
+  bad[4].cells[0].price--;
+  const { api, sent } = chainApi(['ok']);
+  await fireChain(api, opts(bad, flexLimits));
+  assert.equal(sent.length, 0);
+  await fireChain(api, opts([dualCandidate()], { ...flexLimits, allowSingleFallback: false }));
+  assert.equal(sent.length, 0);
+});
+
+test('灵活双场预售只剩一块时，卡付至多 220、原价至多 250，授权不足不发单', async () => {
+  const expensive = cand('B7');
+  expensive.card!.discountedPrice = 22001;
+  const { api, sent } = chainApi(['ok']);
+  const outcome = await fireChain(api, opts([expensive], flexLimits));
+  assert.equal(outcome.kind, 'ordered');
+  assert.equal(outcome.candidate.card, null);
+  assert.equal(sent[0].payment, 25000);
+  const blocked = chainApi(['ok']);
+  await fireChain(blocked.api, opts([expensive], { ...flexLimits, allowFullPrice: false }));
+  const tooHigh = cand('B4', false);
+  tooHigh.cells[0].price++;
+  await fireChain(blocked.api, opts([tooHigh], flexLimits));
+  assert.equal(blocked.sent.length, 0);
+  const exact = chainApi(['ok']);
+  await fireChain(exact.api, opts([cand('B3')], flexLimits));
+  assert.equal(exact.sent[0].payment, 22000);
+});
+
+test('灵活双场明确无货后先查新库存，响应未知立即停止，均不提交过期备选', async () => {
+  const candidates = [dualCandidate(), cand('B5')];
+  for (const [error, expected] of [[bizError('FAIL_BIZ_PIECE_INVENTORY_NONE'), 'exhausted'], [new Error('timeout'), 'unknown']] as const) {
+    const {api, sent} = chainApi([error,'ok']);
+    const result = await fireChain(api, opts(candidates, flexLimits));
+    assert.equal(result.kind, expected);
+    assert.equal(sent.length, 1);
+  }
+});
+
+test('灵活双场同一窗口重复输入仍只有一组，缺页不能直接退回单块', () => {
+  const records = weekendRecords(false);
+  const plan = { ...weekendFlex, windows: [...weekendFlex.windows, ['14:00', '16:00'] as [string, string]] };
+  assert.equal(snipeTargets(records, plan).length, 4);
+  assert.equal(snipeTargets(records.slice(0, 1), plan).length, 0);
+});
+
+const orderedPlan: Plan = {
+  courts: ['B7','B4','B3','B2'], windows: [['14:00','18:00'],['10:00','12:00'],['14:00','16:00']],
+  courtsNeeded: 2, zoneFirst: true,
+  choices: [
+    { window:['14:00','18:00'], courts:['B7'] },
+    { window:['14:00','18:00'], courts:['B4'] },
+    { window:['10:00','12:00'], courts:['B4','B3'] },
+    { window:['10:00','12:00'], courts:['B4','B2'] },
+    { window:['10:00','12:00'], courts:['B3','B2'] },
+    { window:['14:00','16:00'], courts:['B7'] },
+  ],
+};
+const orderedLimits = { choices: orderedPlan.choices, maxPrice:50000, maxCardPayment:44000, allowFullPrice:true, refreshAfter:2 };
+
+test('明确整单逐项报价，B7 四小时无货接 B4 四小时，回包未知不切下一个', async () => {
+  const quotes: string[][] = [];
+  const api = {
+    matrixPrice: async () => ({ records: weekendRecords(false) }),
+    optimumDiscount: async ({reserveItems,originalPrice}: {reserveItems:{reserveId:string}[];originalPrice:number}) => {
+      quotes.push(reserveItems.map(item => item.reserveId));
+      return { ...cand('B7').card!, originPrice:originalPrice, discountedPrice:originalPrice*0.88 };
+    },
+  } as unknown as Api;
+  const candidates = await prearm(api, { ...DEFAULT_CONFIG, cardPay:true }, '2026-12-20', orderedPlan, () => {});
+  assert.deepEqual(candidates.map(c => [c.court, c.window.join('-')]), [
+    ['B7','14:00-18:00'], ['B4','14:00-18:00'], ['B4/B3','10:00-12:00'],
+    ['B4/B2','10:00-12:00'], ['B3/B2','10:00-12:00'], ['B7','14:00-16:00'],
+  ]);
+  assert.deepEqual(quotes, [
+    ['B7-14','B7-15','B7-16','B7-17'], ['B4-14','B4-15','B4-16','B4-17'],
+    ['B4-10','B4-11','B3-10','B3-11'], ['B4-10','B4-11','B2-10','B2-11'],
+    ['B3-10','B3-11','B2-10','B2-11'], ['B7-14','B7-15'],
+  ]);
+  const writer = chainApi([bizError('FAIL_BIZ_PIECE_INVENTORY_NONE'),'ok']);
+  const result = await fireChain(writer.api, opts(candidates, orderedLimits));
+  assert.equal(result.kind,'ordered');
+  assert.equal(result.candidate.court,'B4');
+  assert.deepEqual(writer.sent.map(d => d.payment),[44000,44000]);
+  assert.deepEqual(JSON.parse(writer.sent[1].businessInfo as string).reserveIds,['B4-14','B4-15','B4-16','B4-17']);
+  const unknown = chainApi([new Error('timeout'),'ok']);
+  assert.equal((await fireChain(unknown.api,opts(candidates,orderedLimits))).kind,'unknown');
+  assert.equal(unknown.sent.length,1);
+});
+
+test('明确整单发出前再次核对场号、组合、连续时长及授权限额，不自动拆单', async () => {
+  const all = weekendRecords(false);
+  const options = snipeTargets(all,weekend);
+  const one = (court:string, start:string) => options.find(o=>o.court===court&&o.window[0]===start)!;
+  const wrongSingle = { ...one('B4','14:00'), card:null };
+  const wrongPair = { ...one('B4','14:00'), court:'B4/B7', cells:[...wrongSingle.cells,...one('B7','14:00').cells], card:null };
+  const partial = { ...one('B7','14:00'), window: ['14:00','18:00'] as [string,string], card:null };
+  const allowedPair = { ...one('B4','10:00'), court:'B4/B3',
+    cells:[...one('B4','10:00').cells,...one('B3','10:00').cells], card:null };
+  const duplicate = structuredClone(allowedPair);
+  duplicate.cells[2].reserveId=duplicate.cells[0].reserveId;
+  const writer = chainApi(['ok']);
+  const result = await fireChain(writer.api, opts([wrongSingle,wrongPair,partial,duplicate,allowedPair], orderedLimits));
+  assert.equal(result.kind,'ordered');
+  assert.equal(result.candidate.court,'B4/B3');
+  assert.equal(writer.sent.length,1);
+  assert.equal(writer.sent[0].payment,50000);
+  const blocked = chainApi(['ok']);
+  await fireChain(blocked.api, opts([wrongSingle],{ ...orderedLimits, choices:[] }));
+  assert.equal(blocked.sent.length,0);
+  const capped = chainApi(['ok']);
+  const fallback = { ...one('B7','14:00'),card:{...cand('B7').card!,discountedPrice:22001} };
+  const single = await fireChain(capped.api,opts([fallback], orderedLimits));
+  assert.equal(single.kind,'ordered');
+  assert.equal(single.candidate.card,null);
+  assert.equal(capped.sent[0].payment,25000);
 });

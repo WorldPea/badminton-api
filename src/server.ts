@@ -18,7 +18,8 @@ import {
 import { cardDiscount, currentAccount, fetchMatrix, paymentNote, pickSelection } from './domain.ts';
 import { Scheduler, checkExistingOrder, type Task } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
-import type { Plan } from './select.ts';
+import { orderTransport, type PrefetchRead } from './prefetch.ts';
+import type { BookingChoice, Plan } from './select.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import { availabilityGrid, cellOf, isBookable } from './select.ts';
 import { addDays, dateFromMs, defaultWatchUntil, isWeekend, watchAnchorMs, watchCutoffBeforeStartMs, epochOf, formatMs, money, releaseEpoch, todayInTz } from './util.ts';
@@ -66,11 +67,12 @@ function readBody(req: http.IncomingMessage): Promise<Json> {
 
 let boundAccount: { token: string; key: string } | undefined;
 
-function client(observe?: (event: RequestObservation) => void, sample = false) {
+function client(observe?: (event: RequestObservation) => void, sample = false, onOrderSent?: (read: PrefetchRead) => void) {
   const credentials = loadCredentials();
   if (!credentials) throw new Error('还没有登录态，先运行 npm run token');
   const mtop = new MtopClient(credentials, {
     observe,
+    transport: onOrderSent ? orderTransport(credentials, onOrderSent) : undefined,
     retryToken: !sample,
     timeoutMs: sample ? 3000 : undefined,
     onRenew: sample ? undefined : (c) => {
@@ -131,6 +133,7 @@ function grid(records: MatrixCourt[], courts?: string[], cardPrice = new Map<num
           : {
               bookable: cell.bookable,
               onSale: cell.onSale,
+              ...(cell.onSale ? {} : { inventory: cell.inventory, locked: cell.locked }),
               price: cell.price,
               cardPrice: cell.bookable ? (cardPrice.get(cell.price) ?? null) : null,
               startTime: cell.startTime,
@@ -162,7 +165,41 @@ function bookingDate(value: unknown): string {
   return date;
 }
 
-function planFromBody(body: Json, config: AppConfig): Plan {
+/** 每一项是可独立成交的一张订单。窗口、场地并集仅供查库存和检查本人订单。 */
+function orderedPlan(body: Json): Plan {
+  if (!Array.isArray(body.choices) || !body.choices.length || !body.replaceId || body.mode === 'watch' ||
+      !isWeekend(bookingDate(body.date)) ||
+      ['windows','window','courts','courtsNeeded','zoneFirst','allowSingleFallback'].some(k => body[k] !== undefined)) {
+    throw new Error('指定组合仅用于替换周末定时任务，不能同时提供其他选场规则');
+  }
+  const choices: BookingChoice[] = [];
+  const seen = new Set<string>();
+  for (const item of body.choices) {
+    const { window, courts } = item ?? {};
+    if (!Array.isArray(window) || window.length !== 2 ||
+        !window.every(t => typeof t === 'string' && /^1[02468]:00$/.test(t)) ||
+        !Array.isArray(courts) || ![1, 2].includes(courts.length) ||
+        courts.some(c => typeof c !== 'string' || !/^[BA][2-7]$/.test(c)) || new Set(courts).size !== courts.length) {
+      throw new Error('请核对每组的场地、起止时刻和块数');
+    }
+    const hours = Number(window[1].slice(0, 2)) - Number(window[0].slice(0, 2));
+    const key = window.join('-') + '/' + [...courts].sort().join('/');
+    if (seen.has(key) || (hours !== 2 && !(hours === 4 && courts.length === 1))) {
+      throw new Error('不接受重复组合或超过四个场地小时的订单');
+    }
+    seen.add(key);
+    choices.push({ window: [window[0], window[1]], courts: [...courts] });
+  }
+  const windows = [...new Map(choices.map(c => [c.window.join('-'), c.window])).values()];
+  const courts = [...new Set(choices.flatMap(c => c.courts))];
+  return { choices, courts, windows, courtsNeeded: Math.max(...choices.map(c => c.courts.length)), zoneFirst: true };
+}
+
+function planFromBody(body: Json, config: AppConfig, task = false): Plan {
+  if (body.choices !== undefined) {
+    if (!task) throw new Error('指定组合仅用于定时任务');
+    return orderedPlan(body);
+  }
   if (body.windows !== undefined && body.window !== undefined) throw new Error('不能同时提交单时段和多时段');
   const windows = body.windows === undefined ? [body.window ?? config.plan.windows[0]] : body.windows;
   if (!Array.isArray(windows) || !windows.length) throw new Error('缺少有效时段');
@@ -181,17 +218,24 @@ function planFromBody(body: Json, config: AppConfig): Plan {
     throw new Error('请核对场地列表和所需块数，场地不能重复');
   }
   if (body.zoneFirst !== undefined && typeof body.zoneFirst !== 'boolean') throw new Error('选场偏好无效');
+  if (body.allowSingleFallback !== undefined && typeof body.allowSingleFallback !== 'boolean') throw new Error('单场回退选项无效');
   const zoneFirst = body.zoneFirst === true;
+  const allowSingleFallback = body.allowSingleFallback === true;
+  if (allowSingleFallback && (!task || !zoneFirst || courtsNeeded !== 2)) {
+    throw new Error('单场回退仅适用于周末优先两块的预约任务');
+  }
   if (zoneFirst) {
     const allowed = ['14:00-16:00', '10:00-12:00', '12:00-14:00', '16:00-18:00'];
-    if (courtsNeeded !== 1 || !isWeekend(bookingDate(body.date)) || courts.some(c => !/^[BA][2-7]$/.test(c)) ||
-        windows.some(w => !allowed.includes(w.join('-')))) throw new Error('周末模式仅支持白天四个时段和 B2–B7、A2–A7 中的一块场');
+    if ((!allowSingleFallback && courtsNeeded !== 1) || !isWeekend(bookingDate(body.date)) ||
+        courts.some(c => !/^[BA][2-7]$/.test(c)) || windows.some(w => !allowed.includes(w.join('-')))) {
+      throw new Error('周末模式仅支持白天四个时段和 B2–B7、A2–A7，可选单场或两块优先');
+    }
     windows.sort((a, b) => allowed.indexOf(a.join('-')) - allowed.indexOf(b.join('-')));
     courts.sort((a, b) => b.localeCompare(a));
   } else if (windows.length > 1 && body.mode !== 'watch') {
-    throw new Error('定时多时段请明确使用周末单块模式');
+    throw new Error('定时多时段请明确使用周末模式');
   }
-  return { windows: windows as Plan['windows'], courts, courtsNeeded, zoneFirst };
+  return { windows: windows as Plan['windows'], courts, courtsNeeded, zoneFirst, allowSingleFallback };
 }
 
 function cents(value: unknown, ceiling: number): number {
@@ -216,7 +260,7 @@ async function bookingOptions(body: Json, config: AppConfig, getAccount: () => P
 }
 
 const scheduler = new Scheduler({
-  getApi: (observe, sample) => ({ ...client(observe, sample), config: loadConfig() }),
+  getApi: (observe, sample, onOrderSent) => ({ ...client(observe, sample, onOrderSent), config: loadConfig() }),
   replayDir: path.join(DATA_DIR, 'replays'),
   onEvent: (line) => console.log(`[task] ${line}`),
 });
@@ -394,7 +438,9 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const config = loadConfig();
     const date = bookingDate(body.date);
     if (body.mode !== undefined && !['watch', 'release'].includes(String(body.mode))) throw new Error('任务模式不正确');
-    const plan = planFromBody(body, config);
+    const plan = planFromBody(body, config, true);
+    if (body.replaceId !== undefined && (typeof body.replaceId !== 'string' || !body.replaceId ||
+        (!plan.allowSingleFallback && !plan.choices) || body.mode === 'watch')) throw new Error('只能调整等待中的周末定时任务');
     if (!plan.courts.length) throw new Error('场地列表为空');
     const mobile = String(body.mobile ?? config.contactMobile ?? '').trim();
     if (!/^1[3-9]\d{9}$/.test(mobile)) throw new Error('手机号格式不对');
@@ -455,7 +501,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
         !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(at)) throw new Error('开售时间无效');
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
-    const task = scheduler.create({
+    const input = {
       date,
       plan,
       mobile,
@@ -465,7 +511,10 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       fast: body.fast === true,
       timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
       intervalMs: bounded(body.intervalMs, 300, 300, 5000),
-    });
+    };
+    const task = typeof body.replaceId === 'string'
+      ? scheduler.upgradeWaiting(body.replaceId, input)
+      : scheduler.create(input);
     return { task: visibleTask(task) };
   },
 

@@ -15,6 +15,7 @@ const state = {
   watchUntilManual: false,
   orderLive: new Map(),
   ordersSeq: 0,
+  matrixSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -126,43 +127,88 @@ function renderDates() {
 
 async function loadMatrix() {
   if (!state.date) return;
+  const seq = ++state.matrixSeq;
+  $('matrix').innerHTML = '';
+  $('matrix-fold').hidden = true;
   $('matrix-hint').textContent = '加载中…';
   try {
     const data = await api(`/api/matrix?date=${state.date}`);
+    if (seq !== state.matrixSeq) return;
     renderMatrix(data);
   } catch (error) {
+    if (seq !== state.matrixSeq) return;
     $('matrix-hint').textContent = error.message;
-    $('matrix').innerHTML = '';
   }
 }
 
 function renderMatrix(data) {
   const table = $('matrix');
   table.innerHTML = '';
+  let inStock = 0;
+  let outOfStock = 0;
+  let unknown = 0;
+  let locked = 0;
+  let bookable = 0;
+  const folded = data.rows.filter(r => FOLDED_COURTS.has(r.court));
+  const zoneOrder = { B: 0, A: 1, V: 2 };
+  const visible = data.rows
+    .filter(r => state.foldOpen.matrix || !FOLDED_COURTS.has(r.court))
+    .map(row => ({ ...row, ...parseCourtKey(row.court) }))
+    .sort((a, b) => (zoneOrder[a.group] ?? 3) - (zoneOrder[b.group] ?? 3)
+      || a.group.localeCompare(b.group) || a.num - b.num);
+  const cells = visible.flatMap(row => row.cells).filter(Boolean);
+  const onSale = cells.filter(c => c.onSale).length;
+  const pre = cells.length - onSale;
+  const mixed = onSale > 0 && pre > 0;
+
+  function highlightColumn(event) {
+    const column = event.currentTarget.cellIndex;
+    for (const row of table.rows) row.cells[column].classList.toggle('col-hover', event.type === 'mouseenter');
+  }
+  function markColumn(cell, index) {
+    if (index && visible[index].group !== visible[index - 1].group) cell.dataset.zoneStart = 'true';
+    cell.onmouseenter = cell.onmouseleave = highlightColumn;
+  }
   const head = document.createElement('tr');
-  // 表头只给开始时刻；合并格（如 20:00-22:00）要写出结束时刻，否则看着像 1 小时
-  const minutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
-  const headLabel = (start, i) => {
-    const end = data.rows.map((r) => r.cells[i]?.endTime).find(Boolean);
-    return end && minutes(end) - minutes(start) > 60 ? `${start}–${end}` : start;
-  };
-  head.innerHTML = '<th class="court">场地</th>' + data.columns.map((c, i) => `<th>${headLabel(c, i)}</th>`).join('');
+  function heading(label) {
+    const th = document.createElement('th');
+    th.scope = 'col';
+    th.textContent = label;
+    head.appendChild(th);
+    return th;
+  }
+  heading('时间');
+  visible.forEach((row, index) => markColumn(heading(row.court), index));
+  const totalHead = heading(mixed ? '可订 / 库存' : onSale ? '可订' : '有库存');
+  totalHead.className = 'remaining';
+  totalHead.title = '只统计当前显示的场地。未开售库存不含锁定场地，+ 表示另有库存未知的场地。';
   table.appendChild(head);
 
-  for (const row of data.rows) {
+  for (const [i, start] of data.columns.entries()) {
     const tr = document.createElement('tr');
-    tr.hidden = FOLDED_COURTS.has(row.court) && !state.foldOpen.matrix;
-    const name = document.createElement('td');
-    name.className = 'court';
-    name.textContent = row.court;
-    tr.appendChild(name);
-    for (const cell of row.cells) {
+    if (i > 0 && start.endsWith(':00') && Number(start.slice(0, 2)) % 2 === 0) tr.dataset.timeBreak = 'true';
+    const time = document.createElement('th');
+    time.scope = 'row';
+    // 同一起点的场次时长不一致时，结束时间以各格详情为准。
+    const ends = new Set(visible.map(row => row.cells[i]?.endTime).filter(Boolean));
+    time.textContent = ends.size === 1 ? `${start}–${[...ends][0]}` : start;
+    tr.appendChild(time);
+    let available = 0;
+    let stockCount = 0;
+    let missing = 0;
+    let hasSale = false;
+    let hasPre = false;
+    for (const [index, row] of visible.entries()) {
+      const cell = row.cells[i];
       const td = document.createElement('td');
+      markColumn(td, index);
+      if (cell?.onSale) hasSale = true;
       if (cell) td.title = `${row.court} ${cell.startTime}-${cell.endTime}`;
       if (!cell) {
         td.className = 'cell empty';
         td.textContent = '·';
       } else if (cell.bookable) {
+        available++;
         td.className = 'cell ok';
         td.dataset.tier = cell.price <= 6000 ? 1 : cell.price <= 9000 ? 2 : cell.price <= 13000 ? 3 : 4;
         td.title = `${row.court} ${cell.startTime}-${cell.endTime}${cell.cardPrice != null ? ` · 储值卡 ${money(cell.cardPrice)}` : ''} · 点击填入抢场`;
@@ -182,15 +228,39 @@ function renderMatrix(data) {
         td.className = 'cell taken';
         td.textContent = cell.label;
       } else {
+        hasPre = true;
+        const stock = cell.inventory === 1 ? '有' : cell.inventory === 0 ? '无' : '？';
         td.className = 'cell off';
-        td.textContent = '';
+        td.dataset.stock = stock;
+        td.textContent = stock + (cell.locked ? '·锁' : '');
+        td.title += ` · 未开售 · ${stock === '？' ? '库存未知' : stock + '库存'}${cell.locked ? ' · 已锁定' : ''}`;
+        td.setAttribute('aria-label', td.title);
+        if (cell.inventory === 1) {
+          inStock++;
+          if (cell.locked) locked++;
+          else stockCount++;
+        } else if (cell.inventory === 0) outOfStock++;
+        else missing++;
       }
       tr.appendChild(td);
     }
+    const remaining = document.createElement('td');
+    remaining.className = 'remaining';
+    const saleCount = hasSale ? String(available) : '—';
+    const preCount = !hasPre ? '—' : missing ? (stockCount ? stockCount + '+' : '？') : String(stockCount);
+    remaining.textContent = mixed ? `${saleCount} / ${preCount}` : onSale ? saleCount : preCount;
+    remaining.title = [
+      time.textContent, hasSale && `可订 ${available} 块`,
+      hasPre && `未开售有库存且未锁定 ${stockCount} 块`, missing && `库存未知 ${missing} 块`,
+    ].filter(Boolean).join(' · ');
+    remaining.setAttribute('aria-label', remaining.title);
+    remaining.dataset.positive = String(available + stockCount > 0);
+    tr.appendChild(remaining);
+    bookable += available;
+    unknown += missing;
     table.appendChild(tr);
   }
 
-  const folded = data.rows.filter((r) => FOLDED_COURTS.has(r.court));
   const foldedBookable = folded.reduce((n, r) => n + r.cells.filter((c) => c?.bookable).length, 0);
   const fold = $('matrix-fold');
   fold.hidden = !folded.length;
@@ -202,10 +272,12 @@ function renderMatrix(data) {
     renderMatrix(data);
   };
 
-  const s = data.summary;
-  $('matrix-hint').textContent = s.onSale
-    ? `${data.date}｜${s.bookable}/${s.cells} 格可订 · 点击可订格快速填入抢场`
-    : `${data.date}｜还没开售`;
+  const legend = $('matrix-legend');
+  legend.dataset.sale = String(onSale > 0);
+  legend.dataset.pre = String(pre > 0);
+  $('matrix-hint').textContent = onSale
+    ? `${data.date}｜当前显示 ${bookable}/${onSale} 格可订 · 点击可订格快速填入抢场`
+    : `${data.date}｜未开售 · 有库存 ${inStock} 格${locked ? `（含锁定 ${locked} 格）` : ''}，无库存 ${outOfStock} 格${unknown ? `，未知 ${unknown} 格` : ''}`;
 
   const courts = data.rows.map((r) => r.court);
   if (courts.length) {
@@ -229,18 +301,22 @@ function setBookMode(mode) {
     btn.setAttribute('aria-selected', String(btn.dataset.modeSet === state.mode));
   });
   syncWeekendPlan();
-  syncPayment();
   if (state.tasks) renderTasks({ tasks: state.tasks });
 }
 
 function syncWeekendPlan() {
   const active = $('weekend-plan').checked;
+  if (!active && $('weekend-pair').checked) {
+    $('weekend-pair').checked = false;
+    $('card-pay').checked = false;
+  }
   $('book-panel').dataset.weekend = String(active);
   $('weekend-summary').hidden = !active;
   $('save-defaults').disabled = active;
   setCourtPopover(false);
   syncWatchUntil();
   updateWatchPreview();
+  syncPayment();
 }
 
 function syncPayment() {
@@ -250,6 +326,14 @@ function syncPayment() {
   if (card.disabled) card.checked = false;
   $('card-options').hidden = !card.checked;
   if (!card.checked) $('allow-full-price').checked = false;
+  const flex = $('weekend-plan').checked && $('weekend-pair').checked;
+  $('weekend-limits').hidden = !flex;
+  if (flex) {
+    const max = Number($(state.mode === 'watch' ? 'watch-max' : 'task-max').value);
+    const cardMax = card.checked ? Math.round(Number($('card-max').value) * 100) : undefined;
+    $('weekend-limits').textContent = '下方金额为双场总额，单场减半。' +
+      flexLimits(Math.round(max * 100), cardMax).join('。');
+  }
   $('book').textContent = card.checked ? '下单并扣储值卡' : '下单（待付款）';
   $('payment-hint').textContent = !book ? '只探路，不建单也不付款。勾选自动建单后可选支付方式。'
     : card.checked ? '仅在卡价不超过扣款上限时自动支付。未允许原价建单时，缺少合格卡价就不订。'
@@ -460,6 +544,14 @@ function confirmBooking(payload, action) {
     }
   }
   const slots = (payload.windows ?? [payload.window]).map((w) => w.join('–')).join(' › ');
+  if (isFlexPlan(payload)) {
+    const limits = flexLimits(Math.round(payload.maxPrice * 100),
+      payload.cardPay ? Math.round(payload.maxCardPayment * 100) : undefined);
+    const payment = !payload.cardPay ? '按原价建待付款单，需到小程序支付。'
+      : '允许自动扣储值卡。无合格卡价时' + (payload.allowFullPrice ? '按原价建待付款单。' : '不建单。');
+    return confirm(`${action} · ${payload.date} ${weekday(payload.date)}\n优先同一时段 2 块，四个时段均凑不齐再订 1 块。只建一单。\n` +
+      `先 B 区再 A 区，区内按时段选场。\n${slots}\n${payload.courts.join(' › ')}\n${limits.join('\n')}\n${payment}`);
+  }
   const payment = payload.cardPay
     ? `允许自动扣储值卡，最高 ¥${payload.maxCardPayment}。无合格卡价时${payload.allowFullPrice ? '按原价建待付款单' : '不建单'}。`
     : '按原价建待付款单，需到小程序支付。';
@@ -657,13 +749,15 @@ async function addTask(watch) {
   const button = $(watch ? 'watch-add' : 'task-add');
   if (button.disabled) return;
   const weekend = $('weekend-plan').checked;
+  const flex = weekend && $('weekend-pair').checked;
   const date = $('task-date').value;
   if (!date) return toast('先选目标日期');
   if (weekend && !isWeekendDate(date)) return toast('四时段预约仅限周六、周日');
   const payload = {
     date,
     ...(weekend
-      ? { windows: WEEKEND_WINDOWS, courts: WEEKEND_COURTS, courtsNeeded: 1, zoneFirst: true }
+      ? { windows: WEEKEND_WINDOWS, courts: WEEKEND_COURTS, courtsNeeded: flex ? 2 : 1, zoneFirst: true,
+          ...(flex ? { allowSingleFallback: true } : {}) }
       : { window: [$('from').value, $('to').value], courts: state.selectedCourts, courtsNeeded: state.courtsNeeded }),
     mobile: $('mobile').value.trim(),
     confirm: $(watch ? 'watch-confirm' : 'task-confirm').checked,
@@ -1136,6 +1230,11 @@ $('weekend-plan').onchange = () => {
   state.watchUntilManual = false;
   syncWeekendPlan();
 };
+$('weekend-pair').onchange = () => {
+  if (!$('weekend-pair').checked) $('card-pay').checked = false;
+  syncPayment();
+};
+for (const id of ['task-max', 'watch-max', 'card-max']) $(id).oninput = syncPayment;
 for (const id of ['task-confirm', 'watch-confirm', 'card-pay']) $(id).onchange = syncPayment;
 document.querySelectorAll('[data-mode-set]').forEach((btn) => {
   btn.onclick = () => setBookMode(btn.dataset.modeSet);

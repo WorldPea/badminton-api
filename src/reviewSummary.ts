@@ -6,7 +6,7 @@ type Plan = Extract<ReplayEvent, { kind: 'plan' }>;
 type Request = Extract<ReplayEvent, { kind: 'request' | 'sending' }>;
 const phase = {
   waiting: '等待', preflight: '预检', prearm: '备单', calibration: '校时', snipe: '准点',
-  poll: '轮询', watch: '捡漏', sample: '补采', finish: '收尾',
+  prefetch: '库存预取', poll: '轮询', watch: '捡漏', sample: '补采', finish: '收尾',
 };
 const label = (s: string) => /^[\p{Script=Han}，。 、（）？！0-9]{1,60}$/u.test(s) && !/\d{6}/.test(s) ? s : '待核对';
 const responseCode = (s?: string) => s && /^[A-Z_]{1,96}$/.test(s) ? s : '未知';
@@ -38,6 +38,7 @@ type Seen = { sent: number; first?: string; last?: string; empty?: string; lock?
 function inventory(plan: Plan, requests: Request[], lines: string[]): void {
   const snapshots = new Map<string, ObservedCell[]>();
   const seen = new Map<string, Seen>();
+  const targets = plan.choices ?? plan.courts.flatMap(c => plan.windows.map(window => ({ courts: [c], window })));
   let samples = 0;
   let early = 0;
   let first: Request | undefined;
@@ -50,24 +51,22 @@ function inventory(plan: Plan, requests: Request[], lines: string[]): void {
     const at = local(req.received, req, plan.releaseAt);
     const grouped = Map.groupBy(cells, c => c.court);
     let full = false;
-    for (const [court, rows] of grouped) {
-      if (!plan.courts.includes(court)) continue;
-      for (const window of plan.windows) {
-        const state = availability(rows, window);
-        if (!state) continue;
-        const key = slot(court, window);
-        const s: Seen = seen.get(key) ?? { sent: req.sent };
-        if (s.sent > req.sent) continue;
-        s.sent = req.sent;
-        seen.set(key, s);
-        full = true;
-        if (state === '可订') {
-          if (s.empty || s.lock) s.restored = true;
-          s.first ??= at;
-          s.last = at;
-        } else if (state === '无货') s.empty ??= at;
-        else if (state === '锁定') s.lock ??= at;
-        else s.own ??= at;
+    for (const { courts, window } of targets) {
+      const states = courts.map(c => availability(grouped.get(c) ?? [], window));
+      if (!states.length || states.includes(undefined)) continue;
+      const key = slot(courts.join('/'), window);
+      const s: Seen = seen.get(key) ?? { sent: req.sent };
+      if (s.sent > req.sent) continue;
+      s.sent = req.sent;
+      seen.set(key, s);
+      full = true;
+      if (states.includes('本人订单')) s.own ??= at;
+      else if (states.includes('锁定')) s.lock ??= at;
+      else if (states.includes('无货')) s.empty ??= at;
+      else {
+        if (s.empty || s.lock) s.restored = true;
+        s.first ??= at;
+        s.last = at;
       }
     }
     if (full) {
@@ -103,20 +102,38 @@ export function reviewSummary(events: ReplayEvent[]): string {
   if (!plan) return '# 预约复盘\n\n缺少任务信息，无法还原。\n';
   const t = plan.releaseAt;
   const end = events.findLast(e => e.kind === 'end');
+  const flex = plan.zoneFirst && plan.courtsNeeded === 2 && plan.allowSingleFallback === true;
+  const booked = end?.court && end.window && slot(end.court, end.window);
+  const count = (flex || plan.choices) && booked && booked !== '场次未知' && end?.court ? end.court.split('/').length + ' 块' : '';
   const result = end
-    ? [label(end.outcome), end.court && end.window && slot(end.court, end.window), end.payment && label(end.payment), end.amount != null && money(end.amount)].filter(Boolean).join(' · ')
+    ? [label(end.outcome), count, booked, end.payment && label(end.payment), end.amount != null && money(end.amount)].filter(Boolean).join(' · ')
     : '监控已启用，等待结果';
-  const bounds = !plan.confirm ? '只探路' : '原价上限 ' + money(plan.maxPrice) +
-    (plan.cardPay && plan.maxCardPayment != null
-      ? '，扣卡上限 ' + money(plan.maxCardPayment) + (plan.allowFullPrice ? '，允许原价建待付单' : '，仅接受卡价')
-      : '，手动付款');
+  const caps = (divisor: number) => '原价上限 ' + money(Math.floor(plan.maxPrice / divisor)) +
+    (plan.cardPay && plan.maxCardPayment != null ? '，扣卡上限 ' + money(Math.floor(plan.maxCardPayment / divisor)) : '');
+  const totals = plan.choices?.map(c => c.courts.length * (parseInt(c.window[1], 10) - parseInt(c.window[0], 10)));
+  const limits = totals
+    ? [4, 2].filter(hours => totals.includes(hours)).map(hours => `合计 ${hours} 小时，` + caps(4 / hours)).join('。')
+    : flex ? '双场' + caps(1) + '。单场' + caps(2) : caps(1);
+  const bounds = !plan.confirm ? '只探路' : limits +
+    (plan.cardPay ? (plan.allowFullPrice ? '，允许原价建待付单' : '，仅接受卡价') : '，手动付款');
   const lines = [
     '# 预约复盘 · ' + plan.date, '', '**' + result + '**', '',
     '- ' + (plan.mode === 'watch' ? '开始捡漏' : '计划开售') + ' ' + formatMs(t) + '（北京时间）',
-    '- ' + plan.courtsNeeded + ' 块 · ' + plan.windows.map(w => w.join('–')).join(' → '),
-    '- ' + (plan.zoneFirst ? '区域优先 · ' : '') + plan.courts.join(' → '),
-    '- ' + bounds,
   ];
+  if (plan.choices) {
+    const ordered = plan.choices.map((c, i) => `${i + 1}. ${slot(c.courts.join('/'), c.window)}`);
+    lines.push('- ' + bounds, '- 按指定顺序，只订一组', '', ...ordered.slice(0, 5), '');
+    if (ordered.length > 5) {
+      const rest = totals!.slice(5).every(h => h === 2) ? '单场兜底' : '后续候选';
+      lines.push('<details>', `<summary>${rest}（${ordered.length - 5} 组）</summary>`, '', ...ordered.slice(5), '', '</details>', '');
+    }
+  } else {
+    lines.push(
+      '- ' + (flex ? '同一时段 2 块优先，1 块兜底' : plan.courtsNeeded + ' 块') + ' · ' + plan.windows.map(w => w.join('–')).join(' → '),
+      '- ' + (plan.zoneFirst ? '区域优先 · ' : '') + plan.courts.join(' → '),
+      '- ' + bounds,
+    );
+  }
   const aim = events.findLast(e => e.kind === 'aim');
   if (aim) lines.push('- 计划发出 ' + relative(aim.sendAt, t) + ' ms，预计到达 ' + signed(aim.marginMs) + ' ms');
   const prep = events.findLast(e => e.kind === 'candidates');
@@ -129,7 +146,7 @@ export function reviewSummary(events: ReplayEvent[]): string {
   for (const e of events) {
     if (e.kind === 'clock') lines.push('- 校时偏差 ' + signed(e.offset) + ' ms，最短往返 ' + Math.round(e.rtt) + ' ms，样本 ' + e.samples + ' 个');
     if (e.kind === 'choice') choice = slot(e.court, e.window);
-    if (e.kind === 'request') requests.push(e);
+    if (e.kind === 'request' && (e.phase !== 'prefetch' || e.received != null)) requests.push(e);
     if (e.kind !== 'request' && e.kind !== 'sending') continue;
     const pay = e.api === 'trade.pay.startCardPay';
     if (!pay && e.api !== 'trade.order.create') continue;
@@ -157,10 +174,21 @@ export function reviewSummary(events: ReplayEvent[]): string {
   lines.push('', '## 建单与支付', '', '相对' + (plan.mode === 'watch' ? '捡漏开始' : '开售') + '的毫秒数，† 表示未校时的本机时间。网关收到请求的时间仅在回包包含该证据时显示。', '');
   if (rows.length) lines.push('| 场地与时段 | 发出 / 网关收到 / 返回 | 往返 | 金额 | 接口回包 |', '|---|---|---|---|---|', ...rows);
   else lines.push('未记录到建单或支付请求。');
+  const prefetch = requests.filter(r => r.phase === 'prefetch' && r.api === 'reserve.matrix.price');
+  if (prefetch.length) {
+    const hits = stages.filter(e => e.code === '采用预取库存').length;
+    lines.push('', '## 库存预取', '', `采用预取库存 ${hits} 次。`, '',
+      '| 轮次 | 相对开售发出 ms | 相对开售返回 ms | 耗时 ms | 结果 |', '|---|---|---|---|---|');
+    for (const [i, r] of prefetch.entries()) {
+      const elapsed = r.elapsedMs == null ? '未知' : Math.round(r.elapsedMs);
+      lines.push('| ' + [i + 1, local(r.sent, r, t), local(r.received, r, t), elapsed, responseCode(r.code)].join(' | ') + ' |');
+    }
+  }
   inventory(plan, requests, lines);
   if (requests.length) {
     lines.push('', '## 请求统计', '', '| 接口 | 回包或异常次数 | 中位耗时 ms | 最长耗时 ms | 非成功码 |', '|---|---|---|---|---|');
-    for (const [api, items] of Map.groupBy(requests, r => r.api)) {
+    const group = (r: Request) => prefetch.length && r.api === 'reserve.matrix.price' ? r.api + '（' + phase[r.phase] + '）' : r.api;
+    for (const [api, items] of Map.groupBy(requests, group)) {
       const times = items.flatMap(i => i.elapsedMs == null ? [] : [i.elapsedMs]).sort((a, b) => a - b);
       const mid = Math.floor(times.length / 2);
       const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;

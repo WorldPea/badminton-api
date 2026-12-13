@@ -1,14 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Task } from './scheduler.ts';
+import type { BookingChoice } from './select.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import { reviewSummary } from './reviewSummary.ts';
 
 type Data =
   | (RequestObservation & { sameAs?: number; sampleOffset?: number })
-  | { kind: 'plan'; date: string; releaseAt: number; mode: string; windows: string[][]; courts: string[];
+  | { kind: 'plan'; date: string; releaseAt: number; mode: string; windows: string[][]; courts: string[]; choices?: BookingChoice[];
       maxPrice: number; maxCardPayment?: number; cardPay: boolean; allowFullPrice: boolean;
-      confirm: boolean; fast: boolean; zoneFirst: boolean; courtsNeeded: number; restored: boolean }
+      confirm: boolean; fast: boolean; zoneFirst: boolean; courtsNeeded: number; allowSingleFallback?: boolean; restored: boolean }
   | { kind: 'clock'; offset: number; rtt: number; samples: number }
   | { kind: 'aim'; sendAt: number; marginMs: number }
   | { kind: 'candidates'; options: { court: string; window: string[]; original: number; quote?: number }[] }
@@ -16,7 +17,7 @@ type Data =
   | { kind: 'stage'; code: string }
   | { kind: 'end'; outcome: string; payment?: string; court?: string; window?: string[]; amount?: number };
 
-export type Phase = 'waiting' | 'preflight' | 'prearm' | 'calibration' | 'snipe' | 'poll' | 'watch' | 'sample' | 'finish';
+export type Phase = 'waiting' | 'preflight' | 'prearm' | 'calibration' | 'snipe' | 'prefetch' | 'poll' | 'watch' | 'sample' | 'finish';
 export type ReplayEvent = { at: number; phase: Phase; offsetMs?: number } & Data;
 
 const courtName = (name: string) => /^[ABV]\d{1,2}$/.test(name);
@@ -25,7 +26,7 @@ const hour = (time: string) => /^\d\d:\d\d$/.test(time);
 /** 复盘只接收脱敏投影。按任务串行异步追加，不在下单路径等待文件系统。 */
 export class Replay {
   private base: string;
-  private plan: Extract<Data, { kind: 'plan' }>;
+  private plan!: Extract<Data, { kind: 'plan' }>;
   private previous = new Map<string, { content: string; at: number }>();
   private queue: ReplayEvent[] = [];
   private flushing = false;
@@ -41,10 +42,18 @@ export class Replay {
   constructor(directory: string, task: Task, restored: boolean) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(task.date) || !/^[a-zA-Z0-9_-]{1,64}$/.test(task.id)) throw new Error('任务标识无效');
     this.base = path.join(directory, task.date + '-' + task.id);
+    this.updatePlan(task, restored);
+  }
+
+  updatePlan(task: Task, restored = false) {
     this.plan = {
       kind: 'plan', date: task.date, releaseAt: task.releaseAt, mode: task.mode ?? 'release', restored,
       windows: task.plan.windows.filter(w => w.length === 2 && w.every(hour)), courts: task.plan.courts.filter(courtName),
+      choices: task.plan.choices?.filter(c => c.window.length === 2 && c.window.every(hour) &&
+        c.courts.length > 0 && c.courts.length <= 2 && c.courts.every(courtName))
+        .map(c => ({ window: [c.window[0], c.window[1]], courts: [...c.courts] })),
       courtsNeeded: task.plan.courtsNeeded, zoneFirst: !!task.plan.zoneFirst, fast: !!task.fast, confirm: !!task.confirm,
+      allowSingleFallback: task.plan.allowSingleFallback === true,
       maxPrice: task.maxPrice, maxCardPayment: task.maxCardPayment,
       cardPay: !!task.cardPay, allowFullPrice: task.allowFullPrice ?? !task.cardPay,
     };
@@ -72,11 +81,15 @@ export class Replay {
       if (event.window && !event.window.every(hour)) event.window = [];
     }
     if (event.kind === 'candidates') {
-      event.options = event.options.filter(c => courtName(c.court) && c.window.every(hour));
+      event.options = event.options.filter(c => c.court.split('/').every(courtName) && c.window.every(hour) &&
+        (!this.plan.choices || this.plan.choices.some(option =>
+          option.courts.join('/') === c.court && option.window.join('-') === c.window.join('-'))));
     }
     if (event.kind === 'request' && event.cells && event.received != null) {
-      const { courts, windows } = this.plan;
-      event.cells = event.cells.filter(c => courts.includes(c.court) && windows.some(([s, e]) => c.start < e && c.end > s));
+      const { courts, windows, choices } = this.plan;
+      event.cells = event.cells.filter(c => choices
+        ? choices.some(o => o.courts.includes(c.court) && c.start < o.window[1] && c.end > o.window[0])
+        : courts.includes(c.court) && windows.some(([s, e]) => c.start < e && c.end > s));
       // 相同分页的库存不变时只持久化引用，仍保留每一次独立的观测时间。
       const key = event.pageNo + '/' + event.pageSize;
       const content = JSON.stringify(event.cells);
@@ -97,7 +110,7 @@ export class Replay {
       let separator = '';
       if (!this.initialized) {
         await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-        if (this.plan.restored) {
+        if (this.queue[0]?.kind === 'plan' && this.queue[0].restored) {
           const existing = await fs.readFile(file, 'utf8').catch((e: NodeJS.ErrnoException) => {
             if (e.code === 'ENOENT') return '';
             throw e;

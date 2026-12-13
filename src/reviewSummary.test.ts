@@ -132,6 +132,38 @@ test('首发回包以后才观察到库存，报告保留首发决策的观测�
   const out = reviewSummary([plan, choice, sending, reply, matrix(1130)]);
   assert.match(out, /首个.*\+1130/);
   assert.match(out, /首次建单返回前.*无.*观测/);
+  assert.doesNotMatch(out, /库存预取/);
+});
+
+test('库存预取逐轮列出实测时间、失败码和采用情况，与普通轮询分开统计', () => {
+  const out = reviewSummary([plan, choice, sending,
+    { ...matrix(400), phase:'prefetch', sent:T+100, offsetMs:-44, elapsedMs:299.8 },
+    { ...matrix(700), phase:'prefetch', sent:T+500, offsetMs:-44, elapsedMs:200, cells:undefined, code:'TIMEOUT' },
+    { ...matrix(720), phase:'prefetch', cells:undefined, code:'ERROR::private-token' },
+    { ...sending, phase:'prefetch', api:'reserve.matrix.price', sent:T+730 },
+    { ...matrix(790), phase:'prefetch', received:undefined, elapsedMs:999 },
+    reply, { kind:'stage', at:T+820, phase:'prefetch', code:'预取失败，回退到轮询' },
+    { ...matrix(1130), elapsedMs:35 },
+  ]);
+  const table = out.split('## 库存预取')[1]?.split('## ')[0] ?? '';
+  assert.match(table, /1 .*\+56.*\+356.*300.*SUCCESS/);
+  assert.match(table, /2 .*\+456.*\+656.*200.*TIMEOUT/);
+  assert.match(table, /3 .*\+685.*\+720.*未知.*未知/);
+  assert.doesNotMatch(table, /\+730|\+1130/);
+  assert.doesNotMatch(out, /999/);
+  assert.match(out, /预取失败，回退到轮询/);
+  assert.match(out, /首个.*\+356/);
+  assert.doesNotMatch(out, /首次建单返回前.*无.*观测|private-token/);
+  assert.match(out, /reserve.matrix.price.*库存预取.*3.*250.*300/);
+  assert.match(out, /reserve.matrix.price.*轮询.*1.*35.*35/);
+});
+
+test('连续换场重复采用不同预取结果时，复盘保留实际采用次数', () => {
+  const out = reviewSummary([plan,
+    { ...matrix(400), phase:'prefetch' }, { kind:'stage', at:T+550, phase:'poll', code:'采用预取库存' },
+    { ...matrix(1450), phase:'prefetch' }, { kind:'stage', at:T+1650, phase:'poll', code:'采用预取库存' },
+  ]);
+  assert.match(out, /采用预取库存 2 次/);
 });
 
 test('同场早发晚回的旧查询不能推断库存重新释放', () => {
@@ -174,4 +206,56 @@ test('只用首笔真实网关证据计算目标误差，之后的到达时间�
   const missing = reviewSummary([plan, aim, choice, sending, { ...reply, arrived:undefined },
     { ...reply, sent:T+500, arrived:T+510, received:T+800 }]);
   assert.doesNotMatch(missing, /首发实际到达/);
+});
+
+test('双场任务复盘区分双场与单场上限、预订目标及实际成交块数', () => {
+  const flex: ReplayEvent = { ...plan, courtsNeeded:2, allowSingleFallback:true, maxPrice:50000, maxCardPayment:44000 };
+  const waiting = reviewSummary([flex]);
+  assert.match(waiting, /2 块优先.*1 块兜底/);
+  assert.match(waiting, /双场.*¥500.*¥440/);
+  assert.match(waiting, /单场.*¥250.*¥220/);
+  const done: ReplayEvent = { kind:'end', phase:'finish', at:T+2000, outcome:'已建单', payment:'已支付',
+    court:'B3', window:['10:00','12:00'], amount:22000 };
+  assert.match(reviewSummary([flex, done]), /已建单.*1 块.*B3 10:00–12:00.*¥220/);
+  assert.match(reviewSummary([flex, { ...done, court:'B3/A7', amount:44000 }]),
+    /已建单.*2 块.*B3\/A7 10:00–12:00.*¥440/);
+  assert.doesNotMatch(reviewSummary([{ ...flex, allowSingleFallback:undefined }]), /兜底|单场|¥220|¥250/);
+});
+
+test('指定组合摘要按真实顺序和总场时展示授权，仅统计同一响应内完整的组合', () => {
+  const fixed: ReplayEvent = { ...plan, courtsNeeded:2, maxPrice:50000, maxCardPayment:44000,
+    courts:['B7','B4','B3','B2'],windows:[['14:00','18:00'],['10:00','12:00']], choices:[
+      {window:['14:00','18:00'],courts:['B7']}, {window:['14:00','18:00'],courts:['B4']},
+      {window:['10:00','12:00'],courts:['B4','B3']}, {window:['10:00','12:00'],courts:['B4','B2']},
+      {window:['10:00','12:00'],courts:['B3','B2']},
+    ] };
+  const headline = reviewSummary([fixed]);
+  assert.match(headline, /B7 14:00–18:00.*B4 14:00–18:00.*B4\/B3 10:00–12:00.*B4\/B2 10:00–12:00.*B3\/B2 10:00–12:00/s);
+  assert.match(headline, /4 小时.*¥500.*¥440/);
+  assert.doesNotMatch(headline, /区域优先|2 块优先|兜底|¥250|¥220/);
+  const withSingle = reviewSummary([{...fixed, choices:[...fixed.choices!,{window:['10:00','12:00'],courts:['B3']}]}]);
+  assert.match(withSingle, /2 小时.*¥250.*¥220/);
+  const four = [14,15,16,17].map(h=>({...cell,court:'B7',start:h+':00',end:(h+1)+':00'}));
+  const b4 = cells.map(c=>({...c,court:'B4'}));
+  const md = reviewSummary([fixed, matrix(50, [...four.slice(0,3),...b4]), matrix(100, cells),
+    matrix(200, [...four,...b4,...cells,...cells.map(c=>({...c,court:'B7'}))]),
+    matrix(300, [...b4,cell,{...cells[1],inventory:0}]),
+    {kind:'end',phase:'finish',at:T+500,outcome:'已建单',court:'B7',window:['14:00','18:00'],payment:'已支付',amount:44000},
+  ]);
+  assert.match(md,/已建单.*1 块.*B7 14:00–18:00.*已支付.*¥440/);
+  const inventory = md.split('## 库存观测')[1];
+  assert.match(inventory,/B7 14:00–18:00.*\+200/);
+  assert.match(inventory,/B4\/B3 10:00–12:00.*\+200.*\+300/);
+  assert.doesNotMatch(inventory, /\+50|\+100|\| B[734] 10:00–12:00|B4 14:00–18:00|B4\/B2/);
+});
+
+test('指定组合的长优先级列表将后续单场兜底折叠，顺序仍可还原', () => {
+  const out = reviewSummary([{ ...plan, maxPrice:50000, maxCardPayment:44000,
+    choices:[
+      {window:['14:00','18:00'],courts:['B7']}, {window:['14:00','18:00'],courts:['B4']},
+      {window:['10:00','12:00'],courts:['B4','B3']}, {window:['10:00','12:00'],courts:['B4','B2']},
+      {window:['10:00','12:00'],courts:['B3','B2']}, {window:['12:00','14:00'],courts:['B4']},
+      {window:['12:00','14:00'],courts:['B3']},
+    ] }]);
+  assert.match(out,/5\. B3\/B2 10:00–12:00.*<details>.*单场兜底.*6\. B4 12:00–14:00.*7\. B3 12:00–14:00.*<\/details>/s);
 });

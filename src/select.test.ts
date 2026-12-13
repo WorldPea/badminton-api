@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { MatrixCourt, MatrixRow } from './api.ts';
-import { select, tileCourt } from './select.ts';
+import { select, tileCourt, type Plan } from './select.ts';
 
 function row(startTime: string, endTime: string, overrides: Partial<MatrixRow> = {}): MatrixRow {
   return {
@@ -160,4 +160,135 @@ test('两小时任务不提交已过期的格子或异常时长拼出的场次',
     court('B5', [row('10:00', '10:00')]),
   ];
   assert.equal(select(records, one), null);
+});
+
+const flexible = {
+  windows: [['14:00', '16:00'], ['10:00', '12:00'], ['12:00', '14:00'], ['16:00', '18:00']] as [string, string][],
+  courts: ['B7', 'B4', 'B3', 'A7', 'A6'], courtsNeeded: 2, zoneFirst: true, allowSingleFallback: true,
+};
+
+function flexibleMatrix(hours: Record<string, number[]>): MatrixCourt[] {
+  return flexible.courts.map(name => court(name, (hours[name] ?? []).map(h =>
+    row(h + ':00', (h + 1) + ':00', { reserveId: name + '-' + h, price: 12500 }))));
+}
+
+test('灵活双场先跨时段查 B+B，再混区，再 A+A，最后才允许一块', () => {
+  const records = flexibleMatrix({ B7: [14, 15, 16, 17, 10, 11], B4: [16, 17], A7: [14, 15, 10, 11, 12, 13], A6: [12, 13] });
+  const choice = () => {
+    const result = select(records, flexible, 50000)!;
+    return [result.window[0], ...result.plans.map(p => p.court)];
+  };
+  assert.deepEqual(choice(), ['16:00', 'B7', 'B4']);
+  records[1].rowList[1].inventory = 0;
+  assert.deepEqual(choice(), ['14:00', 'B7', 'A7']);
+  records[0].rowList = records[0].rowList.filter(r => r.startTime >= '16:00');
+  assert.deepEqual(choice(), ['12:00', 'A7', 'A6']);
+  records[4].rowList[0].lock = true;
+  assert.deepEqual(choice(), ['16:00', 'B7']);
+});
+
+test('灵活双场回退一块不跨窗拼场，双块限额不能全给一块，旧双场仍须订满', () => {
+  const records = flexibleMatrix({ B7: [14, 15], B4: [10, 11], B3: [14] });
+  assert.equal(select(records, { ...flexible, allowSingleFallback: false }), null);
+  assert.equal(select(records, { ...flexible, zoneFirst: false }), null);
+  const result = select(records, flexible, 50000);
+  assert.deepEqual(result?.plans.map(p => p.court), ['B7']);
+  assert.equal(result?.hours, 2);
+  records[0].rowList[0].price += 1;
+  assert.deepEqual(select(records, flexible, 50000)?.plans.map(p => p.court), ['B4']);
+  assert.equal(select(records, flexible, 49999), null);
+});
+
+test('灵活双场合计未超限时仍过滤单块超限场，按场号顺位补下一块', () => {
+  const records = flexibleMatrix({ B7: [14, 15], B4: [14, 15], B3: [14, 15] });
+  records[0].rowList[0].price += 1;
+  records[1].rowList[0].price -= 1;
+  const result = select(records, flexible, 50000);
+  assert.deepEqual(result?.plans.map(p => p.court), ['B4', 'B3']);
+  assert.equal(result?.totalPrice, 49999);
+  assert.equal(result?.hours, 4);
+});
+
+test('灵活双场缺页、重复页或重复场次编号时不能假定可用', () => {
+  const records = flexibleMatrix({ B7: [14, 15], B4: [14, 15] });
+  assert.equal(select(records.slice(0, 2), flexible, 50000), null);
+  assert.equal(select([...records, records[0]], flexible, 50000), null);
+  records[1].rowList[0].reserveId = records[0].rowList[0].reserveId;
+  assert.equal(select(records, flexible, 50000), null);
+});
+
+test('灵活双场单个合并格和连续小时格可在同一窗口一起选', () => {
+  const records = flexibleMatrix({ B4: [14, 15], A7: [14, 15] });
+  records[0].rowList = [row('14:00', '16:00', {price: 25000})];
+  assert.deepEqual(select(records, flexible, 50000)?.plans.map(p => p.court), ['B7', 'B4']);
+  records[0].rowList[0].price = 25001;
+  assert.deepEqual(select(records, flexible, 50000)?.plans.map(p => p.court), ['B4', 'A7']);
+});
+
+const explicit: Plan = {
+  courtsNeeded: 2, zoneFirst: true, courts: ['B7', 'B4', 'B3', 'B2'],
+  windows: [['14:00', '18:00'], ['10:00', '12:00']],
+  choices: [
+    { window: ['14:00', '18:00'], courts: ['B7'] },
+    { window: ['14:00', '18:00'], courts: ['B4'] },
+    { window: ['10:00', '12:00'], courts: ['B4', 'B3'] },
+    { window: ['10:00', '12:00'], courts: ['B4', 'B2'] },
+    { window: ['10:00', '12:00'], courts: ['B3', 'B2'] },
+  ],
+};
+
+function explicitMatrix() {
+  return explicit.courts.map(name => court(name, [10,11,14,15,16,17].map(h =>
+    row(h + ':00', (h+1) + ':00', { reserveId: name + '-' + h, price: 12500 }))));
+}
+
+test('明确整单只按指定顺位尝试，任意一格缺货都换下一整单', () => {
+  const matrix = explicitMatrix();
+  const current = () => {
+    const result = select(matrix, explicit, 50000);
+    return result && [result.window.join('-'), result.plans.map(p => p.court).join('/'), result.hours, result.totalPrice];
+  };
+  assert.deepEqual(current(), ['14:00-18:00', 'B7', 4, 50000]);
+  matrix[0].rowList[4].inventory = 0;
+  assert.deepEqual(current(), ['14:00-18:00', 'B4', 4, 50000]);
+  matrix[1].rowList[5].lock = true;
+  assert.deepEqual(current(), ['10:00-12:00', 'B4/B3', 4, 50000]);
+  matrix[2].rowList[0].overdue = true;
+  assert.deepEqual(current(), ['10:00-12:00', 'B4/B2', 4, 50000]);
+  matrix[2].rowList[0].overdue = false;
+  matrix[1].rowList[0].inventory = 0;
+  assert.deepEqual(current(), ['10:00-12:00', 'B3/B2', 4, 50000]);
+  matrix[2].rowList[0].inventory = 0;
+  assert.equal(current(), null);
+});
+
+test('明确整单禁止仅按场号、时段重组，空列表、缺页、重复场号不能退回旧模式', () => {
+  const records = explicitMatrix();
+  const firstOnly = { ...explicit, choices: explicit.choices!.slice(0, 1), allowSingleFallback: true };
+  records[0].rowList[2].inventory = 0;
+  assert.equal(select(records, firstOnly, 50000), null);
+  assert.equal(select(records, { ...explicit, choices: [] }, 50000), null);
+  assert.equal(select(records.slice(1), explicit, 50000), null);
+  assert.equal(select([...records, records[0]], explicit, 50000), null);
+});
+
+test('明确整单中单场四小时使用完整限额，两小时仅限明确授权且使用一半', () => {
+  const records = explicitMatrix();
+  const plan: Plan = { ...explicit, choices: [explicit.choices![0], { window: ['10:00','12:00'], courts:['B4'] }] };
+  records[0].rowList[2].price++;
+  assert.deepEqual(select(records, plan, 50000)?.plans.map(p => p.court), ['B4']);
+  assert.equal(select(records, plan, 49999), null);
+  records[0].rowList = [row('14:00','16:00', {price:25000}), row('16:00','18:00', {price:25000})];
+  assert.equal(select(records, plan, 50000)?.hours, 4);
+  records[0].rowList[1].reserveId = records[0].rowList[0].reserveId;
+  assert.equal(select(records, plan, 50000)?.hours, 2);
+});
+
+test('明确整单不接收周末白名单之外的起止时刻和场号', () => {
+  const matrix = explicitMatrix();
+  matrix[0].rowList = [row('11:00', '13:00', { price: 25000 })];
+  const choice = { window:['11:00','13:00'] as [string,string], courts:['B7'] };
+  assert.equal(select(matrix, { ...explicit, windows:[choice.window], choices:[choice] }, 50000), null);
+  const a1 = court('A1', [row('10:00','12:00')]);
+  assert.equal(select([a1], { ...explicit, courts:['A1'], choices:[{ window:['10:00','12:00'], courts:['A1'] }] }, 50000), null);
 });

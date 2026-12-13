@@ -62,9 +62,18 @@ function tasksOfMode(tasks, mode = state.mode) {
 const paymentPending = (t) => t.paymentUnknown && !['PAID', 'CLOSED'].includes(state.orderLive.get(t.orderId)?.order.status);
 const isUnknownTask = (t) => paymentPending(t) || (t.status === 'failed' && /结果未知|没拿到结果/.test(t.message || ''));
 
-/** 准点狙击：极速 + 真下单 + 每次 1 块（同 scheduler.ts canSnipe） */
-const isSnipeTask = (t) => t.mode !== 'watch' && t.fast && t.confirm && t.plan.courtsNeeded === 1 &&
+const isFlexPlan = (plan) => plan.zoneFirst === true && plan.courtsNeeded === 2 && plan.allowSingleFallback === true;
+const isSnipeTask = (t) => t.mode !== 'watch' && t.fast && t.confirm &&
+  (t.plan.courtsNeeded === 1 || isFlexPlan(t.plan) || t.plan.choices?.length > 0) &&
   t.releaseAt - t.createdAt >= 120_000;
+
+function flexLimits(maxPrice, maxCardPayment, choices) {
+  const totals = choices?.map(c => c.courts.length * (parseInt(c.window[1], 10) - parseInt(c.window[0], 10)));
+  return [1, 2].filter(divisor => !totals || totals.includes(4 / divisor))
+    .map(divisor => (totals ? `合计 ${4 / divisor} 小时，` : divisor === 1 ? '双场' : '单场') +
+    '原价上限 ' + money(Math.floor(maxPrice / divisor)) +
+    (maxCardPayment != null ? '，扣卡上限 ' + money(Math.floor(maxCardPayment / divisor)) : ''));
+}
 
 /** 成功单的付款情况：先看「查订单」查到的实时状态，再看建单后那条付款日志（domain.ts paymentNote 的三种写法） */
 function payState(task) {
@@ -185,7 +194,7 @@ function badgeOf(task) {
   if (task.status === 'cancelled') return { text: '已取消', cls: 'muted', tone: 'done' };
   if (/超过上限/.test(msg)) return { text: '超上限', cls: 'danger', tone: 'done' };
   if (watch) return { text: /没捡到/.test(msg) ? '截止未捡到' : '失败', cls: 'danger', tone: 'done' };
-  return { text: /没凑够|没中/.test(msg) ? '没抢到' : '失败', cls: 'danger', tone: 'done' };
+  return { text: /没凑够|没中|没抢到/.test(msg) ? '没抢到' : '失败', cls: 'danger', tone: 'done' };
 }
 
 const badgeHTML = (b) =>
@@ -247,6 +256,7 @@ function nearHTML(task) {
       ? arm
           .slice(3)
           .split(/\s*›\s*/)
+          .slice(0, task.plan.choices && !taskUI(task.id).courtsOpen ? 5 : undefined)
           .map((c, i) => {
             const m = c.match(/^(\S+?)（(?:卡后 |原价 )?(¥[\d.,]+)）/);
             return `<span class="cand-chip"><b class="rk">${'①②③④⑤⑥⑦⑧'[i] || i + 1}</b>${esc(m ? m[1] : c)}${m ? ` <span class="pr">${m[2]}</span>` : ''}</span>`;
@@ -321,28 +331,46 @@ function windowsHTML(task) {
 
 /** 场地顺位 + 标签（抢法、是否真下单、价格上限） */
 function metaHTML(task) {
-  const courts = task.plan.courts;
+  const { choices, courts } = task.plan;
   const open = taskUI(task.id).courtsOpen;
-  const shown = open ? courts : courts.slice(0, 4);
-  const more =
-    courts.length > 4
-      ? `<button type="button" class="courts-more-btn" data-courts="${task.id}">${open ? '收起 ▴' : `+${courts.length - 4} ▾`}</button>`
-      : '';
+  const limit = choices ? 5 : 4;
+  const entries = choices ?? courts;
+  const shown = open ? entries : entries.slice(0, limit);
+  const more = entries.length > limit
+    ? `<button type="button" class="courts-more-btn" data-courts="${task.id}">${open ? '收起 ▴' : `+${entries.length - limit} ${choices ? '组' : ''} ▾`}</button>`
+    : '';
+  const order = choices
+    ? shown.map(({ courts, window }, i) => {
+        const label = courts.length === 1 && parseInt(window[1], 10) - parseInt(window[0], 10) === 4 ? ' 连订 ' : ' ';
+        return `<span class="meta-tag">${i + 1}. ${esc(courts.join('+') + label + window.join('–'))}</span>`;
+      }).join('')
+    : `<span class="courts-text">${shown.join(' › ')}</span>`;
   const tags = [];
   // 临战样式的读秒行里已经写了抢法和是否建单
   if (!isNearRelease(task)) {
     if (task.mode !== 'watch') tags.push(`<span class="meta-tag accent">${isSnipeTask(task) ? '准点狙击' : task.fast ? '极速轮询' : '定时轮询'}</span>`);
     tags.push(task.confirm ? '<span class="meta-tag">自动建单</span>' : '<span class="meta-tag dry">只探路 · 不下单</span>');
   }
-  if (task.plan.zoneFirst) tags.push('<span class="meta-tag">先 B 区再 A 区</span>');
-  tags.push(`<span class="meta-tag">原价上限 ${money(task.maxPrice)}</span>`);
+  if (!choices && task.plan.zoneFirst) tags.push('<span class="meta-tag">先 B 区再 A 区</span>');
+  const flex = isFlexPlan(task.plan);
+  if (flex || choices) {
+    if (!choices) tags.push('<span class="meta-tag">2 块优先，1 块兜底</span>');
+    const bounds = flexLimits(task.maxPrice, task.confirm && task.cardPay ? task.maxCardPayment : undefined, choices);
+    if (choices && bounds.length > 1) tags.push('<span class="meta-tag">含两小时单场兜底</span>');
+    for (const text of bounds) {
+      tags.push(`<span class="meta-tag">${text}</span>`);
+    }
+  } else {
+    tags.push(`<span class="meta-tag">原价上限 ${money(task.maxPrice)}</span>`);
+  }
   if (task.confirm && task.cardPay) {
-    tags.push(`<span class="meta-tag">自动扣卡 ≤ ${money(task.maxCardPayment)}</span>`);
+    if (!flex && !choices) tags.push(`<span class="meta-tag">自动扣卡 ≤ ${money(task.maxCardPayment)}</span>`);
+    else tags.push('<span class="meta-tag">自动扣卡</span>');
     tags.push(`<span class="meta-tag">${task.allowFullPrice ? '可按原价建待付单' : '仅合格卡价'}</span>`);
   } else if (task.confirm && task.cardPay === false) {
     tags.push('<span class="meta-tag">手动付款</span>');
   }
-  return `<div class="meta-strip"><div class="courts-inline"><span>${isNearRelease(task) ? '顺位' : '场地'}</span><span class="courts-text">${shown.join(' › ')}</span>${more}</div>${tags.join('')}</div>`;
+  return `<div class="meta-strip"><div class="courts-inline"><span>${choices || isNearRelease(task) ? '顺位' : '场地'}</span>${order}${more}</div>${tags.join('')}</div>`;
 }
 
 /** 「狙击：#1 B6 发 T-163ms 到 T-150ms 回 T+20ms 结果；#2 …」拆成每一发（snipe.ts shotsText 的格式） */
@@ -500,9 +528,15 @@ function cardHTML(task) {
   const sec = sectionOf(task);
   const wins = (task.bookedWindow ? [task.bookedWindow] : task.plan.windows).map(([s, e]) => `${s}–${e}`).join(' › ');
   // 进行中的捡漏把时段画成小方块，标题只写日期；其余都把时段写进标题
-  const title = `${task.date.slice(5)} ${weekday(task.date)}${watch && active ? '' : ` ${wins}`}`;
+  const hideWindows = (watch && active) || (task.plan.choices && !task.bookedWindow);
+  const title = `${task.date.slice(5)} ${weekday(task.date)}${hideWindows ? '' : ` ${wins}`}`;
+  let quantity = `${task.plan.courtsNeeded} 块`;
+  if (task.plan.choices || isFlexPlan(task.plan)) {
+    quantity = task.plan.choices ? '按指定顺序，只订一组' : '2 块优先，1 块兜底';
+    if (task.orderId && task.bookedCourt) quantity = `已订 ${task.bookedCourt.split('/').length} 块`;
+  }
   const parts = [
-    `<div class="tcard-head"><div class="tcard-title">${title} <span class="qty">· ${task.plan.courtsNeeded} 块</span></div>${badgeHTML(badgeOf(task))}</div>`,
+    `<div class="tcard-head"><div class="tcard-title">${title} <span class="qty">· ${quantity}</span></div>${badgeHTML(badgeOf(task))}</div>`,
   ];
   if (sec === 'p0') parts.push(unknownHTML(task));
   if (watch && active) parts.push(windowsHTML(task));

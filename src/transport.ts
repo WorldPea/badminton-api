@@ -15,6 +15,10 @@ export type TransportRequest = {
   headers: Record<string, string>;
   body?: string;
   timeoutMs: number;
+  /** 仅 H2 请求体写完后通知，不代表服务端已收到。 */
+  onSent?: () => void;
+  /** 供独立 fetch 预取使用，不取消交易连接。 */
+  signal?: AbortSignal;
 };
 
 export type TransportResponse = {
@@ -33,12 +37,19 @@ function timeoutError(ms: number): Error {
 }
 
 export const fetchTransport: Transport = async (url, req) => {
+  const timeout = AbortSignal.timeout(req.timeoutMs);
   const res = await fetch(url, {
     method: req.method,
     headers: req.headers,
     body: req.body,
-    signal: AbortSignal.timeout(req.timeoutMs),
+    signal: req.signal ? AbortSignal.any([req.signal, timeout]) : timeout,
+    redirect: req.signal ? 'error' : 'follow',
   });
+  // 独立预取收到拒绝响应头后即停止，避免读正文超时掩盖限流或认证失败。
+  if (req.signal && [401, 403, 429].includes(res.status)) {
+    void res.body?.cancel().catch(() => {});
+    throw new Error(`库存预取被拒绝（HTTP ${res.status}）`);
+  }
   const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
   return {
     status: res.status,
@@ -154,7 +165,17 @@ export class H2Pool {
         clearTimeout(timer);
         reject(error);
       });
-      if (req.body !== undefined) stream.end(req.body);
+      if (req.body !== undefined) {
+        const sent = req.onSent;
+        if (sent) stream.once('finish', () => {
+          if (stream.closed || stream.destroyed || stream.errored || stream.aborted) return;
+          try {
+            const pending: unknown = sent();
+            if (pending instanceof Promise) void pending.catch(() => {});
+          } catch { /* 预取异常不影响在途请求 */ }
+        });
+        stream.end(req.body);
+      }
     });
   }
 

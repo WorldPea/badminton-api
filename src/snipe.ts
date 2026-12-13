@@ -1,9 +1,12 @@
 import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
-import { AMBIGUOUS_RET_RE, cardDiscount, fetchMatrix, slotRejection, validPrice } from './domain.ts';
+import { AMBIGUOUS_RET_RE, cardDiscount, fetchMatrix, limitsForSelection, slotRejection, validPrice } from './domain.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, type OrderPayload } from './orderPayload.ts';
-import { courtCandidates, isPreSellable, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+import {
+  choiceSelections, courtCandidates, flexSelections, isFlexPlan, isPreSellable, selectionFromPlans,
+  validChoiceSelection, validFlexSelection, type BookingChoice, type Cell, type Plan, type Selection,
+} from './select.ts';
 
 /**
  * 准点狙击：开售前把候选场和储值卡折扣备好，按服务器时间让第一张建单刚好在开售后到达，之后按返回结果逐发补枪。
@@ -40,12 +43,19 @@ export type Shot = {
 export type ChainResult =
   | { kind: 'ordered'; candidate: SnipeCandidate; order: OrderInfo; payload: OrderPayload; shots: Shot[] }
   /** 候选全部被抢 / 打满发数 / 过了截止：订单肯定没建成，可以继续轮询兜底 */
-  | { kind: 'exhausted'; reason: string; shots: Shot[] }
+  | { kind: 'exhausted'; reason: string; shots: Shot[];
+      rejected?: { kind: 'taken' | 'locked'; court: string; window: [string, string]; sent: number } }
   /** 结果说不清（超时、系统错误、成功冷却）：服务端可能已建单，不能再发 */
   | { kind: 'unknown'; reason: string; shots: Shot[] };
 
-/** 只支持每次 1 块场，开售前不检查在售标记。 */
-export function snipeTargets(records: MatrixCourt[], plan: Plan): SnipeTarget[] {
+/** 开售前不检查在售标记，灵活双场每组使用同一时段的完整场次。 */
+export function snipeTargets(records: MatrixCourt[], plan: Plan, maxPrice = Number.MAX_SAFE_INTEGER): SnipeTarget[] {
+  if (plan.choices !== undefined || isFlexPlan(plan)) {
+    const candidates = plan.choices !== undefined ? choiceSelections : flexSelections;
+    return candidates(records, plan, maxPrice, isPreSellable).map(({ window, plans }) => ({
+      window, court: plans.map(p => p.court).join('/'), cells: plans.flatMap(p => p.cells),
+    }));
+  }
   return [...courtCandidates(records, plan, isPreSellable)];
 }
 
@@ -72,7 +82,7 @@ export async function prearm(
     return [];
   }
   const max = options.maxPrice ?? config.maxPrice;
-  const targets: SnipeCandidate[] = snipeTargets(records, plan)
+  const targets: SnipeCandidate[] = snipeTargets(records, plan, max)
     .filter((t) => validPrice(t.cells.reduce((n, c) => n + c.price, 0), max))
     .map((t) => ({ ...t, card: null }));
   if (!config.cardPay || !targets.length) return targets;
@@ -162,9 +172,12 @@ export type ChainOptions = {
   maxPrice?: number;
   maxCardPayment?: number;
   allowFullPrice?: boolean;
+  allowSingleFallback?: boolean;
+  choices?: BookingChoice[];
   /** 连续无货达到此次数，或一次明确锁失败，转入查询新库存。 */
   refreshAfter?: number;
   beforeCreate?: (candidate: SnipeCandidate) => void;
+  onCardRejected?: () => void;
 };
 
 /**
@@ -183,15 +196,24 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
     if (!alive()) return { kind: 'exhausted', reason: '任务已取消', shots };
 
     const c = cands[i];
-    const total = c.cells.reduce((n, cell) => n + cell.price, 0);
-    if (!validPrice(total, maxPrice) || c.cells.some((cell) => !validPrice(cell.price, maxPrice))) {
+    const selection = selectionOf(c);
+    const total = selection.totalPrice;
+    const { choices } = o;
+    const explicit = choices !== undefined;
+    const limits = explicit || o.allowSingleFallback === true
+      ? limitsForSelection(maxPrice, o.maxCardPayment, selection.hours / 2)
+      : { maxPrice, maxCardPayment: o.maxCardPayment ?? maxPrice };
+    const allowed = explicit ? validChoiceSelection(selection, choices, o.maxPrice ?? 0)
+      : o.allowSingleFallback === true ? validFlexSelection(selection, o.maxPrice ?? 0) : selection.plans.length === 1;
+    if (!allowed || c.court !== selection.plans.map(p => p.court).join('/') ||
+        !validPrice(total, limits.maxPrice) || c.cells.some(cell => !validPrice(cell.price, limits.maxPrice))) {
       i++;
       continue;
     }
     if (c.card && (
       c.card.originPrice !== total ||
       c.card.discountedPrice > total ||
-      !validPrice(c.card.discountedPrice, o.maxCardPayment ?? maxPrice)
+      !validPrice(c.card.discountedPrice, limits.maxCardPayment)
     )) {
       c.card = null;
     }
@@ -233,7 +255,8 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
         shot.arrivedAt = relative(traceTime((error.detail as { traceId?: unknown } | undefined)?.traceId), o.releaseAt);
       }
       if (o.refreshAfter && slotRejection(error) === 'locked') {
-        return { kind: 'exhausted', reason: '锁失败，重新查询库存', shots };
+        return { kind: 'exhausted', reason: '锁失败，重新查询库存', shots,
+          rejected: { kind: 'locked', court: c.court, window: c.window, sent } };
       }
       const preOpen = !o.refreshAfter && (shot.arrivedAt ?? shot.sentAt) < PRE_OPEN_GRACE_MS;
       const kind = classifyShot(error, preOpen, shot.backAt);
@@ -241,7 +264,8 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
       switch (kind) {
         case 'taken':
           if (o.refreshAfter && ++consecutiveTaken >= o.refreshAfter) {
-            return { kind: 'exhausted', reason: `连续 ${consecutiveTaken} 次无货，重新查询库存`, shots };
+            return { kind: 'exhausted', reason: `连续 ${consecutiveTaken} 次无货，重新查询库存`, shots,
+              rejected: { kind: 'taken', court: c.court, window: c.window, sent } };
           }
           i += 1;
           break;
@@ -252,6 +276,7 @@ export async function fireChain(api: Api, o: ChainOptions): Promise<ChainResult>
           await new Promise((r) => setTimeout(r, 20));
           break;
         case 'card':
+          o.onCardRejected?.();
           if (!c.card) return { kind: 'exhausted', reason: `建单被拒：${shot.result}`, shots };
           c.card = null;
           break;
@@ -284,10 +309,6 @@ export function shotsText(shots: Shot[]): string {
 
 /** 候选转成和轮询抢场一样的 Selection，复用下单通知与记录 */
 export function selectionOf(c: SnipeCandidate): Selection {
-  return {
-    window: c.window,
-    plans: [{ court: c.court, cells: c.cells }],
-    totalPrice: c.cells.reduce((sum, x) => sum + x.price, 0),
-    hours: c.cells.reduce((sum, x) => sum + (toMinutes(x.endTime) - toMinutes(x.startTime)) / 60, 0),
-  };
+  const groups = Map.groupBy(c.cells, cell => cell.court);
+  return selectionFromPlans(c.window, Array.from(groups, ([court, cells]) => ({ court, cells })));
 }

@@ -18,11 +18,17 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
   config.saveCredentials({ xCentreToken: 'test', c: 'test', altySsoToken: 'test' });
   const { MtopClient } = await import(path.join(src, 'mtop.ts'));
   const writes: string[] = [];
+  const unopened = (hour: number, inventory?: unknown, lock = false) => ({
+    startTime: hour + ':00', endTime: (hour + 1) + ':00', inventory, lock, price: 12500,
+    inSell: 'NO_AVALIABLE_FOR_SALE', reserveId: 'test-' + hour, commodityId: 'test', pieceId: hour,
+  });
   ctx.mock.method(MtopClient.prototype, 'call', async (name: string) => {
     if (name.endsWith('user.my.info')) return { data: { mobile: '13800000000' } };
     if (name.endsWith('reserve.matrix.price')) return { data: { records: [
       { name: 'B3', rowList: [{ startTime: '14:00', endTime: '16:00', inventory: 1, price: 25000,
         commodityId: 'test', pieceId: 1, reserveId: 'test', inSell: 'AVALIABLE_FOR_SALE' }] },
+      { name: 'B7', rowList: [unopened(8, 1), unopened(9, 0), unopened(10, 1, true),
+        unopened(11), unopened(12, '1'), unopened(13, 2)] },
     ] } };
     if (name.endsWith('checkSelectedPiece')) return { data: { canReserve: true, orderPrice: { originPrice: 25000, discountedPrice: 25000 } } };
     if (name.endsWith('condition.check')) return { data: { isPass: true } };
@@ -61,6 +67,20 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
   const base = { date: '2099-12-19', window: ['14:00','16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
   const weekend = { ...base, window: undefined, windows: [['14:00','16:00'],['10:00','12:00'],['12:00','14:00'],['16:00','18:00']],
     zoneFirst: true, fast: true, cardPay: true, maxCardPayment: 220, allowFullPrice: false };
+  await ctx.test('未开售场次分别返回库存与锁定状态，缺失或异常库存未知，不改变可订状态', async () => {
+    const { status, data } = await request('matrix?date=2099-12-19');
+    assert.equal(status, 200);
+    const [b3, b7] = data.rows;
+    const cells = b7.cells.slice(0, 6);
+    assert.deepEqual(cells.map((c: any) => c.inventory), [1, 0, 1, null, null, null]);
+    assert.deepEqual(cells.map((c: any) => c.locked), [false, false, true, false, false, false]);
+    assert.ok(cells.every((c: any) => !c.onSale && !c.bookable && c.label === '未开售' && c.cardPrice === null));
+    assert.equal(b7.cells[6], null);
+    assert.equal(b3.cells[6].bookable, true);
+    assert.equal(b3.cells[6].label, '¥250');
+    assert.equal(b3.cells[6].inventory, undefined);
+    assert.equal(data.summary.bookable, 1);
+  });
   await ctx.test('原价超限或未确认禁止网页下单', async () => {
     assert.equal((await request('book', { ...base, maxPrice: 50 })).status, 400);
     assert.equal((await request('book', { ...base, confirm: false })).status, 400);
@@ -92,6 +112,95 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     assert.equal((await request('task', weekend)).status, 400);
     assert.equal((await request('book', base)).status, 400);
     await request('task/cancel', { id: saved.id });
+  });
+  await ctx.test('等待中单场原位升级为优先两块，校验账号和时间，复盘保留同一 ID', async () => {
+    const plan = { ...weekend, courts: ['B7','B4'], date: '2099-12-20', allowFullPrice: true };
+    const original = await request('task', plan);
+    assert.equal(original.status, 200);
+    const id = original.data.task.id;
+    try {
+      const revised = { ...plan, replaceId: id, courtsNeeded: 2, allowSingleFallback: true, maxCardPayment: 440, maxPrice: 500 };
+      for (const patch of [{ replaceId:'invalid' }, { daysBefore: 3 }, { fast: false }, { confirm: false }, { mode: 'watch' }]) {
+        assert.equal((await request('task', { ...revised, ...patch })).status, 400);
+      }
+      const result = await request('task', revised);
+      assert.equal(result.status, 200, result.data.error);
+      assert.equal(result.data.task.id, id);
+      assert.equal(result.data.task.releaseAt, original.data.task.releaseAt);
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8'));
+      const active = saved.filter((t: any) => t.status === 'waiting');
+      assert.equal(active.length, 1);
+      assert.equal(active[0].id, id);
+      assert.equal(active[0].maxCardPayment, 44000);
+      assert.equal(active[0].plan.allowSingleFallback, true);
+      assert.equal((await request('task', revised)).status, 400);
+      assert.equal(writes.length, 0);
+    } finally {
+      await request('task/cancel', { id });
+    }
+  });
+  await ctx.test('周末可明确授权优先两块，单场兜底；拒绝错误开关或普通下单绕过', async () => {
+    const flex = { ...weekend, courts: ['B7','B4'], courtsNeeded: 2, allowSingleFallback: true,
+      maxCardPayment: 440, maxPrice: 500, allowFullPrice: true };
+    for (const invalid of [{allowSingleFallback: 'true'}, {allowSingleFallback: false},
+      {courtsNeeded: 1}, {zoneFirst: false}, {maxPrice: 501}, {maxCardPayment: 501}]) {
+      assert.equal((await request('task', {...flex, ...invalid})).status, 400);
+    }
+    assert.equal((await request('book', flex)).status, 400);
+    const res = await request('task', flex);
+    assert.equal(res.status, 200, res.data.error);
+    const id = res.data.task.id;
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8')).find((t: any)=>t.id===id);
+    assert.equal(saved.plan.allowSingleFallback, true);
+    assert.equal(saved.plan.courtsNeeded, 2);
+    assert.deepEqual(saved.plan.windows, weekend.windows);
+    assert.equal(saved.maxPrice, 50000);
+    assert.equal(saved.maxCardPayment, 44000);
+    assert.equal(saved.fast, true);
+    assert.equal(saved.allowFullPrice, true);
+    assert.ok(saved.logs.some((l: any) => l.text.includes('准点狙击')));
+    assert.equal((await request('task', flex)).status, 400);
+    await request('task/cancel', { id });
+  });
+  await ctx.test('保留原 ID 和开售时间，把周末任务替换为有序的整单组合', async () => {
+    const initial = { ...weekend, courts: ['B7', 'B4', 'B3', 'B2'], courtsNeeded: 2, allowSingleFallback: true,
+      maxCardPayment: 440, maxPrice: 500, allowFullPrice: true };
+    const { data: { task } } = await request('task', initial);
+    const afternoon = { window: ['14:00', '18:00'], courts: ['B7'] };
+    const morning = { window: ['10:00', '12:00'], courts: ['B4', 'B3'] };
+    const choices = [afternoon, { ...afternoon, courts: ['B4'] }, morning,
+      { ...morning, courts: ['B4','B2'] }, { ...morning, courts: ['B3','B2'] }];
+    const update = { replaceId: task.id, date: initial.date, choices, fast: true, confirm: true,
+      cardPay: true, maxPrice: 500, maxCardPayment: 440, allowFullPrice: true };
+    try {
+      for (const invalid of [{ choices: [] }, { choices: [null] }, { choices: [morning, morning] },
+        { choices: [{ ...afternoon, courts: ['B7','B4'] }] }, { choices: [{ ...morning, courts: ['B4','B4'] }] },
+        { choices: [{ ...afternoon, courts: ['A2'] }] }, { choices: [{ ...afternoon, window:['14:00','17:00'] }] },
+        { choices: [{ ...afternoon, courts:['B1'] }] }, { mode:'watch' }, { maxCardPayment:450 },
+        { maxPrice:400 }, { window: morning.window }, { allowSingleFallback:true }, { replaceId: undefined }]) {
+        assert.equal((await request('task', { ...update, ...invalid })).status, 400, JSON.stringify(invalid));
+      }
+      assert.equal((await request('book', update)).status, 400);
+      const res = await request('task', update);
+      assert.equal(res.status, 200, res.data.error);
+      const saved = res.data.task;
+      assert.equal(saved.id, task.id);
+      assert.equal(saved.releaseAt, task.releaseAt);
+      assert.equal(saved.deadlineAt, task.deadlineAt);
+      assert.equal(saved.maxPrice, 50000);
+      assert.equal(saved.maxCardPayment, 44000);
+      assert.deepEqual(saved.plan.choices, choices);
+      assert.deepEqual(saved.plan.windows, [afternoon.window, morning.window]);
+      assert.deepEqual(saved.plan.courts, ['B7','B4','B3','B2']);
+      assert.ok(!saved.plan.allowSingleFallback);
+      const active = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8'))
+        .filter((t: any) => t.status === 'waiting');
+      assert.equal(active.length, 1);
+      assert.deepEqual(active[0].plan, saved.plan);
+      assert.equal(writes.length, 0);
+    } finally {
+      await request('task/cancel', { id: task.id });
+    }
   });
   await ctx.test('全局有卡但单次未授权支付，双击提交也只生成一张待付单', async () => {
     writes.length = 0;

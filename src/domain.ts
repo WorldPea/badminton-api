@@ -1,8 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, reserveItemsOf, type OrderPayload } from './orderPayload.ts';
-import { courtCandidates, select, toMinutes, type Cell, type Plan, type Selection } from './select.ts';
+import {
+  choiceSelections, courtCandidates, flexSelections, isFlexPlan, select, selectionFromPlans, toMinutes,
+  validChoiceSelection, validFlexSelection,
+  type Cell, type Plan, type Selection,
+} from './select.ts';
 import { epochOf, maskMobile, money, sleep, watchAnchorMs } from './util.ts';
 
 /** CLI 和本地服务共用的订场流程，避免两处实现漂移 */
@@ -21,6 +26,7 @@ export class SlotTakenError extends Error {}
 export class OrderRefusedError extends Error {}
 /** 只有当前组合不满足卡价且尚未发单，可以继续检查同轮的其他候选。 */
 class CardQuoteUnavailableError extends OrderRefusedError {}
+class PreparedCardRejectedError extends Error {}
 /** 建单请求已经发出但没拿到结果：服务端可能已经建好单，绝不能重试 */
 export class OrderUnknownError extends Error {}
 class CancelledError extends Error {}
@@ -152,6 +158,14 @@ export function pickSelection(records: MatrixCourt[], plan: Plan): Selection | n
 export type PlaceOrderOptions = {
   date: string;
   cells: Cell[];
+  /** 仅在本次定时任务内传递，不能从展示缓存或任务文件恢复。 */
+  preparedCards?: {
+    stadiumId: number;
+    propertyValueId: number;
+    date: string;
+    candidates: { cells: Cell[]; card: OptimumDiscountResult | null }[];
+    onReuse?: () => void;
+  };
   mobile: string;
   maxPrice?: number;
   maxCardPayment?: number;
@@ -164,6 +178,8 @@ export type PlaceOrderOptions = {
   onStep?: (message: string) => void;
   /** 发建单请求之前的最后一刻调用；抛错就不发 */
   beforeCreate?: () => void;
+  /** 建单返回即停止本笔预取，在支付前完成。 */
+  afterCreate?: (slotRejected: boolean) => void;
 };
 
 export type PlacedOrder = {
@@ -183,6 +199,12 @@ export type CardPayOutcome = {
   balance?: number;
   error?: string;
 };
+
+function validCardQuote(quote: OptimumDiscountResult | null | undefined, total: number): quote is OptimumDiscountResult {
+  const items = quote?.discountItems;
+  return !!quote && Array.isArray(items) && items.length === 1 && items[0]?.discountType === 'CARDS' &&
+    !!items[0].code && quote.originPrice === total && validPrice(quote.discountedPrice, total);
+}
 
 /**
  * 按小程序确认订单页的方式算储值卡折扣。只接受「恰好一张储值卡、没有别的优惠、原价与本地一致」的结果，
@@ -204,14 +226,7 @@ export async function cardDiscount(
       originalPrice: total,
     });
     const items = r?.discountItems ?? [];
-    const card = items[0];
-    if (
-      items.length === 1 &&
-      card.discountType === 'CARDS' &&
-      card.code &&
-      r.originPrice === total &&
-      validPrice(r.discountedPrice, total)
-    ) {
+    if (validCardQuote(r, total)) {
       step(`储值卡折后 ${money(r.discountedPrice)}（原价 ${money(total)}）`);
       return r;
     }
@@ -233,6 +248,16 @@ export function validPrice(value: number, max: number): boolean {
   return Number.isSafeInteger(value) && Number.isSafeInteger(max) && value > 0 && value <= max;
 }
 
+/** 同一场四小时和两场各两小时都使用整单上限，仅订两小时的一块场时减半。 */
+export function limitsForSelection(maxPrice: number, maxCardPayment: number | undefined, units: number) {
+  const cap = (value: number) => {
+    if (!Number.isSafeInteger(value) || value <= 0 || (units !== 1 && units !== 2)) return 0;
+    return units === 1 ? Math.floor(value / 2) : value;
+  };
+  const original = cap(maxPrice);
+  return { maxPrice: original, maxCardPayment: Math.min(original, cap(maxCardPayment ?? 0)) };
+}
+
 /** 只有明确的场次拒单才可重选，不能仅凭文案里的「库存」等字样判断。 */
 export function slotRejection(error: unknown): 'taken' | 'locked' | undefined {
   if (!(error instanceof MtopError) || error.ret.length !== 1) return;
@@ -243,12 +268,15 @@ export function slotRejection(error: unknown): 'taken' | 'locked' | undefined {
   if (code === 'FAIL_BIZ_PIECE_USER_RESERVE_LOCK_FAILED' || code === 'FAIL_BIZ_PIECE_LOCKED') return 'locked';
 }
 
-function classifyCreateError(error: unknown): Error {
+function classifyCreateError(error: unknown, reusedCard: boolean): Error {
   if (error instanceof LoginExpiredError) return error;
   const rejection = slotRejection(error);
   if (rejection) return new SlotTakenError(rejection === 'locked' ? '本次建单锁定失败' : '建单时场已被抢走');
-  if (error instanceof MtopError && error.ret.length === 1) {
+  if (error instanceof MtopError && error.ret.length === 1 && typeof error.ret[0] === 'string') {
     const ret = error.ret[0];
+    if (reusedCard && !AMBIGUOUS_RET_RE.test(ret) && /^FAIL_BIZ_DISCOUNT_INVALID(::|$)/.test(ret)) {
+      return new PreparedCardRejectedError('备单卡价已失效');
+    }
     if (!AMBIGUOUS_RET_RE.test(ret) && /^FAIL_BIZ_LIMIT(::|$)/.test(ret)) {
       return new OrderRefusedError(`建单被服务端拒绝（${ret}）`);
     }
@@ -284,9 +312,23 @@ export async function placeOrder(
   }
 
   let card: OptimumDiscountResult | null = null;
+  let reusedCard = false;
   if (fast) {
-    step('极速模式：跳过前置校验，直接建单');
-    card = await cardDiscount(api, config, cells, date, step);
+    const prepared = options.preparedCards;
+    if (config.cardPay && prepared && prepared.date === date && prepared.stadiumId === config.stadiumId &&
+        prepared.propertyValueId === config.propertyValueId) {
+      const cached = prepared.candidates.find(c => isDeepStrictEqual(c.cells, cells))?.card;
+      if (validCardQuote(cached, localOriginPrice) && validPrice(cached.discountedPrice, maxCardPayment)) {
+        card = cached;
+        reusedCard = true;
+        prepared.onReuse?.();
+        step(`极速模式：复用备单卡价 ${money(card.discountedPrice)}`);
+      }
+    }
+    if (!card) {
+      step('极速模式：跳过前置校验，直接建单');
+      card = await cardDiscount(api, config, cells, date, step);
+    }
   } else {
     const skus = [...new Set(cells.map((c) => c.sku))];
 
@@ -354,10 +396,15 @@ export async function placeOrder(
 
   options.beforeCreate?.();
   let result;
+  let slotRejected = false;
   try {
     result = await api.createOrder({ data: payload.data, sign: payload.sign });
   } catch (error) {
-    throw classifyCreateError(error);
+    const failure = classifyCreateError(error, reusedCard);
+    slotRejected = failure instanceof SlotTakenError;
+    throw failure;
+  } finally {
+    try { options.afterCreate?.(slotRejected); } catch { /* 预取异常不能覆盖建单结果 */ }
   }
   const order = result?.order;
   if (typeof order?.orderId !== 'string' || !order.orderId.trim()) {
@@ -467,6 +514,11 @@ export type GrabOptions = {
   singleAttempt?: boolean;
   /** 开售前的整页只可用于规划分页，不能作为现在的库存。 */
   initialRecords?: MatrixCourt[];
+  /** 准点阶段移交的首轮库存，读取时校验时效，未命中立即查询。 */
+  firstInventory?: (config: AppConfig) => MatrixCourt[] | undefined;
+  /** 轮询建单结束后收尾。仅明确场次拒单时允许立即重选。 */
+  afterCreate?: (rejected?: Selection) => GrabOptions['firstInventory'];
+  preparedCards?: PlaceOrderOptions['preparedCards'];
   intervalMs: number;
   maxPrice: number;
   maxCardPayment?: number;
@@ -514,13 +566,23 @@ export type GrabResult =
   | { kind: 'ordered'; attempts: number; selection: Selection; placed: PlacedOrder };
 
 function roundSelections(records: MatrixCourt[], plan: Plan, o: GrabOptions): Selection[] {
+  if (plan.choices !== undefined) return choiceSelections(records, plan, o.maxPrice);
+  if (isFlexPlan(plan)) {
+    const choices = flexSelections(records, plan, o.maxPrice);
+    // 只有前面所有双场都因无合格卡价而未发单，才会在同轮尝试单场。
+    if (o.confirm && o.allowFullPrice === false && choices[0]?.plans.length === 2) {
+      for (const { court, cells, window } of courtCandidates(records, { ...plan, courtsNeeded: 1 })) {
+        const single = selectionFromPlans(window, [{ court, cells }]);
+        if (validFlexSelection(single, o.maxPrice)) choices.push(single);
+      }
+    }
+    return choices;
+  }
   if (plan.zoneFirst && plan.courtsNeeded === 1 && o.confirm && o.allowFullPrice === false) {
     const choices: Selection[] = [];
     for (const { court, cells, window } of courtCandidates(records, plan)) {
       const totalPrice = cells.reduce((sum, c) => sum + c.price, 0);
-      if (validPrice(totalPrice, o.maxPrice)) {
-        choices.push({ window, plans: [{ court, cells }], totalPrice, hours: (toMinutes(window[1]) - toMinutes(window[0])) / 60 });
-      }
+      if (validPrice(totalPrice, o.maxPrice)) choices.push(selectionFromPlans(window, [{ court, cells }]));
     }
     if (choices.length) return choices;
   }
@@ -542,7 +604,10 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
   const alive = o.isAlive ?? (() => true);
   const now = o.now ?? Date.now;
   const random = o.random ?? Math.random;
-  const fetchRecords = createMatrixFetcher(api, config, o.date, o.plan.courts, o.log, o.initialRecords, o.plan.zoneFirst);
+  const requireAll = o.plan.zoneFirst || !!o.plan.choices;
+  const fetchRecords = createMatrixFetcher(api, config, o.date, o.plan.courts, o.log, o.initialRecords, requireAll);
+  let preparedCards = o.preparedCards;
+  let takeInventory = o.firstInventory;
   let attempts = 0;
   let errors = 0;
   let onSale = false;
@@ -568,7 +633,10 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     let selections: Selection[] = [];
     try {
       const started = now();
-      const records = await fetchRecords();
+      const take = takeInventory;
+      takeInventory = undefined;
+      const prefetched = take?.(config);
+      const records = prefetched ?? await fetchRecords();
       if (!alive()) return { kind: 'cancelled', attempts };
       o.onPolled?.(attempts, now() - started);
       onSale = records.some((c) => c.rowList.some((r) => r.inSell === 'AVALIABLE_FOR_SALE'));
@@ -579,7 +647,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         const targets = new Set(plan.courts);
         let ownHit = false;
         for (const court of records) {
-          if (!plan.zoneFirst && !targets.has(court.name)) continue;
+          if (!requireAll && !targets.has(court.name)) continue;
           for (const row of court.rowList) {
             if (!row.curUserOrder) continue;
             if (!ownOrderLogged) {
@@ -589,7 +657,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
             }
             const s = toMinutes(row.startTime);
             const e = toMinutes(row.endTime);
-            const targetWindows = plan.zoneFirst ? o.plan.windows : plan.windows;
+            const targetWindows = requireAll ? o.plan.windows : plan.windows;
             if (targetWindows.some(([ws, we]) => s < toMinutes(we) && e > toMinutes(ws))) {
               ownHit = true;
               break;
@@ -599,7 +667,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         }
         if (ownHit) return { kind: 'already-booked', attempts };
       }
-      if (plan.zoneFirst && plan.courts.some(name => !records.some(c => c.name === name))) {
+      if (requireAll && plan.courts.some(name => !records.some(c => c.name === name))) {
         throw new Error('目标场地数据不完整，待重新查询');
       }
       selections = roundSelections(records, plan, o);
@@ -615,8 +683,11 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
     for (const selection of selections) {
       if (!alive()) return { kind: 'cancelled', attempts };
       if (expired() || !windowOpen(selection.window)) continue poll;
+      const limits = o.plan.choices || isFlexPlan(o.plan)
+        ? limitsForSelection(o.maxPrice, o.maxCardPayment, selection.hours / 2)
+        : o;
       o.onHit?.(selection, attempts);
-      if (!validPrice(selection.totalPrice, o.maxPrice)) return { kind: 'over-price', attempts, selection };
+      if (!validPrice(selection.totalPrice, limits.maxPrice)) return { kind: 'over-price', attempts, selection };
       if (o.confirm !== true) return { kind: 'dry-run', attempts, selection };
       if (!alive()) return { kind: 'cancelled', attempts };
       const { window } = selection;
@@ -624,17 +695,27 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         const placed = await placeOrder(api, config, {
           date: o.date,
           cells: selection.plans.flatMap((p) => p.cells),
+          preparedCards,
           mobile: o.mobile,
-          maxPrice: o.maxPrice,
-          maxCardPayment: o.maxCardPayment,
+          maxPrice: limits.maxPrice,
+          maxCardPayment: limits.maxCardPayment,
           allowFullPrice: o.allowFullPrice,
           onCreated: o.onCreated,
           ignoreDiscounts: o.ignoreDiscounts,
           fast: o.fast,
           onStep: o.log,
+          afterCreate: rejected => {
+            takeInventory = o.afterCreate?.(rejected ? selection : undefined);
+          },
           beforeCreate: () => {
             if (!alive()) throw new CancelledError();
             if (expired() || !windowOpen(window)) throw new WindowExpiredError();
+            if (o.plan.choices && !validChoiceSelection(selection, o.plan.choices, o.maxPrice)) {
+              throw new OrderRefusedError('场次或金额不符合指定组合，未建单');
+            }
+            if (isFlexPlan(o.plan) && !validFlexSelection(selection, o.maxPrice)) {
+              throw new OrderRefusedError('双场预约的场次或金额异常，未建单');
+            }
             try {
               o.beforeCreate?.();
             } catch (error) {
@@ -659,9 +740,11 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         ) {
           throw error;
         }
-        if (error instanceof SlotTakenError) {
+        if (error instanceof SlotTakenError || error instanceof PreparedCardRejectedError) {
+          if (error instanceof PreparedCardRejectedError) preparedCards = undefined;
           o.onSlotTaken?.();
           o.log(`${error.message}，重新选场`);
+          if (error instanceof SlotTakenError && takeInventory) continue poll;
         } else {
           errors += 1;
           o.log(`建单前的校验出错：${(error as Error).message}，重试`);
@@ -672,7 +755,8 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
 
     if (o.singleAttempt || expired()) return timeout();
     if (attempts % 20 === 0 && errors === 0) {
-      o.log(`第 ${attempts} 次轮询，还没凑够 ${o.plan.courtsNeeded} 块场`);
+      const pending = o.plan.choices || isFlexPlan(o.plan) ? '暂无符合条件的场地' : `还没凑够 ${o.plan.courtsNeeded} 块场`;
+      o.log(`第 ${attempts} 次轮询，${pending}`);
     }
     const baseInterval =
       o.fast && o.burstUntil && now() < o.burstUntil

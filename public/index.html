@@ -35,10 +35,11 @@
           <div class="panel-head">
             <h2>场次矩阵</h2>
             <span class="hint" id="matrix-hint"></span>
-            <div class="legend">
-              <span><i class="sw ok"></i>可订</span>
-              <span><i class="sw taken"></i>已订</span>
-              <span><i class="sw off"></i>未开售</span>
+            <div class="legend" id="matrix-legend">
+              <span class="sale-key"><i class="sw ok"></i>可订</span>
+              <span class="sale-key"><i class="sw taken"></i>已订</span>
+              <span class="pre-key"><i class="sw off" data-stock="有"></i>未开售 · 有库存</span>
+              <span class="pre-key"><i class="sw off"></i>未开售 · 无库存</span>
               <span class="tiers">
                 <span><i class="sw t1"></i>≤¥60</span>
                 <span><i class="sw t2"></i>≤¥90</span>
@@ -75,10 +76,12 @@
 
           <div class="form">
             <div class="field field-full task-only">
-              <label class="check"><input type="checkbox" id="weekend-plan" /> 周末四时段 · 只订一块连续两小时</label>
-              <span class="hint" id="weekend-summary" hidden>
-                先 B 区，再 A 区。每区按 14–16 › 10–12 › 12–14 › 16–18 选择，每个时段按 7 › 6 › 5 › 4 › 3 › 2 选场。
-              </span>
+              <label class="check"><input type="checkbox" id="weekend-plan" /> 周末四时段 · 每块连续两小时</label>
+              <div id="weekend-summary" hidden>
+                <label class="check"><input type="checkbox" id="weekend-pair" /> 优先同一时段两块，凑不够可订一块</label>
+                <span class="hint">默认只订一块。先 B 区，再 A 区。时段按 14–16 › 10–12 › 12–14 › 16–18，场号按 7 › 6 › 5 › 4 › 3 › 2。</span>
+                <div class="hint" id="weekend-limits" hidden></div>
+              </div>
             </div>
             <label class="custom-plan">窗口
               <span class="pair">

@@ -608,3 +608,460 @@ test('周六预约从整页备单到支付，超卡价只产生待付单，未�
     });
   }
 });
+
+test('周日优先合订两块，单场兜底，按实际块数执行限价与付款', async ctx => {
+  for (const scene of ['双场合单','仅余一块','开售时恢复两块','双场无货后回查单场','超单场卡价','超双场卡价','双场结果未知'] as const) {
+    await ctx.test(scene, async t => {
+      const file = tasksFile();
+      const T = Date.now() + 180000;
+      const plan: TaskInput['plan'] = {
+        courts: ['B7','B4','B3','A7'], courtsNeeded: 2, zoneFirst: true, allowSingleFallback: true,
+        windows: [['14:00','16:00'],['10:00','12:00'],['12:00','14:00'],['16:00','18:00']],
+      };
+      const orders: [string, number][] = [];
+      const log: Record<string, unknown>[] = [];
+      const clock = { now: () => T, rtt: 25, waitUntil: async () => true,
+        calibrate: async (n: number) => ({ offset: 0, rtt: 25, samples: n }) };
+      let paymentCalls = 0;
+      let matrixCalls = 0;
+      const single = scene === '仅余一块' || scene === '超单场卡价';
+      const initiallyOne = single || scene === '开售时恢复两块';
+      const recheck = scene === '双场无货后回查单场';
+      const api = {
+        stadiumDetail: async () => ({}), myInfo: async () => ({}),
+        matrixPrice: async ({ pageNo, pageSize }: {pageNo?: number;pageSize?:number}) => {
+          matrixCalls++;
+          const first = matrixCalls === 1;
+          const data = plan.courts.map(name => ({ name, capacity:6, rowList:Array.from({length:8},(_, j)=>{
+            const h = j + 10;
+            const secondAvailable = first ? !initiallyOne : !single;
+            const available = recheck && !first
+              ? name === 'B3' && (h === 10 || h === 11)
+              : (name === 'B7' || (secondAvailable && name === 'B4')) && (h === 14 || h === 15);
+            return { ...records[0].rowList[0], startTime:h+':00',endTime:(h+1)+':00',
+              inSell:first?'NO_AVALIABLE_FOR_SALE':'AVALIABLE_FOR_SALE', reserveId:name+'-'+h,
+              price:12500, originPrice:12500, inventory:Number(available) };
+          }) }));
+          return {records:pageNo === undefined ? data : data.slice(pageNo*pageSize!, (pageNo+1)*pageSize!)};
+        },
+        optimumDiscount: async ({originalPrice}: {originalPrice:number}) => ({
+          originPrice:originalPrice,discountedPrice:originalPrice===50000 ?
+            (scene==='超双场卡价' ? 44001 : 44000) : (scene==='超单场卡价' ? 22001 : 22000),
+          discountItems:[{discountType:'CARDS',code:'test'}],
+        }),
+        createOrder: async ({data}: {data:{reserveItems:string;payment:number;totalAmount:number}}) => {
+          orders.push([JSON.parse(data.reserveItems).map((c:any)=>c.reserveId).join('/'),data.payment]);
+          if (scene==='双场结果未知') throw new Error('timeout');
+          if (recheck && orders.length===1) throw new MtopError('无库存','test',['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          return {order:{orderId:'order',price:data.totalAmount,status:'UNPAID',companyId:1,payment:0}};
+        },
+        startCardPay: async () => { paymentCalls++; return {status:'PAID',payment:orders.at(-1)![1]}; },
+      } as unknown as Api;
+      const s = new Scheduler({tasksPath:file,clock,notify:()=>{},keepWarm:()=>{},
+        getApi:()=>({api,config:{...config,cardPay:true},accountKey:async ()=>'same'}),recordOrder:o=>log.push(o)});
+      t.mock.method(s as any,'sleepUntil',async ()=>true);
+      const task = s.create(input({date:'2099-12-20',plan,confirm:true,releaseAt:T,fast:true,accountKey:'same',
+        cardPay:true,maxPrice:50000,maxCardPayment:44000,allowFullPrice:true}));
+      const started = task.logs.some(l => l.text.includes('准点狙击'));
+      if (!started) s.cancel(task.id);
+      assert.ok(started, '两块优先的任务应走准点备单');
+      await until(()=>['failed','success'].includes(task.status));
+      const expected: [string,number][] = single ? [['B7-14/B7-15',scene==='超单场卡价'?25000:22000]]
+        : [['B7-14/B7-15/B4-14/B4-15',scene==='超双场卡价'?50000:44000]];
+      if (recheck) expected.push(['B3-10/B3-11',22000]);
+      assert.deepEqual(orders,expected);
+      assert.equal(matrixCalls, recheck || initiallyOne ? 2 : 1);
+      const unknown = scene==='双场结果未知';
+      assert.equal(paymentCalls,unknown || scene.startsWith('超') ? 0:1);
+      assert.equal(task.status,unknown?'failed':'success');
+      assert.equal(log.length,unknown?0:1);
+      if (!unknown) {
+        const booked = recheck ? ['B3'] : single ? ['B7'] : ['B7','B4'];
+        assert.deepEqual(log[0].courts,booked);
+        assert.equal(task.bookedCourt,booked.join('/'));
+        assert.deepEqual(task.bookedWindow,recheck?['10:00','12:00']:['14:00','16:00']);
+      }
+    });
+  }
+});
+
+test('已挂单场原位升级时校验账号、保存失败回滚、只唤醒原来的一个双场合单任务', async ctx => {
+  const T = Date.now() + 600000;
+  const file = tasksFile();
+  const plan: TaskInput['plan'] = {
+    courts: ['B7', 'B4'], zoneFirst: true, courtsNeeded: 1,
+    windows: [['14:00','16:00'], ['10:00','12:00'], ['12:00','14:00'], ['16:00','18:00']],
+  };
+  const resume = Promise.withResolvers<void>();
+  const orders: number[] = [];
+  const data = plan.courts.map(name => ({ name, capacity: 6, rowList: [14,15].map(h => ({
+    ...records[0].rowList[0], startTime: h+':00', endTime: (h+1)+':00', inSell:'NO_AVALIABLE_FOR_SALE',
+    reserveId:name+'-'+h, price:12500, originPrice:12500,
+  })) }));
+  const api = {
+    matrixPrice: async () => ({ records: data }), stadiumDetail: async () => ({}), myInfo: async () => ({}),
+    createOrder: async ({data}: {data:{totalAmount:number}}) => {
+      orders.push(data.totalAmount);
+      return { order:{orderId:'mock',price:data.totalAmount,status:'UNPAID'} };
+    },
+  } as unknown as Api;
+  const clock = { now: () => T, rtt: 15, waitUntil: async () => true,
+    calibrate: async (n: number) => ({ offset: 0, rtt: 15, samples: n }) };
+  const s = new Scheduler({ getApi:()=>({api,config,accountKey:async ()=>'same'}), tasksPath:file,
+    clock, notify:()=>{}, keepWarm:()=>{}, recordOrder:()=>{} });
+  ctx.mock.method(s as any, 'sleepUntil', async () => { await resume.promise; return true; });
+  const original = input({ plan, date:'2099-12-20', accountKey:'same', releaseAt:T, fast:true, confirm:true, maxPrice:25000 });
+  const t = s.create(original);
+  const change = { ...original, plan: { ...plan, courtsNeeded:2, allowSingleFallback:true }, maxPrice:50000, allowFullPrice:true };
+  assert.throws(()=>s.upgradeWaiting(t.id,{...change,accountKey:'other'}));
+  const fail = ctx.mock.method(s as any,'save',()=>{throw new Error('disk error');});
+  assert.throws(()=>s.upgradeWaiting(t.id,change),/disk error/);
+  fail.mock.restore();
+  assert.equal(t.plan.courtsNeeded,1);
+  assert.equal(t.maxPrice,25000);
+  assert.equal(JSON.parse(fs.readFileSync(file,'utf8'))[0].plan.courtsNeeded,1);
+  s.upgradeWaiting(t.id, change);
+  resume.resolve();
+  await until(()=>t.status==='success'||t.status==='failed');
+  assert.deepEqual(orders,[50000]);
+  assert.equal(t.bookedCourt,'B7/B4');
+  assert.equal(s.list().length,1);
+});
+
+test('指定组合允许单场时，轮询和截止提示不要求凑够双场', async () => {
+  const plan: TaskInput['plan'] = {
+    courts: ['B7', 'B4'], courtsNeeded: 2, zoneFirst: true, windows: [['14:00','16:00'], ['10:00','12:00']],
+    choices: [
+      { window: ['14:00','16:00'], courts: ['B7'] },
+      { window: ['10:00','12:00'], courts: ['B7','B4'] },
+    ],
+  };
+  const empty = plan.courts.map(name => ({ ...records[0], name }));
+  const { getApi, notify } = fakeDeps({ matrixPrice: () => ({ records: empty }) });
+  const s = new Scheduler({ getApi, notify, tasksPath: tasksFile() });
+  const task = s.create(input({ plan, releaseAt: Date.now(), intervalMs: 1, timeoutMs: 350 }));
+  await until(() => task.status === 'failed');
+  assert.match(task.message ?? '', /没抢到符合条件的场地/);
+  assert.ok(task.logs.some(l => /第 20 次轮询/.test(l.text)));
+  assert.ok(task.logs.every(l => !l.text.includes('凑够')));
+});
+
+test('首发写完后才预取，准点重试共享预取，明确拒单时只消费一次合格快照', async ctx => {
+  for (const scene of ['命中', '已过期', '还在查', '首发成功', '首发未知', '未写完', '已有本人订单', '二次无货',
+    '未开售后无货', '未开售后锁失败', '重试前的快照晚到', '重试成功', '重试未知']) {
+    await ctx.test(scene, async t => {
+      const retry = scene.startsWith('未开售后') || scene.startsWith('重试');
+      const window: [string,string] = ['14:00','18:00'];
+      const plan: TaskInput['plan'] = {
+        courts: ['B7','B4'], windows: [window], zoneFirst: true, courtsNeeded: 1,
+        choices: ['B7','B4'].map(c => ({ window, courts: [c] })),
+      };
+      const releaseAt = Date.now() + 180000;
+      const clock = { rtt: 12, now: () => releaseAt + (Date.now() - started) + age,
+        waitUntil: async () => true, calibrate: async (n: number) => ({ offset: 0, rtt: 12, samples: n }) };
+      let started = Date.now(), age = 0;
+      const events: string[] = [];
+      const orders: string[] = [];
+      const matrix = (open: boolean) => ({ records: plan.courts.map(name => ({
+        name, capacity: 6, rowList: [14,15,16,17].map(h => ({
+          ...records[0].rowList[0], startTime:h+':00', endTime:(h+1)+':00', price:12500,
+          inSell: open ? 'AVALIABLE_FOR_SALE' : 'NO_AVALIABLE_FOR_SALE',
+          inventory: Number(!open || name === 'B4'), reserveId: name + '-' + h,
+        })),
+      })) });
+      const prefetch = Promise.withResolvers<ReturnType<typeof matrix>>();
+      const first = Promise.withResolvers<void>();
+      const second = Promise.withResolvers<void>();
+      let signal: AbortSignal | undefined;
+      const api = {
+        stadiumDetail: async () => ({}), myInfo: async () => ({}),
+        matrixPrice: async () => { if (orders.length) events.push('重查'); return matrix(!!orders.length); },
+        optimumDiscount: async () => {
+          if (orders.length) events.push('另询价');
+          return { originPrice:50000, discountedPrice:44000, discountItems:[{discountType:'CARDS',code:'mock-card'}] };
+        },
+        createOrder: async ({data}: {data:{reserveItems:string}}) => {
+          orders.push(JSON.parse(data.reserveItems)[0].reserveId);
+          if (orders.length === 1) {
+            started = Date.now();
+            events.push('首发');
+            await first.promise;
+            if (scene === '首发未知') throw Error('timeout');
+            if (retry) throw new MtopError('未开售', 'mock', ['FAIL_BIZ_NOT_ON_SALE']);
+          }
+          if (retry && orders.length === 2) {
+            await second.promise;
+            if (scene === '重试未知') throw Error('timeout');
+            if (scene === '未开售后锁失败') throw new MtopError('锁失败', 'mock', ['FAIL_BIZ_PIECE_LOCKED']);
+            if (scene !== '重试成功') throw new MtopError('无货', 'mock', ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          }
+          if ((orders.length === 1 && scene !== '首发成功') || (scene === '二次无货' && orders.length === 2)) {
+            throw new MtopError('无货','mock',['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          }
+          return {order:{orderId:'mock',price:50000,status:'UNPAID',companyId:1}};
+        },
+        startCardPay: async () => { events.push('扣卡'); return {status:'PAID', payment:44000}; },
+      } as unknown as Api;
+      let written: (() => void) | undefined;
+      const file = tasksFile();
+      const s = new Scheduler({ getApi: (_observe, _sample, onOrderSent) => {
+        if (onOrderSent) written = () => onOrderSent(async (_params, abort) => {
+          signal = abort;
+          events.push('预取');
+          return prefetch.promise;
+        });
+        return { api, config: {...config,cardPay:true}, accountKey:async ()=>'same' };
+      }, tasksPath:file, replayDir:path.dirname(file), clock, recordOrder:()=>{}, keepWarm:()=>{}, notify:()=>{} });
+      t.mock.method(s as any, 'sleepUntil', async () => true);
+      const task = s.create(input({plan, releaseAt, date:'2099-12-20',confirm:true,fast:true,accountKey:'same',
+        maxPrice:50000,maxCardPayment:44000,cardPay:true,allowFullPrice:true}));
+      await until(() => orders.length === 1);
+      assert.deepEqual(events,['首发']);
+      if (scene !== '未写完') {
+        assert.ok(written);
+        written();
+        if (retry) {
+          if (scene === '重试前的快照晚到') {
+            await until(() => !!signal);
+            age += 10;
+          }
+          first.resolve();
+          await until(() => orders.length === 2);
+          assert.deepEqual(orders, ['B7-14', 'B7-14']);
+          assert.equal(signal?.aborted ?? false, false);
+        }
+        await until(() => !!signal);
+      }
+      if (!['还在查','首发成功','首发未知','重试成功','重试未知'].includes(scene)) {
+        const next = matrix(true);
+        if (scene === '已有本人订单') next.records[0].rowList[0].curUserOrder = true;
+        prefetch.resolve(next);
+        await new Promise(r => setImmediate(r));
+      }
+      if (scene === '已过期') age = 1500;
+      assert.deepEqual(orders, retry ? ['B7-14','B7-14'] : ['B7-14']);
+      if (retry) second.resolve();
+      else first.resolve();
+      await until(() => task.status === 'success' || task.status === 'failed');
+      if (signal) assert.equal(signal.aborted, true);
+      prefetch.resolve(matrix(true));
+      const stop = scene === '首发未知' || scene === '重试未知' || scene === '已有本人订单';
+      assert.equal(task.status, stop ? 'failed' : 'success');
+      const expected = retry ? ['B7-14','B7-14'] : ['B7-14'];
+      if (!stop && scene !== '首发成功' && scene !== '重试成功') expected.push('B4-14');
+      if (scene === '二次无货') expected.push('B4-14');
+      assert.deepEqual(orders, expected);
+      assert.equal(events.filter(e => e === '预取').length, scene === '未写完' ? 0 : 1);
+      assert.equal(events.filter(e => e === '重查').length, ['还在查','已过期','未写完','二次无货','重试前的快照晚到'].includes(scene) ? 1 : 0);
+      assert.equal(events.includes('另询价'), false);
+      assert.equal(events.filter(e => e === '扣卡').length, stop ? 0 : 1);
+      if (scene === '命中' || scene === '还在查' || scene === '未开售后无货') {
+        const replay = path.join(path.dirname(file), task.date + '-' + task.id + '.md');
+        await until(() => fs.existsSync(replay) && fs.readFileSync(replay, 'utf8').includes('复用备单卡价'));
+        const report = fs.readFileSync(replay, 'utf8');
+        if (scene !== '还在查') {
+          assert.match(report, /采用预取库存/);
+          if (retry) assert.match(report, /第 2 发无货/);
+          assert.doesNotMatch(report, /无货后重查|查询实时库存/);
+        } else assert.match(report, /预取未命中，实时重查/);
+      }
+    });
+  }
+});
+
+test('开售十五秒内连遇无货，轮询也只用本次建单发出后的新快照立即换场', async ctx => {
+  for (const [end, b7At, b4At] of [
+    ['成功', 150, 1150], ['结果未知', 150, 1150], ['预取未返回', 150, 1150],
+    ['第二笔慢回复', 4625, 9747], ['五秒后发出轮询建单', 6000, 14999], ['十五秒边界', 150, 15000],
+  ] as const) {
+    await ctx.test(end, async t => {
+      const releaseAt = Date.now() + 180000;
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: releaseAt - 180000 });
+      const advance = async (ms = 0) => {
+        t.mock.timers.tick(ms);
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      const plan: TaskInput['plan'] = {
+        courts: ['B7','B4'], windows: [['14:00','18:00'], ['14:00','16:00']], zoneFirst: true, courtsNeeded: 1,
+        choices: [
+          { courts: ['B7'], window: ['14:00','18:00'] }, { courts: ['B4'], window: ['14:00','18:00'] },
+          { courts: ['B7'], window: ['14:00','16:00'] },
+        ],
+      };
+      const matrix = (round: number) => ({ records: plan.courts.map(name => ({
+        name, capacity: 6, rowList: [14,15,16,17].map(h => ({
+          ...records[0].rowList[0], startTime:h+':00', endTime:(h+1)+':00', price:12500, reserveId:name+'-'+h,
+          inSell: round ? 'AVALIABLE_FOR_SALE' : 'NO_AVALIABLE_FOR_SALE',
+          inventory: Number(!round || (round === 1 ? name === 'B4' : name === 'B7' && h < 16)),
+        })),
+      })) });
+      const b7 = Promise.withResolvers<void>();
+      const b4 = Promise.withResolvers<void>();
+      const signals: AbortSignal[] = [];
+      const events: string[] = [];
+      let written: (() => void) | undefined;
+      let orders = 0;
+      const api = {
+        stadiumDetail: async () => ({}), myInfo: async () => ({}),
+        matrixPrice: async () => { if (orders) events.push('另查库存'); return matrix(orders ? 2 : 0); },
+        optimumDiscount: async ({originalPrice}: {originalPrice:number}) => {
+          if (orders) events.push('另询价');
+          return {originPrice:originalPrice, discountedPrice:originalPrice * 0.88, discountItems:[{discountType:'CARDS',code:'mock'}]};
+        },
+        createOrder: async ({data}: {data:{reserveItems:string;payment:number}}) => {
+          const items = JSON.parse(data.reserveItems);
+          events.push(items[0].reserveId + '–' + items.at(-1).endTime + ' ' + data.payment);
+          const n = ++orders;
+          written?.();
+          if (n === 1) {
+            throw new MtopError('未开售', 'mock', ['FAIL_BIZ_NOT_ON_SALE']);
+          }
+          if (n === 2 || n === 3) {
+            await (n === 2 ? b7 : b4).promise;
+            throw new MtopError('无货', 'mock', ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          }
+          if (end === '结果未知') throw Error('timeout');
+          return {order:{orderId:'mock',price:25000,status:'UNPAID',companyId:1}};
+        },
+        startCardPay: async () => { events.push('扣卡'); return {status:'PAID', payment:22000}; },
+      } as unknown as Api;
+      const clock = { rtt: 12, now: Date.now, calibrate: async (n:number) => ({offset:0,rtt:12,samples:n}),
+        waitUntil: async () => { t.mock.timers.tick(180000); return true; } };
+      const s = new Scheduler({ getApi: (_observe, _sample, onOrderSent) => {
+        if (onOrderSent) written = () => onOrderSent(async (_params, signal) => {
+          signals.push(signal);
+          events.push('预取 ' + signals.length);
+          if (signals.length === 2 && end === '预取未返回') {
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+          }
+          return matrix(signals.length);
+        });
+        return {api,config:{...config,cardPay:true},accountKey:async ()=>'same'};
+      }, clock, tasksPath:tasksFile(), recordOrder:()=>events.push('记录成交'), notify:()=>{}, keepWarm:()=>{} });
+      t.mock.method(s as any, 'sleepUntil', async () => true);
+      const task = s.create(input({ plan, releaseAt, date:'2099-12-20',confirm:true, fast:true,accountKey:'same',
+        intervalMs:300, timeoutMs:120000, maxPrice:50000, maxCardPayment:44000,cardPay:true,allowFullPrice:true }));
+      await advance();
+      await advance(b7At);
+      const expected = ['B7-14–18:00 44000', 'B7-14–18:00 44000', '预取 1'];
+      assert.deepEqual(events, expected);
+      b7.resolve();
+      await advance();
+      expected.push('B4-14–18:00 44000');
+      assert.deepEqual(events, expected);
+      await advance(b4At - b7At);
+      if (end !== '十五秒边界') expected.push('预取 2');
+      assert.deepEqual(events, expected);
+      b4.resolve();
+      await advance(); // 不推进时钟，若错误地等待下一轮 150ms，这里不会发出补单。
+      if (end === '十五秒边界') {
+        assert.deepEqual(events, expected);
+        await advance(299);
+        assert.deepEqual(events, expected);
+        await advance(1);
+      }
+      if (end === '十五秒边界' || end === '预取未返回') expected.push('另查库存');
+      expected.push('B7-14–16:00 22000');
+      if (end !== '结果未知') expected.push('扣卡', '记录成交');
+      assert.deepEqual(events, expected);
+      assert.equal(task.status, end === '结果未知' ? 'failed' : 'success');
+      if (end === '结果未知') {
+        assert.match(task.message ?? '', /没拿到结果/);
+        assert.ok(task.creatingAt);
+        assert.equal(task.orderId, undefined);
+      }
+      assert.ok(signals.at(-1)?.aborted);
+      await advance(3000);
+      assert.deepEqual(events, expected);
+    });
+  }
+});
+
+test('指定方案只成交一单，下午单场四小时优先于上午双场，不按场地数减半', async ctx => {
+  const afternoon: [string, string] = ['14:00','18:00'];
+  const morning: [string, string] = ['10:00','12:00'];
+  const plan: TaskInput['plan'] = {
+    courtsNeeded: 2, zoneFirst: true, courts: ['B7','B4','B3','B2'], windows: [afternoon, morning],
+    choices: [
+      { window: afternoon, courts: ['B7'] }, { window: afternoon, courts: ['B4'] },
+      { window: morning, courts: ['B4','B3'] }, { window: morning, courts: ['B4','B2'] },
+      { window: morning, courts: ['B3','B2'] },
+    ],
+  };
+  for (const scene of ['首选', '首选缺一格', '首选被订', '回查时场次标识变化', '首选失败回查时下午已空', '下午全无', '两次无货后重查', '超卡价', '未知']) {
+    await ctx.test(scene, async t => {
+      const file = tasksFile();
+      const releaseAt = Date.now() + 180000;
+      const orders: string[] = [];
+      const afterFirst: string[] = [];
+      const charged: string[] = [];
+      const cardPrice = (code: string) => code === 'B4-14-new' ? 43800 : code === 'B4-14' ? 43900 : 44000;
+      const events: Record<string, unknown>[] = [];
+      const clock = { rtt: 15, now: () => releaseAt, waitUntil: async () => true,
+        calibrate: async (n: number) => ({ offset: 0, rtt: 15, samples: n }) };
+      const api = {
+        stadiumDetail: async () => ({}), myInfo: async () => ({}),
+        matrixPrice: async () => {
+          const polling = orders.length >= 1;
+          if (polling) afterFirst.push('查库存');
+          return { records: plan.courts.map(name => ({
+            name, capacity: 6, rowList: Array.from({length:8}, (_,i) => {
+              const h = 10 + i;
+              const short = h === 16 && (scene === '下午全无' ||
+                (polling && (scene === '首选失败回查时下午已空' || orders.length === 2)) ||
+                ((scene === '首选缺一格' || polling) && name === 'B7'));
+              const changed = polling && scene === '回查时场次标识变化' && name === 'B4' && h === 14;
+              return { ...records[0].rowList[0], startTime:h+':00', endTime:(h+1)+':00',
+                inSell: polling ? 'AVALIABLE_FOR_SALE' : 'NO_AVALIABLE_FOR_SALE',
+                inventory: Number(!short), price: 12500, originPrice: 12500, reserveId:changed ? 'B4-14-new' : name+'-'+h };
+            }),
+          })) };
+        },
+        optimumDiscount: async ({originalPrice, reserveItems}: Parameters<Api['optimumDiscount']>[0]) => {
+          const code = reserveItems[0].reserveId;
+          if (orders.length) afterFirst.push('询价 ' + code);
+          return { originPrice:originalPrice, discountedPrice:scene==='超卡价'?44001:cardPrice(code),
+            discountItems:[{discountType:'CARDS',code}] };
+        },
+        createOrder: async ({data}: {data:{reserveItems:string;discountItems:string;payment:number}}) => {
+          if (orders.length) afterFirst.push('建单 ' + JSON.parse(data.discountItems)[0]?.code);
+          orders.push(JSON.parse(data.reserveItems).map((r:any) => r.reserveId).join('/') + ':' + data.payment);
+          if (scene==='未知') throw new Error('timeout');
+          if ((['首选被订','回查时场次标识变化','首选失败回查时下午已空'].includes(scene) && orders.length===1) || (scene==='两次无货后重查' && orders.length<=2)) {
+            throw new MtopError('无货','mock',['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+          }
+          return {order:{orderId:'test',status:'UNPAID',price:50000,companyId:1,payment:0}};
+        },
+        startCardPay: async ({cardId}: {cardId:string}) => {charged.push(cardId);return {status:'PAID',payment:cardPrice(cardId)};},
+      } as unknown as Api;
+      const s = new Scheduler({ getApi: () => ({api,config:{...config,cardPay:true},accountKey: async ()=>'same'}),
+        tasksPath: file, recordOrder: e => events.push(e), notify:()=>{}, clock, keepWarm:()=>{} });
+      t.mock.method(s as any, 'sleepUntil', async () => true);
+      const task = s.create(input({plan,releaseAt,date:'2099-12-20',confirm:true,fast:true,accountKey:'same',
+        maxPrice:50000,maxCardPayment:44000,cardPay:true,allowFullPrice:true}));
+      if (!task.logs.some(l=>l.text.includes('准点狙击'))) s.cancel(task.id);
+      assert.notEqual(task.status,'cancelled','必须按指定组合准点备单');
+      await until(()=>['failed','success'].includes(task.status));
+      const first = 'B7-14/B7-15/B7-16/B7-17:44000';
+      const next = 'B4-14/B4-15/B4-16/B4-17:43900';
+      const updated = 'B4-14-new/B4-15/B4-16/B4-17:43800';
+      const pair = 'B4-10/B4-11/B3-10/B3-11:44000';
+      const expected: Record<string,string[]> = {
+        首选:[first], 首选缺一格:[next], 首选被订:[first,next], 首选失败回查时下午已空:[first,pair], 下午全无:[pair],
+        回查时场次标识变化:[first,updated],
+        两次无货后重查:[first,next,pair], 超卡价:['B7-14/B7-15/B7-16/B7-17:50000'], 未知:[first],
+      };
+      assert.deepEqual(orders,expected[scene]);
+      assert.deepEqual(charged, ['超卡价','未知'].includes(scene) ? [] : [orders.at(-1)!.split('/')[0]]);
+      if (scene === '首选被订') assert.deepEqual(afterFirst, ['查库存', '建单 B4-14']);
+      if (scene === '回查时场次标识变化') assert.deepEqual(afterFirst, ['查库存', '询价 B4-14-new', '建单 B4-14-new']);
+      assert.equal(events.length,scene==='未知' ? 0 : 1);
+      if (scene==='未知') assert.match(task.message ?? '',/未知/);
+      else {
+        const isMorning = orders.at(-1)===pair;
+        assert.deepEqual(task.bookedWindow, isMorning ? morning : afternoon);
+        assert.equal(task.bookedCourt, isMorning ? 'B4/B3' : [next,updated].includes(orders.at(-1)!) ? 'B4' : 'B7');
+      }
+    });
+  }
+});

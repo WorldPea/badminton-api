@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG } from './config.ts';
 import { createApi } from './api.ts';
 import { MtopClient } from './mtop.ts';
 import { ServerClock } from './clock.ts';
+import { Replay } from './replay.ts';
 
 const input = (confirm = false): TaskInput => ({
   date: '2099-12-19', releaseAt: Date.now(), releaseText: '模拟开售',
@@ -239,4 +240,78 @@ test('准点多时段同场两次提交可区分，校时、报价、扣卡和�
   assert.match(file.md(), /已建单.*B3 10:00–12:00.*已支付.*220/);
   assert.match(file.md(), /B3 14:00–16:00.*-36.*INVENTORY_NONE/);
   assert.doesNotMatch(file.raw()+file.md(), /private-|13800000000/);
+});
+
+test('双场任务持久化回退授权和同窗两场，仍过滤含非标准场号的组合', async () => {
+  const dir = makeDir();
+  const file = files(dir, 'flex');
+  const window: [string, string] = ['14:00','16:00'];
+  const replay = new Replay(path.join(dir, 'replays'), {
+    ...input(true), id:'flex', status:'waiting', createdAt: Date.now(), attempts:0, logs:[],
+    timeoutMs:120000, intervalMs:300, cardPay:true, allowFullPrice:true, maxPrice:50000, maxCardPayment:44000,
+    plan:{windows:[window], courts:['B7','B4'], courtsNeeded:2, zoneFirst:true, allowSingleFallback:true},
+  }, false);
+  replay.add('prearm', {kind:'candidates', options:[
+    { court:'B7/B4', window, original:50000, quote:44000 },
+    { court:'B7/private-card', window, original:50000 },
+  ]});
+  replay.add('finish', {kind:'end', outcome:'已建单', court:'B7/B4', window, amount:44000, payment:'已支付'});
+  await until(() => file.md().includes('已建单'));
+  const [saved, candidates] = file.events();
+  assert.equal(saved.allowSingleFallback, true);
+  assert.equal(saved.maxPrice, 50000);
+  assert.equal(saved.maxCardPayment, 44000);
+  assert.deepEqual(candidates.options, [{court:'B7/B4',window,original:50000,quote:44000}]);
+  assert.match(file.md(), /备单 1 组.*B7\/B4 14:00–16:00/);
+  assert.doesNotMatch(file.raw() + file.md(), /private-/);
+});
+
+test('原位调整待执行任务后同一份复盘保留历次计划，未开抢的报告立即反映新限额', async () => {
+  const dir = makeDir();
+  const file = files(dir, 'upgrade');
+  const task = {
+    ...input(true), id:'upgrade', status:'waiting' as const, createdAt:Date.now(), attempts:0, logs:[],
+    timeoutMs:120000, intervalMs:300, cardPay:true, allowFullPrice:true, maxCardPayment:22000,
+  };
+  const replay = new Replay(path.join(dir,'replays'), task, true);
+  await until(() => file.md().includes('¥220'));
+  replay.updatePlan({ ...task, maxPrice:50000, maxCardPayment:44000,
+    plan:{ ...task.plan, courts:['B7','B4'], zoneFirst:true, courtsNeeded:2, allowSingleFallback:true } });
+  await until(() => file.md().includes('¥440'));
+  assert.deepEqual(file.events().map(e => [e.kind,e.courtsNeeded,e.maxCardPayment,e.restored]),
+    [['plan',1,22000,true],['plan',2,44000,false]]);
+  assert.match(file.md(), /监控已启用，等待结果/);
+  assert.match(file.md(), /2 块优先.*1 块兜底/);
+  assert.match(file.md(), /B7 → B4/);
+  assert.doesNotMatch(file.md(), /B3/);
+  assert.doesNotMatch(file.raw(), /private-|13800000000/);
+});
+
+test('指定组合只保存授权的场号和时段，不能从场地和时间列表拼出新候选', async () => {
+  const dir = makeDir();
+  const file = files(dir, 'priority');
+  const afternoon: [string,string] = ['14:00','18:00'];
+  const morning: [string,string] = ['10:00','12:00'];
+  const choices = [{window:afternoon,courts:['B7']},{window:morning,courts:['B4','B3']}];
+  const replay = new Replay(path.join(dir,'replays'), {
+    ...input(true), id:'priority', status:'waiting', createdAt:Date.now(), attempts:0, logs:[],
+    timeoutMs:120000, intervalMs:300, cardPay:true, allowFullPrice:true, maxPrice:50000, maxCardPayment:44000,
+    plan: { windows:[afternoon,morning], courts:['B7','B4','B3'], courtsNeeded:2, zoneFirst:true,
+      choices: [...choices, {window:morning,courts:['B3','private-card']}] },
+  },true);
+  replay.add('prearm',{kind:'candidates',options:[
+    {court:'B7',window:afternoon,original:50000},
+    {court:'B4/B3',window:morning,original:50000},
+    {court:'B3/B7',window:morning,original:50000},
+  ]});
+  replay.add('poll',{kind:'request',api:'reserve.matrix.price',sent:1,received:2,code:'SUCCESS',
+    cells:['B7','B4','B3'].flatMap(court=>[10,14].map(start=>({court,start:start+':00',end:(start+1)+':00',
+      price:12500,inventory:1,open:true,locked:false,own:false})))});
+  replay.add('finish',{kind:'end',outcome:'未成交'});
+  await until(() => file.md().includes('未成交'));
+  const [saved, candidates, data] = file.events();
+  assert.deepEqual(saved.choices, choices);
+  assert.deepEqual(candidates.options.map((o:any)=>o.court), ['B7','B4/B3']);
+  assert.deepEqual(data.cells.map((c:any)=>c.court+'@'+c.start), ['B7@14:00','B4@10:00','B3@10:00']);
+  assert.doesNotMatch(file.raw(), /private-/);
 });

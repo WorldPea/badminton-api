@@ -5,6 +5,7 @@ import type { AppConfig } from './config.ts';
 import {
   createMatrixFetcher,
   grab,
+  limitsForSelection,
   OrderRefusedError,
   OrderUnknownError,
   pagePlan,
@@ -814,6 +815,33 @@ test('复核原价已变化时不能继续使用旧的卡价和场次建单', as
 const quote = { discountItems: [cardItem], originPrice: 16000, discountedPrice: 14080 };
 const cardRequest = { date: '2026-12-15', cells: cardCells, mobile: '', fast: true };
 
+test('备单卡价仅复用同馆、同日、逐格一致且金额合规的完整报价', async () => {
+  const prepared = {
+    date: '2026-12-15', stadiumId: 1, propertyValueId: 2,
+    candidates: [{ cells: structuredClone(cardCells), card: quote }],
+  };
+  const fresh = { ...quote, discountedPrice: 13900 };
+  const attempt = async (preparedCards: typeof prepared) => {
+    const { api, args } = recordingApi({
+      optimumDiscount: () => fresh, createOrder: () => unpaid,
+      startCardPay: () => ({ status: 'PAID' }),
+    });
+    await placeOrder(api, cardConfig, { ...cardRequest, preparedCards, maxCardPayment: 14080, allowFullPrice: false });
+    return [args.optimumDiscount?.length ?? 0, args.createOrder[0].data.payment];
+  };
+  assert.deepEqual(await attempt(prepared), [0, 14080]);
+  const different = [
+    { ...prepared, date: '2026-12-16' }, { ...prepared, stadiumId: 9 }, { ...prepared, propertyValueId: 9 },
+    ...[{ court: 'B4' }, { sku: 'other' }, { pieceId: 3 }, { reserveId: 'other' }, { startTime: '19:00' }].map(change =>
+      ({ ...prepared, candidates: [{ cells: [cardCells[0], { ...cardCells[1], ...change }], card: quote }] })),
+    { ...prepared, candidates: [{ cells: [{ ...cardCells[0], price: 7900 }, { ...cardCells[1], price: 8100 }], card: quote }] },
+    ...[{ discountedPrice: 14081 }, { originPrice: 15999 }, { discountItems: [] },
+      { discountItems: [{ ...cardItem, discountType: 'COUPON' }] }].map(change =>
+      ({ ...prepared, candidates: [{ cells: cardCells, card: { ...quote, ...change } }] })),
+  ];
+  for (const candidate of different) assert.deepEqual(await attempt(candidate), [1, 13900]);
+});
+
 const cardWindows = [
   { name: 'B3', capacity: 6, rowList: [row('B3', '14:00', '16:00')] },
   { name: 'B7', capacity: 6, rowList: [row('B7', '10:00', '12:00')] },
@@ -833,6 +861,49 @@ const cardChecks = {
   createOrder: () => ({ order: { ...unpaid.order, price: 8000, payment: 0 } }),
   startCardPay: () => ({ status: 'PAID', payment: 5500 }),
 };
+
+test('仅备单卡价被明确拒绝后才撤销建单标记，重查库存和卡价，未知结果停单', async () => {
+  const preparedCards = {
+    date: '2026-12-10', stadiumId: 1, propertyValueId: 2,
+    candidates: [{
+      cells: [{ court: 'B3', startTime: '14:00', endTime: '16:00', price: 8000, sku: 'sku', pieceId: 1, reserveId: 'B3-14:00' }],
+      card: { ...quote, originPrice: 8000, discountedPrice: 6000 },
+    }],
+  };
+  for (const ret of [
+    ['FAIL_BIZ_DISCOUNT_INVALID::优惠失效'],
+    ['FAIL_BIZ_DISCOUNT_INVALID', 'FAIL_SYS_TIMEOUT'],
+    ['FAIL_BIZ_DISCOUNT_INVALID::TIMEOUT'],
+    [['FAIL_BIZ_DISCOUNT_INVALID'] as unknown as string],
+  ]) {
+    const events: string[] = [];
+    let first = true;
+    const { api, args } = recordingApi({
+      ...cardChecks,
+      matrixPrice: () => { events.push('库存'); return { records: cardWindows }; },
+      optimumDiscount: () => { events.push('询价'); return { ...quote, originPrice: 8000, discountedPrice: 5500 }; },
+      createOrder: ({data}) => {
+        events.push('建单' + data.payment);
+        if (first) {
+          first = false;
+          throw new MtopError('拒单', 'createOrder', ret);
+        }
+        return cardChecks.createOrder();
+      },
+    });
+    const run = grab(api, cardConfig, { ...cardOnly(), fast: true, preparedCards,
+      beforeCreate: () => events.push('标记'), onSlotTaken: () => events.push('清除') });
+    if (ret[0] === 'FAIL_BIZ_DISCOUNT_INVALID::优惠失效') {
+      assert.equal((await run).kind, 'ordered');
+      assert.deepEqual(events, ['库存', '标记', '建单6000', '清除', '库存', '询价', '标记', '建单5500']);
+      assert.equal(args.startCardPay.length, 1);
+    } else {
+      await assert.rejects(run, OrderUnknownError);
+      assert.deepEqual(events, ['库存', '标记', '建单6000']);
+      assert.equal(args.startCardPay, undefined);
+    }
+  }
+});
 
 for (const fast of [true, false]) {
   test(`限卡价多窗口在同轮跳过超卡限额的首选，${fast ? '极速' : '普通'}模式只提交合格组合`, async () => {
@@ -1136,4 +1207,342 @@ test('grab：slowUntil 之前用低频间隔，之后回到基础间隔', async 
   const gaps = at.slice(1).map((t, i) => t - at[i]);
   assert.ok(gaps[0] >= 55, `低频阶段间隔应约 60ms，实际 ${gaps[0]}`);
   assert.ok(gaps[gaps.length - 1] < 30, `高峰阶段应回到基础间隔，实际 ${gaps[gaps.length - 1]}`);
+});
+
+const flexPlan: GrabOptions['plan'] = {
+  courts: ['B7', 'B4', 'A7'],
+  windows: [['14:00', '16:00'], ['10:00', '12:00'], ['12:00', '14:00'], ['16:00', '18:00']],
+  courtsNeeded: 2, zoneFirst: true, allowSingleFallback: true,
+};
+
+function flexRows(slots: string[]): MatrixCourt[] {
+  return flexPlan.courts.map(name => ({
+    name, capacity: 6,
+    rowList: [10, 12, 14, 16].flatMap(start => [start, start + 1].map(hour => ({
+      ...row(name, hour + ':00', (hour + 1) + ':00'), price: 12500, originPrice: 12500,
+      inventory: Number(slots.includes(name + '-' + start)),
+    }))),
+  }));
+}
+
+function flexOptions(overrides: Partial<GrabOptions> = {}): GrabOptions {
+  return options({ date: '2099-12-20', plan: flexPlan, maxPrice: 50000, maxCardPayment: 44000,
+    confirm: true, fast: true, allowFullPrice: true, singleAttempt: true, ...overrides });
+}
+
+function flexApi(matrix: MatrixCourt[], script: Record<string, (p: any) => unknown> = {}) {
+  return recordingApi({
+    ...cardChecks,
+    matrixPrice: () => ({ records: matrix }),
+    optimumDiscount: ({ originalPrice }) => ({ ...quote, originPrice: originalPrice, discountedPrice: originalPrice === 50000 ? 44000 : 22000 }),
+    checkSelectedPiece: ({ reserveItems }) => ({ canReserve: true, orderPrice: {
+      originPrice: reserveItems.length * 12500, discountedPrice: reserveItems.length * 11000,
+    } }),
+    createOrder: ({ data }) => ({ order: { ...unpaid.order, price: data.totalAmount, payment: 0 } }),
+    startCardPay: () => ({ status: 'PAID', payment: 22000 }),
+    ...script,
+  });
+}
+
+for (const fast of [true, false]) {
+  test(`双场优先：${fast ? '极速' : '普通'}轮询宁取同一时段两块 B 场，不将午后单块和 A 区混排在前`, async () => {
+    const { api, args } = flexApi(flexRows(['B7-14', 'A7-14', 'B7-10', 'B4-10']), {
+      startCardPay: () => ({ status: 'PAID', payment: 44000 }),
+    });
+    const res = await grab(api, cardConfig, flexOptions({ fast }));
+    assert.equal(res.kind, 'ordered');
+    if (res.kind !== 'ordered') return;
+    assert.deepEqual(res.selection.window, ['10:00', '12:00']);
+    assert.deepEqual(res.placed.payload.reserveIds, ['B7-10:00', 'B7-11:00', 'B4-10:00', 'B4-11:00']);
+    assert.equal(args.createOrder.length, 1);
+    assert.equal(args.startCardPay.length, 1);
+    assert.equal(args.createOrder[0].data.payment, 44000);
+  });
+
+  test(`双场优先：${fast ? '极速' : '普通'}轮询各时段最多一块场时只订首选完整单场`, async () => {
+    const { api, args } = flexApi(flexRows(['B7-14', 'B4-10', 'B7-16']));
+    const res = await grab(api, cardConfig, flexOptions({ fast }));
+    assert.equal(res.kind, 'ordered');
+    if (res.kind !== 'ordered') return;
+    assert.deepEqual(res.placed.payload.reserveIds, ['B7-14:00', 'B7-15:00']);
+    assert.equal(args.optimumDiscount[0].originalPrice, 25000);
+    assert.equal(args.createOrder[0].data.payment, 22000);
+    assert.equal(args.startCardPay.length, 1);
+    assert.equal(args.createOrder.length, 1);
+  });
+}
+
+test('双场优先：单场降级不能使用双场卡款上限，超卡限一分只建待付单', async () => {
+  const { api, args } = flexApi(flexRows(['B7-14']), {
+    optimumDiscount: () => ({ ...quote, originPrice: 25000, discountedPrice: 22001 }),
+  });
+  const result = await grab(api, cardConfig, flexOptions());
+  assert.equal(result.kind, 'ordered');
+  assert.equal(args.createOrder[0].data.payment, 25000);
+  assert.equal(args.createOrder[0].data.discountItems, '[]');
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('双场优先：卡价不合格但授权原价时优先订两块，不能改扣单场', async () => {
+  const { api, args } = flexApi(flexRows(['B7-14', 'B4-14']), {
+    optimumDiscount: () => ({ ...quote, originPrice: 50000, discountedPrice: 44001 }),
+  });
+  const result = await grab(api, cardConfig, flexOptions());
+  assert.equal(result.kind, 'ordered');
+  assert.equal(args.createOrder[0].data.payment, 50000);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('双场优先：仅授权卡价时，所有双场报价超限才能改为单场，复核单场限额', async () => {
+  const { api, args } = flexApi(flexRows(['B7-14', 'B4-14', 'B7-10', 'B4-10']), {
+    optimumDiscount: ({ originalPrice, reserveItems }) => ({
+      ...quote, originPrice: originalPrice,
+      discountedPrice: originalPrice === 50000 ? 44001 : reserveItems[0].reserveId.startsWith('B7') ? 22001 : 22000,
+    }),
+  });
+  const result = await grab(api, cardConfig, flexOptions({ allowFullPrice: false }));
+  assert.equal(result.kind, 'ordered');
+  if (result.kind !== 'ordered') return;
+  assert.deepEqual(args.optimumDiscount.map(a => a.originalPrice), [50000, 50000, 25000, 25000]);
+  assert.deepEqual(result.placed.payload.reserveIds, ['B4-14:00', 'B4-15:00']);
+  assert.equal(args.createOrder.length, 1);
+  assert.equal(args.startCardPay.length, 1);
+});
+
+test('双场优先：第一张双场订单明确无库存后重新查到只剩一块，按单场原价上限建单', async () => {
+  let count = 0;
+  const { api, args } = flexApi([], {
+    matrixPrice: () => ({ records: flexRows(++count === 1 ? ['B7-14', 'B4-14'] : ['B4-14']) }),
+    optimumDiscount: () => ({ discountItems: [] }),
+    createOrder: ({ data }) => {
+      if (count === 1) throw new MtopError('无库存', 'trade.order.create', ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+      return { order: { ...unpaid.order, price: data.totalAmount, payment: 0 } };
+    },
+  });
+  const result = await grab(api, cardConfig, flexOptions({ singleAttempt: false, isAlive: () => count < 3 }));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(count, 2);
+  assert.deepEqual(args.createOrder.map(p => p.data.totalAmount), [50000, 25000]);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('双场优先：因单场价格超原价限额不可合并双场时改订合格单场', async () => {
+  const matrix = flexRows(['B7-14', 'B4-14']);
+  matrix[0].rowList[4].price = 13000;
+  matrix[1].rowList[4].price = 12000;
+  const { api, args } = flexApi(matrix, { optimumDiscount: () => ({ discountItems: [] }) });
+  const result = await grab(api, cardConfig, flexOptions());
+  assert.equal(result.kind, 'ordered');
+  assert.equal(args.createOrder[0].data.payment, 24500);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('双场优先：库存缺页或场次号重复不得误订两块', async () => {
+  const pair = flexRows(['B7-14', 'B4-14']);
+  pair[1].rowList[4].reserveId = pair[0].rowList[4].reserveId;
+  const { api, args } = flexApi(pair);
+  await grab(api, cardConfig, flexOptions());
+  assert.equal(args.createOrder, undefined);
+  const missing = flexApi(flexRows(['B7-14']).slice(0, 1));
+  await grab(missing.api, cardConfig, flexOptions());
+  assert.equal(missing.args.createOrder, undefined);
+});
+
+test('双场优先：双场建单结果未知停止，不再订次选或单场', async () => {
+  const { api, args } = flexApi(flexRows(['B7-14', 'B4-14', 'B7-10', 'B4-10']), {
+    createOrder: () => { throw new Error('timeout'); },
+  });
+  await assert.rejects(grab(api, cardConfig, flexOptions({ singleAttempt: false })), OrderUnknownError);
+  assert.equal(args.createOrder.length, 1);
+  assert.equal(args.matrixPrice.length, 1);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('双场优先：限额按整数分向下取整，无效参数不能放大授权', () => {
+  assert.deepEqual(limitsForSelection(50001, 44001, 1), { maxPrice: 25000, maxCardPayment: 22000 });
+  assert.deepEqual(limitsForSelection(50000, 44000, 2), { maxPrice: 50000, maxCardPayment: 44000 });
+  assert.deepEqual(limitsForSelection(50000, undefined, 1), { maxPrice: 25000, maxCardPayment: 0 });
+  assert.deepEqual(limitsForSelection(50000, 44000, 3), { maxPrice: 0, maxCardPayment: 0 });
+  assert.deepEqual(limitsForSelection(NaN, 44000, 2), { maxPrice: 0, maxCardPayment: 0 });
+});
+
+const specifiedPlan: GrabOptions['plan'] = {
+  windows: [['14:00', '18:00'], ['10:00', '12:00']],
+  courts: ['B7', 'B4', 'B3', 'B2'], courtsNeeded: 2, zoneFirst: true,
+  choices: [
+    { courts: ['B7'], window: ['14:00', '18:00'] },
+    { courts: ['B4'], window: ['14:00', '18:00'] },
+    { courts: ['B4', 'B3'], window: ['10:00', '12:00'] },
+    { courts: ['B4', 'B2'], window: ['10:00', '12:00'] },
+    { courts: ['B3', 'B2'], window: ['10:00', '12:00'] },
+  ],
+};
+
+function specifiedRows(slots: string[]): MatrixCourt[] {
+  return specifiedPlan.courts.map(name => ({
+    name, capacity: 6,
+    rowList: [10, 11, 14, 15, 16, 17].map(hour => ({
+      ...row(name, hour + ':00', (hour + 1) + ':00'), price: 12500, originPrice: 12500,
+      inventory: Number(slots.includes(name + '-' + hour)),
+    })),
+  }));
+}
+
+const specifiedOptions = (overrides: Partial<GrabOptions> = {}) => flexOptions({ plan: specifiedPlan, ...overrides });
+const b7 = ['B7-14', 'B7-15', 'B7-16', 'B7-17'];
+const b4 = ['B4-14', 'B4-15', 'B4-16', 'B4-17'];
+const morning = ['B4-10', 'B4-11', 'B3-10', 'B3-11', 'B2-10', 'B2-11'];
+
+for (const fast of [false, true]) {
+  test(`指定组合：${fast ? '极速' : '普通'}同场四小时优先，按整单 500 元和 440 元授权`, async () => {
+    const { api, args } = flexApi(specifiedRows([...b7, ...b4, ...morning]), {
+      startCardPay: () => ({ status: 'PAID', payment: 44000 }),
+    });
+    const result = await grab(api, cardConfig, specifiedOptions({ fast }));
+    assert.equal(result.kind, 'ordered');
+    if (result.kind !== 'ordered') return;
+    assert.deepEqual(result.selection.plans.map(p => p.court), ['B7']);
+    assert.deepEqual(result.placed.payload.reserveIds, ['B7-14:00', 'B7-15:00', 'B7-16:00', 'B7-17:00']);
+    assert.equal(args.optimumDiscount[0].originalPrice, 50000);
+    assert.equal(args.createOrder[0].data.payment, 44000);
+    assert.equal(args.startCardPay.length, 1);
+    assert.equal(args.createOrder.length, 1);
+  });
+}
+
+test('指定组合：B7 只有半场时换 B4 同场四小时，不能拼两块场', async () => {
+  const { api, args } = flexApi(specifiedRows(['B7-14', 'B7-15', ...b4, ...morning]), {
+    optimumDiscount: () => ({ ...quote, originPrice: 50000, discountedPrice: 44001 }),
+  });
+  const result = await grab(api, cardConfig, specifiedOptions());
+  assert.equal(result.kind, 'ordered');
+  if (result.kind !== 'ordered') return;
+  assert.deepEqual(result.placed.payload.reserveIds, ['B4-14:00', 'B4-15:00', 'B4-16:00', 'B4-17:00']);
+  assert.equal(args.createOrder[0].data.payment, 50000);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('指定组合：下午都不完整时只允许指定早场双块，不含 B7 早场', async () => {
+  const { api, args } = flexApi(specifiedRows(['B7-14', 'B7-15', 'B4-16', 'B4-17',
+    'B7-10', 'B7-11', 'B3-10', 'B3-11', 'B2-10', 'B2-11']), {
+    optimumDiscount: () => ({ discountItems: [] }),
+  });
+  const result = await grab(api, cardConfig, specifiedOptions());
+  assert.equal(result.kind, 'ordered');
+  if (result.kind !== 'ordered') return;
+  assert.deepEqual(result.placed.payload.reserveIds, ['B3-10:00', 'B3-11:00', 'B2-10:00', 'B2-11:00']);
+  assert.equal(args.createOrder.length, 1);
+});
+
+test('指定组合：下午两小时优先于上午双场，上午只剩单场也可以成交', async () => {
+  const plan: GrabOptions['plan'] = {
+    ...specifiedPlan, windows: [...specifiedPlan.windows, ['16:00', '18:00']],
+    choices: [
+      ...specifiedPlan.choices!.slice(0, 2),
+      { courts: ['B4'], window: ['16:00', '18:00'] },
+      ...specifiedPlan.choices!.slice(2),
+      { courts: ['B2'], window: ['10:00', '12:00'] },
+    ],
+  };
+  for (const [slots, expected] of [
+    [[...b4.slice(2), ...morning], ['B4-16:00', 'B4-17:00']],
+    [morning.slice(-2), ['B2-10:00', 'B2-11:00']],
+  ]) {
+    const { api, args } = flexApi(specifiedRows(slots));
+    const result = await grab(api, cardConfig, specifiedOptions({ plan }));
+    assert.equal(result.kind, 'ordered');
+    if (result.kind !== 'ordered') return;
+    assert.deepEqual(result.placed.payload.reserveIds, expected);
+    assert.equal(args.createOrder.length, 1);
+    assert.equal(args.createOrder[0].data.payment, 22000);
+  }
+});
+
+test('指定组合：只有未授权的两小时单场或缺页时，不启用灵活双场的隐式回退', async () => {
+  for (const matrix of [
+    specifiedRows(['B4-10', 'B4-11', 'B7-14', 'B7-15']),
+    specifiedRows([...b7, ...morning]).slice(0, 3),
+  ]) {
+    const { api, args } = flexApi(matrix);
+    const result = await grab(api, cardConfig, specifiedOptions({ plan: { ...specifiedPlan, allowSingleFallback: true } }));
+    assert.equal(result.kind, 'not-enough');
+    assert.equal(args.createOrder, undefined);
+    assert.equal(args.startCardPay, undefined);
+  }
+});
+
+test('指定组合：用户明确列出的两小时单场只按 250 元和 220 元上限执行', async () => {
+  const plan: GrabOptions['plan'] = { ...specifiedPlan, choices: [
+    ...specifiedPlan.choices!, { window: ['10:00', '12:00'], courts: ['B4'] },
+  ] };
+  const { api, args } = flexApi(specifiedRows(['B4-10', 'B4-11']), {
+    optimumDiscount: () => ({ ...quote, originPrice: 25000, discountedPrice: 22001 }),
+  });
+  const result = await grab(api, cardConfig, specifiedOptions({ plan }));
+  assert.equal(result.kind, 'ordered');
+  assert.equal(args.createOrder[0].data.payment, 25000);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('指定组合：首选明确无货后重查并按新库存换场，未知结果不再换场', async () => {
+  let reads = 0;
+  const { api, args } = flexApi([], {
+    matrixPrice: () => ({ records: specifiedRows(++reads === 1 ? [...b7, ...b4, ...morning] : morning.slice(2)) }),
+    createOrder: () => {
+      if (reads === 1) throw new MtopError('售罄', 'trade.order.create', ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+      throw new Error('timeout');
+    },
+  });
+  await assert.rejects(grab(api, cardConfig, specifiedOptions({ singleAttempt: false })), OrderUnknownError);
+  assert.equal(reads, 2);
+  assert.equal(args.createOrder.length, 2);
+  assert.deepEqual(args.createOrder.map(x => JSON.parse(x.data.businessInfo).reserveIds), [
+    ['B7-14:00', 'B7-15:00', 'B7-16:00', 'B7-17:00'],
+    ['B3-10:00', 'B3-11:00', 'B2-10:00', 'B2-11:00'],
+  ]);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('指定组合：同一场地可在整段四小时和兜底两小时分别出现，仅采用有效整段', async () => {
+  const plan: GrabOptions['plan'] = {
+    ...specifiedPlan, windows: [...specifiedPlan.windows, ['14:00', '16:00']],
+    choices: [...specifiedPlan.choices!, { courts: ['B7'], window: ['14:00', '16:00'] }],
+  };
+  for (const [slots, price] of [[b7, 44000], [b7.slice(0, 2), 22000]] as const) {
+    const { api, args } = flexApi(specifiedRows(slots), {
+      startCardPay: () => ({status: 'PAID', payment: price}),
+    });
+    const result = await grab(api, cardConfig, specifiedOptions({ plan }));
+    assert.equal(result.kind, 'ordered');
+    assert.equal(args.createOrder.length, 1);
+    assert.equal(args.createOrder[0].data.payment, price);
+    assert.equal(args.startCardPay.length, 1);
+  }
+});
+
+test('指定组合：同轮命中后场地与授权不一致时发单前须终止', async () => {
+  const { api, args } = flexApi(specifiedRows([...b7, ...b4, ...morning]));
+  await assert.rejects(grab(api, cardConfig, specifiedOptions({
+    onHit: selection => { selection.plans[0].court = 'A1'; },
+  })), OrderRefusedError);
+  assert.equal(args.createOrder, undefined);
+  assert.equal(args.startCardPay, undefined);
+});
+
+test('指定组合：双场未开售或缺货时只按指定的午间单场兜底，不放宽到其他午间场地', async () => {
+  const plan: GrabOptions['plan'] = {
+    ...specifiedPlan, windows: [...specifiedPlan.windows, ['12:00', '14:00']],
+    choices: [...specifiedPlan.choices!, { courts: ['B3'], window: ['12:00', '14:00'] }],
+  };
+  const matrix = specifiedRows(morning);
+  for (const c of matrix) {
+    for (const r of c.rowList) r.inSell = 'NO_AVALIABLE_FOR_SALE';
+    c.rowList.push(...[12, 13].map(h => ({ ...row(c.name, h + ':00', (h + 1) + ':00'), price: 12500, originPrice: 12500 })));
+  }
+  const { api, args } = flexApi(matrix);
+  const result = await grab(api, cardConfig, specifiedOptions({ plan }));
+  assert.equal(result.kind, 'ordered');
+  if (result.kind !== 'ordered') return;
+  assert.deepEqual(result.placed.payload.reserveIds, ['B3-12:00', 'B3-13:00']);
+  assert.equal(args.createOrder[0].data.payment, 22000);
 });

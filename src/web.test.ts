@@ -189,3 +189,267 @@ test('周末截止随结束时间重算，手填后改时间不覆盖，清空�
   el('watch-until').onchange?.();
   assert.equal(el('watch-until').value, '2099-01-02T11:00');
 });
+
+test('任务卡展示双场优先、单场兜底的准点任务和两套限额，普通双场仍为轮询', () => {
+  const { run } = page();
+  run(`const flex = { id:'flex', date:'2099-01-03', status:'waiting', mode:'release', confirm:true, fast:true,
+    createdAt:Date.now(), releaseAt:Date.now()+600000, cardPay:true, allowFullPrice:true,
+    maxPrice:50000, maxCardPayment:44000, logs:[],
+    plan:{windows:[['14:00','16:00'],['10:00','12:00']],courts:['B7','B4'],courtsNeeded:2,
+      zoneFirst:true,allowSingleFallback:true} }`);
+  const html = run('cardHTML(flex)');
+  assert.match(html, /2 块优先.*1 块兜底/);
+  assert.match(html, /准点狙击/);
+  assert.match(html, /双场.*¥500.*¥440/);
+  assert.match(html, /单场.*¥250.*¥220/);
+  const fixed = run('cardHTML({...flex, plan:{...flex.plan, allowSingleFallback:false}})');
+  assert.match(fixed, /极速轮询/);
+  assert.doesNotMatch(fixed, /1 块兜底|¥250|¥220/);
+});
+
+test('任务卡按实际订单场地数显示双场成交或单场兜底，未知时不推测', () => {
+  const { run } = page();
+  run(`const finished = {id:'flex',date:'2099-01-03',status:'success',orderId:'demo',finishedAt:Date.now(),logs:[],
+    plan:{windows:[['14:00','16:00'],['10:00','12:00']],courts:['B7','B4'],courtsNeeded:2,
+      zoneFirst:true, allowSingleFallback:true}, bookedWindow:['10:00','12:00']}`);
+  const single = run("cardHTML({...finished,bookedCourt:'B4'})");
+  assert.match(single, /已订 1 块/);
+  assert.match(single, /B4 场 · 10:00–12:00/);
+  assert.doesNotMatch(single, /14:00–16:00|2 块/);
+  const double = run("cardHTML({...finished,bookedCourt:'B7/B4'})");
+  assert.match(double, /已订 2 块/);
+  assert.match(double, /B7\/B4 场 · 10:00–12:00/);
+  assert.doesNotMatch(run('cardHTML({...finished, status:"failed", orderId:undefined, message:"建单结果未知"})'), /已订 [12] 块/);
+});
+
+test('定时与捡漏的双场勾选仅在周末计划下生效，确认框区分两档总额', async () => {
+  for (const mode of ['schedule','watch']) {
+    const { el, check, requests, questions } = page(mode);
+    const id = mode === 'watch' ? 'watch' : 'task';
+    check('weekend-plan');
+    check('weekend-pair');
+    check(id + '-confirm');
+    check('card-pay');
+    check('allow-full-price');
+    el('card-max').value = '440';
+    await el(id + '-add').onclick();
+    assert.equal(requests[0].allowSingleFallback, true);
+    assert.equal(requests[0].zoneFirst, true);
+    assert.equal(requests[0].courtsNeeded, 2);
+    assert.equal(requests[0].maxPrice, 500);
+    assert.equal(requests[0].maxCardPayment, 440);
+    assert.equal(requests[0].allowFullPrice, true);
+    assert.match(questions[0], /同一时段.*2 块.*1 块/);
+    assert.match(questions[0], /双场.*¥500.*¥440/);
+    assert.match(questions[0], /单场.*¥250.*¥220/);
+    assert.doesNotMatch(questions[0], /订到一块即停/);
+    check('weekend-plan', false);
+    check('weekend-plan');
+    await el(id + '-add').onclick();
+    assert.equal(requests[1].courtsNeeded, 1);
+    assert.notEqual(requests[1].allowSingleFallback, true);
+  }
+});
+
+test('勾选双场不会自动提高扣卡金额，退出双场后需重新授权', async () => {
+  const { el, check, questions, requests } = page();
+  check('weekend-plan');
+  check('task-confirm');
+  check('card-pay');
+  el('card-max').value = '213.51';
+  check('weekend-pair');
+  await el('task-add').onclick();
+  assert.equal(requests[0].maxCardPayment, 213.51);
+  assert.match(questions[0], /单场.*¥106.75/);
+  check('task-confirm');
+  check('card-pay');
+  check('weekend-pair', false);
+  await el('task-add').onclick();
+  assert.equal(requests[1].cardPay, false);
+  assert.equal(requests[1].courtsNeeded, 1);
+});
+
+function matrixPage() {
+  const { run, el } = page('now');
+  const table = el('matrix');
+  el('court-groups').insertAdjacentHTML = () => {};
+  table.children = [];
+  Object.defineProperty(table, 'innerHTML', { set: () => { table.children = []; } });
+  table.appendChild = (node: any) => table.children.push(node);
+  Object.defineProperty(table, 'rows', { get: () => table.children });
+  run(`document.createElement = () => ({
+    dataset:{}, children:[], get cells(){return this.children},
+    appendChild(child){child.cellIndex = this.children.length; this.children.push(child)},
+    classList:{toggle(key, active){this[key] = active}},
+    setAttribute(key, value){this[key]=value}
+  });`);
+  return { run, el, table };
+}
+
+test('未开售矩阵区分库存与锁定，未知不当无货，折叠后只统计可见场地', () => {
+  const { run, el, table } = matrixPage();
+  run(`const off = (h, inventory, locked=false) => ({onSale:false, bookable:false, startTime:h+':00', endTime:(h+1)+':00', label:'未开售', inventory, locked});
+  renderMatrix({date:'2099-01-03', columns:['14:00','15:00','16:00','17:00','18:00'], rows:[
+    {court:'B7',cells:[off(14,1),off(15,0),off(16,1,true),off(17),null]},
+    {court:'A1',cells:[off(14,1),null,null,null,null]},
+  ],summary:{onSale:false,bookable:0,cells:5}})`);
+  assert.deepEqual(Array.from(table.children[0].children, (cell:any) => cell.textContent), ['时间', 'B7', '有库存']);
+  const [stock,empty,locked,unknown,gap] = table.children.slice(1).map((row:any) => row.children[1]);
+  assert.notEqual(stock.textContent, empty.textContent);
+  assert.match(stock.title, /B7 14:00-15:00.*未开售.*有库存/);
+  assert.match(empty.title, /未开售.*无库存/);
+  assert.match(locked.title, /有库存.*已锁定/);
+  assert.match(unknown.title, /库存未知/);
+  assert.equal(gap.textContent, '·');
+  assert.deepEqual(table.children.slice(1).map((row:any) => row.children.at(-1).textContent), ['1','0','0','？','—']);
+  for (const cell of [stock,empty,locked,unknown]) {
+    assert.ok(cell.textContent);
+    assert.equal(cell.onclick, undefined);
+    assert.equal(cell['aria-label'], cell.title);
+  }
+  assert.match(el('matrix-hint').textContent, /未开售.*有库存 2 格/);
+  el('matrix-fold').onclick();
+  assert.match(el('matrix-hint').textContent, /有库存 3 格/);
+  assert.deepEqual(Array.from(table.children[0].children, (cell:any) => cell.textContent), ['时间', 'B7', 'A1', '有库存']);
+  assert.equal(table.children[1].children[2].textContent, '有');
+  assert.equal(table.children[1].children.at(-1).textContent, '2');
+
+  run(`renderMatrix({date:'2099-01-03',columns:['14:00','15:00'],rows:[
+    {court:'B7',cells:[{...off(14,1),onSale:true,bookable:true,price:12500,label:'¥125'},
+      {...off(15,0),onSale:true,label:'已订'}]}],summary:{onSale:true,bookable:1,cells:2}})`);
+  const [available,taken] = table.children.slice(1).map((row:any) => row.children[1]);
+  assert.equal(available.textContent, '¥125');
+  assert.equal(typeof available.onclick, 'function');
+  assert.equal(taken.textContent, '已订');
+  assert.equal(table.children[0].children.at(-1).textContent, '可订');
+  assert.equal(table.children[1].children.at(-1).textContent, '1');
+  assert.equal(table.children[2].children.at(-1).textContent, '0');
+  assert.match(el('matrix-hint').textContent, /1\/2 格可订/);
+});
+
+test('快速切换日期时旧库存晚到不能覆盖新日期的矩阵', async () => {
+  const {run} = page();
+  const result = await run(`(async () => {
+    const rendered = [];
+    let finish;
+    api = () => new Promise(resolve => { finish = resolve; });
+    renderMatrix = data => rendered.push(data.date);
+    state.date = '2099-01-03';
+    const stale = loadMatrix();
+    const oldResponse = finish;
+    state.date = '2099-01-04';
+    const fresh = loadMatrix();
+    finish({date:'2099-01-04'});
+    await fresh;
+    oldResponse({date:'2099-01-03'});
+    await stale;
+    return rendered.join(',');
+  })()`);
+  assert.equal(result, '2099-01-04');
+});
+
+test('场地横排、时间纵排，合并时段的价格和点击回填对应列中的实际场地', () => {
+  const { run, el, table } = matrixPage();
+  el('from').options = [{value:'20:00'}];
+  el('to').options = [{value:'22:00'}];
+  run(`const merged = {startTime:'20:00', endTime:'22:00', onSale:true, bookable:true, price:25000, label:'¥250'};
+  const morning = {startTime:'08:00', endTime:'09:00', onSale:true, bookable:false, label:'已订'};
+  renderMatrix({date:'2099-01-03', columns:['08:00','20:00'], rows:[
+    {court:'A2',cells:[morning,null]},
+    {court:'B1',cells:[null,merged]},
+    {court:'B4',cells:[null,merged]},
+  ], summary:{onSale:true, bookable:2, cells:3}})`);
+  const values = () => table.children.map((r:any) => Array.from(r.children, (c:any) => c.textContent));
+  assert.deepEqual(values(), [
+    ['时间', 'B4', 'A2', '可订'], ['08:00–09:00','·','已订','0'], ['20:00–22:00','¥250','·','1'],
+  ]);
+  const target = table.children[2].children[1];
+  assert.match(target.title, /B4 20:00-22:00/);
+  target.onclick();
+  assert.equal(run('state.selectedCourts[0]'), 'B4');
+  assert.equal(el('from').value, '20:00');
+  assert.equal(el('to').value, '22:00');
+  el('matrix-fold').onclick();
+  assert.deepEqual(values()[0], ['时间','B1','B4','A2','可订']);
+  assert.equal(table.children[2].children.at(-1).textContent, '2');
+  assert.match(table.children[2].children[2].title, /B4 20:00-22:00/);
+});
+
+test('矩阵按区和数字排序，实际整点分段，悬停只高亮对应场地列', () => {
+  const { run, el, table } = matrixPage();
+  run(`const columns = ['17:00','18:00','19:00','20:00','22:00'];
+    const rows = ['A10','V1','B7','A2','B2','A9'].map(court => ({court,
+      cells:columns.map((startTime,i)=>({startTime, endTime:columns[i+1] ?? '23:00', inventory:1, onSale:false,bookable:false}))}));
+    renderMatrix({date: '2099-01-03', rows, columns, summary:{onSale:false,bookable:0,cells:30}})`);
+  el('matrix-fold').onclick();
+  const head = table.children[0];
+  assert.deepEqual(Array.from(head.cells, (c:any) => c.textContent), ['时间','B2','B7','A2','A9','A10','V1','有库存']);
+  assert.equal(run('rows.map(r => r.court).join()'), 'A10,V1,B7,A2,B2,A9');
+  for (const row of table.rows) {
+    assert.deepEqual(Array.from(row.cells, (c:any) => c.dataset.zoneStart === 'true'),
+      [false,false,false,true,false,false,true,false]);
+  }
+  assert.deepEqual(table.rows.slice(1).map((r:any) => r.dataset.timeBreak === 'true'), [false,true,false,true,true]);
+  const cell = table.rows[2].cells[3];
+  cell.onmouseenter({type:'mouseenter', currentTarget:cell});
+  assert.ok(table.rows.every((row:any) => row.cells[3].classList['col-hover'] && !row.cells[2].classList['col-hover']));
+  cell.onmouseleave({type:'mouseleave', currentTarget:cell});
+  assert.ok(table.rows.every((row:any) => !row.cells[3].classList['col-hover']));
+});
+
+test('同一天分批开售时，右侧始终分列展示可订和未开售库存，未知不当零', () => {
+  const {run, table} = matrixPage();
+  run(`const current = {startTime:'10:00',endTime:'11:00',onSale:true,bookable:true,label:'¥125',price:12500};
+    const off = {startTime:'11:00',endTime:'12:00',onSale:false,bookable:false,inventory:1};
+    renderMatrix({date:'2099-01-03',columns:['10:00','11:00','12:00'],rows:[
+      {court:'B4', cells:[current,off,{...current,startTime:'12:00',endTime:'13:00'}]},
+      {court:'B5', cells:[null,{...off,inventory:null},{...off,startTime:'12:00',endTime:'13:00'}]}
+    ],summary:{onSale:true,bookable:2,cells:5}})`);
+  assert.deepEqual(table.rows.map((r:any) => r.cells.at(-1).textContent),
+    ['可订 / 库存', '1 / —', '— / 1+', '1 / 1']);
+});
+
+test('指定组合的任务卡按顺序展示单场连订和双场，只列实际授权的金额', () => {
+  const { run } = page();
+  run(`const special = {
+    id:'priorities', date:'2099-01-03', mode:'release', status:'waiting', confirm:true, fast:true, logs:[],
+    releaseAt:Date.now()+600000,createdAt:Date.now(),maxPrice:50000,maxCardPayment:44000,allowFullPrice:true,cardPay:true,
+    plan:{zoneFirst:true,courtsNeeded:2,courts:['B7','B4','B3','B2'],windows:[['14:00','18:00'],['10:00','12:00']],
+      choices:[
+       {window:['14:00','18:00'],courts:['B7']},{window:['14:00','18:00'],courts:['B4']},
+       {window:['10:00','12:00'],courts:['B4','B3']},{window:['10:00','12:00'],courts:['B4','B2']},
+       {window:['10:00','12:00'],courts:['B3','B2']}
+      ]} }`);
+  const html = run('cardHTML(special)');
+  assert.match(html, /准点狙击/);
+  assert.match(html, /B7 连订 14:00–18:00.*B4 连订 14:00–18:00.*B4\+B3 10:00–12:00.*B4\+B2 10:00–12:00.*B3\+B2 10:00–12:00/);
+  assert.match(html, /4 小时.*¥500.*¥440/);
+  assert.doesNotMatch(html, /¥250|¥220|2 块优先|先 B 区|1 块兜底/);
+  run("special.plan.choices.push({courts:['B2'],window:['10:00','12:00']})");
+  assert.match(run('cardHTML(special)'), /2 小时.*¥250.*¥220/);
+  assert.equal(run("badgeOf({...special,status:'failed',message:'轮询 30 次，没抢到符合条件的场地'}).text"), '没抢到');
+  const booked = run("cardHTML({...special,status:'success',orderId:'example',finishedAt:Date.now(),bookedCourt:'B7',bookedWindow:['14:00','18:00']})");
+  assert.match(booked, /已订 1 块/);
+  assert.match(booked, /B7 场 · 14:00–18:00/);
+  assert.doesNotMatch(booked, /10:00–12:00|已订 2 块/);
+});
+
+test('指定组合只展开前五个，单场兜底顺序可查，备单期间也不会铺满屏幕', () => {
+  const { run } = page();
+  run(`const priority = { id:'priority',date:'2099-01-03', mode:'release',status:'waiting',confirm:true,fast:true,
+    createdAt:Date.now()-180000,releaseAt:Date.now()+30000,maxPrice:50000,maxCardPayment:44000,cardPay:true,
+    plan:{zoneFirst:true,courtsNeeded:2,courts:['B7','B4','B3','B2'],windows:[['14:00','18:00'],['10:00','12:00'],['12:00','14:00']],
+      choices:[{window:['14:00','18:00'],courts:['B7']},{window:['14:00','18:00'],courts:['B4']},
+        {window:['10:00','12:00'],courts:['B4','B3']},{window:['10:00','12:00'],courts:['B4','B2']},
+        {window:['10:00','12:00'],courts:['B3','B2']},{window:['12:00','14:00'],courts:['B4']},
+        {window:['12:00','14:00'],courts:['B2']}]},logs:[]};
+    priority.logs.push({text:'备单：'+priority.plan.choices.map(c=>c.courts.join('/')+'（卡后 ¥440）').join(' › ')})`);
+  const collapsed = run('cardHTML(priority)');
+  assert.match(collapsed, /B3\+B2 10:00–12:00/);
+  assert.match(collapsed, /单场兜底/);
+  assert.match(collapsed, /data-courts="priority"/);
+  assert.doesNotMatch(collapsed, /B2 12:00–14:00/);
+  assert.ok((collapsed.match(/class="cand-chip"/g) || []).length <= 5);
+  run("taskUI('priority').courtsOpen = true");
+  assert.match(run('cardHTML(priority)'), /B4 12:00–14:00.*B2 12:00–14:00/);
+});
