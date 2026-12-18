@@ -31,8 +31,10 @@ export type Plan = {
   courtsNeeded: number;
   /** 周末任务优先 B 区，区内仍按时段再按场地 */
   zoneFirst?: boolean;
-  /** 已明确授权双场优先，所有时段都无法订两块时才允许订一块。 */
+  /** 已明确授权双场优先，凑不齐时允许订一块。 */
   allowSingleFallback?: boolean;
+  /** 首个时段的单场也优先于其他时段的双场。 */
+  preferFirstWindow?: boolean;
   /** 一项代表一张完整订单；提供后禁止按窗口与场地自由组合。 */
   choices?: BookingChoice[];
 };
@@ -120,6 +122,10 @@ export function* courtCandidates(
   const groups = zoneFirst
     ? [names.filter((n) => /^B[2-7]$/.test(n)), names.filter((n) => /^A[2-7]$/.test(n))]
     : [names];
+  if (zoneFirst && plan.allowSingleFallback && names.includes('B1') &&
+      plan.windows.length === 1 && plan.windows[0].join('-') === '20:00-22:00') {
+    groups.push(['B1']);
+  }
   const windows = new Map(plan.windows.map((w) => [w.join('-'), w]));
   for (const group of groups) {
     for (const window of windows.values()) {
@@ -163,7 +169,8 @@ function validSelection(selection: Selection, maxPrice: number, allowFourHours: 
   const names = new Set<string>();
   let total = 0;
   for (const { court, cells } of plans) {
-    if (!/^[AB][2-7]$/.test(court) || names.has(court) || !cells.length || cells.length > duration / 60) return false;
+    const eveningB1 = court === 'B1' && window[0] === '20:00' && window[1] === '22:00';
+    if ((!/^[AB][2-7]$/.test(court) && !eveningB1) || names.has(court) || !cells.length || cells.length > duration / 60) return false;
     names.add(court);
     let price = 0;
     let cursor = window[0];
@@ -224,7 +231,7 @@ export function choiceSelections(
   return results;
 }
 
-/** 每个时段只保留最高顺位的一对。所有双场都优先于单场，双场按 B+B、B+A、A+A 分组。 */
+/** 每个时段只保留最高顺位的一对。默认双场优先，按 B+B、B+A、A+A 分组。 */
 export function flexSelections(
   records: MatrixCourt[],
   plan: Plan,
@@ -244,6 +251,10 @@ export function flexSelections(
     }
     singles.push(option);
     byWindow.get(window.join('-'))!.plans.push(option.plans[0]);
+  }
+  if (plan.preferFirstWindow && plan.windows.length) {
+    const first = byWindow.get(plan.windows[0].join('-'))!;
+    if (first.plans.length) return [selectionFromPlans(first.window, first.plans.slice(0, 2))];
   }
   const groups: Selection[][] = [[], [], []];
   for (const { window, plans } of byWindow.values()) {

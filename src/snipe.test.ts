@@ -460,6 +460,55 @@ test('fireChain：锁失败把这块场挪到末尾先打下一块，下一块�
 const weekendFlex = { ...weekend, courtsNeeded: 2, allowSingleFallback: true };
 const flexLimits = { allowSingleFallback: true, maxPrice: 50000, maxCardPayment: 44000, allowFullPrice: true, refreshAfter: 1 };
 
+test('首选时段先抢两块再抢一块，没场才按原规则选其他时段，备单和开售后重选一致', () => {
+  const plan: Plan = { ...weekendFlex, preferFirstWindow: true,
+    windows: [['10:00', '12:00'], ['14:00', '16:00'], ['12:00', '14:00'], ['16:00', '18:00']] };
+  const records = plan.courts.map(name => court(name, plan.windows.flatMap(([start, end]) => {
+    const available = start === '10:00' ? ['A7', 'A6'] : ['B7', 'B6'];
+    return available.includes(name) ? [row(start, end, { reserveId: name + start })] : [];
+  })));
+  const verify = (start: string, courts: string[]) => {
+    const first = snipeTargets(records, plan, 50000)[0];
+    assert.deepEqual([first.window[0], first.court], [start, courts.join('/')]);
+    const open = structuredClone(records);
+    for (const c of open) for (const r of c.rowList) r.inSell = 'AVALIABLE_FOR_SALE';
+    const choice = select(open, plan, 50000)!;
+    assert.deepEqual([choice.window[0], choice.plans.map(p => p.court)], [start, courts]);
+    assert.equal(choice.totalPrice, courts.length * 25000);
+  };
+  verify('10:00', ['A7', 'A6']);
+  records.find(c => c.name === 'A6')!.rowList[0].inventory = 0;
+  verify('10:00', ['A7']);
+  assert.equal(snipeTargets(records, weekendFlex, 50000)[0].window[0], '14:00');
+  records.find(c => c.name === 'A7')!.rowList[0].inventory = 0;
+  verify('14:00', ['B7', 'B6']);
+});
+
+test('晚场双场优先，B1 排在 A 区后面，最后仅余 B1 时按单场限额成交', async () => {
+  const plan: Plan = { ...weekendFlex, windows: [['20:00', '22:00']], courts: [...weekend.courts, 'B1'] };
+  const records = plan.courts.map(name => court(name, [row('20:00', '22:00', {
+    reserveId: name, inventory: Number(['B7', 'A5', 'B1'].includes(name)),
+  })]));
+  const targets = () => snipeTargets(records, plan, 50000);
+  assert.deepEqual(targets().map(t => t.court), ['B7/A5']);
+  records[0].rowList[0].inventory = 0;
+  assert.deepEqual(targets().map(t => t.court), ['A5/B1']);
+  for (const c of records) c.rowList[0].inSell = 'AVALIABLE_FOR_SALE';
+  assert.deepEqual(select(records, plan, 50000)?.plans.map(p => p.court), ['A5', 'B1']);
+  records.find(c => c.name === 'A5')!.rowList[0].inventory = 0;
+  assert.deepEqual(select(records, plan, 50000)?.plans.map(p => p.court), ['B1']);
+  assert.equal(select(records, { ...plan, courts: weekend.courts }, 50000), null);
+  assert.equal(select(records, { ...plan, allowSingleFallback: false }, 50000), null);
+  const { api, sent } = chainApi(['ok']);
+  const limits = { ...flexLimits, allowFullPrice: false };
+  const only = targets()[0];
+  await fireChain(api, opts([{ ...only, card: null }], limits));
+  await fireChain(api, opts([{ ...only, card: { ...cand('B1').card!, discountedPrice: 22001 } }], limits));
+  assert.equal(sent.length, 0);
+  await fireChain(api, opts([{ ...only, card: cand('B1').card }], limits));
+  assert.deepEqual(sent.map(s => [s.totalAmount, s.payment]), [[25000, 22000]]);
+});
+
 test('灵活双场周日备单按时段只询最高优的一对，四格合并一单并还原两块场地', async () => {
   const quotes: string[][] = [];
   const api = {

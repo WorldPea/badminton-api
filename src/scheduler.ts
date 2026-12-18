@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Replay, type Phase } from './replay.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import type { Api, MatrixCourt, OrderInfo } from './api.ts';
@@ -25,9 +26,9 @@ import {
   type PlacedOrder,
 } from './domain.ts';
 import { LoginExpiredError } from './mtop.ts';
-import { PREFETCH_WINDOW_MS, prefetchBudget, startPrefetch, usableInventory, type PrefetchRead, type Snapshot } from './prefetch.ts';
+import { completeInventory, PREFETCH_WINDOW_MS, prefetchBudget, startPrefetch, usableInventory, type PrefetchRead, type Snapshot } from './prefetch.ts';
 import { isFlexPlan, toMinutes, type Plan, type Selection } from './select.ts';
-import { fireChain, prearm, selectionOf, shotsText, type SnipeCandidate } from './snipe.ts';
+import { fireChain, prearm, selectionOf, shotsText, snipeTargets, type SnipeCandidate } from './snipe.ts';
 import { formatMs, money, notify, sleep, todayInTz, waitUntil } from './util.ts';
 
 /**
@@ -110,6 +111,8 @@ const SNIPE_MIN_LEAD_MS = 2 * 60_000;
 const PREARM_LEAD_MS = 90_000;
 const CALIBRATE_LEAD_MS = 60_000;
 const FINAL_LEAD_MS = 15_000;
+const RECHECK_LEAD_MS = 10_000;
+const RECHECK_CUTOFF_MS = 5_000;
 /** 一次狙击最多发几张建单、补枪到开售后几秒为止 */
 const SNIPE_MAX_SHOTS = 10;
 const SNIPE_WINDOW_MS = 5_000;
@@ -142,7 +145,7 @@ export type SchedulerDeps = {
   replayDir?: string;
   sampleDelays?: [number, number];
   getApi: (observe?: (event: RequestObservation) => void, sample?: boolean, onOrderSent?: (read: PrefetchRead) => void) =>
-    { api: Api; config: AppConfig; accountKey?: () => Promise<string> };
+    { api: Api; config: AppConfig; accountKey?: () => Promise<string>; readInventory?: PrefetchRead };
   recordOrder?: typeof appendOrderLog;
   onEvent?: (text: string) => void;
   notify?: (title: string, text: string) => void;
@@ -430,14 +433,14 @@ export class Scheduler {
   }
 
   private async taskClient(task: Task, phase: Phase, onOrderSent?: (read: PrefetchRead) => void) {
-    const { api, config, accountKey } = this.getApi(this.replays.get(task)?.observer(phase), false, onOrderSent);
+    const { api, config, accountKey, readInventory } = this.getApi(this.replays.get(task)?.observer(phase), false, onOrderSent);
     if (task.accountKey && (await accountKey?.()) !== task.accountKey) {
       throw new OrderRefusedError('登录账号与挂任务时不同，已停止，请核对账号');
     }
     if (task.cardPay && (config.cardPay !== true || !Number.isSafeInteger(task.maxCardPayment) || (task.maxCardPayment ?? 0) <= 0)) {
       throw new OrderRefusedError('储值卡已停用或缺少支付上限，已停止');
     }
-    return { api, config: { ...config, cardPay: task.cardPay === true } };
+    return { api, config: { ...config, cardPay: task.cardPay === true }, readInventory };
   }
 
   private markCreating(task: Task): void {
@@ -623,14 +626,17 @@ export class Scheduler {
   }
 
   /** 准点备单支持单场以及显式授权的同窗双场优先，其他多场任务仍走轮询。 */
-  private canSnipe(task: Task): boolean {
+  private isFastRelease(task: Task): boolean {
     return (
       task.mode !== 'watch' &&
       Boolean(task.fast) &&
       task.confirm &&
-      (task.plan.courtsNeeded === 1 || isFlexPlan(task.plan) || !!task.plan.choices?.length) &&
-      task.releaseAt - Date.now() >= SNIPE_MIN_LEAD_MS
+      (task.plan.courtsNeeded === 1 || isFlexPlan(task.plan) || !!task.plan.choices?.length)
     );
+  }
+
+  private canSnipe(task: Task): boolean {
+    return this.isFastRelease(task) && task.releaseAt - Date.now() >= SNIPE_MIN_LEAD_MS;
   }
 
   /**
@@ -697,7 +703,7 @@ export class Scheduler {
     if (!this.alive(task)) return true;
     let chainDone = false;
     let stopPrefetch: ReturnType<typeof startPrefetch> | undefined;
-    const { api, config } = await this.taskClient(task, 'snipe', choices && task.accountKey ? read => {
+    const { api, config, readInventory } = await this.taskClient(task, 'snipe', task.accountKey ? read => {
       if (chainDone || stopPrefetch || !this.alive(task)) return;
       stopPrefetch = this.prefetchWhileCreating(task, config, read, prepared.budget);
     } : undefined);
@@ -709,7 +715,10 @@ export class Scheduler {
     const rel = (ms: number) => `开售${ms < 0 ? '前' : '后'} ${Math.abs(ms).toFixed(1)}ms`;
     replay?.add('snipe', { kind: 'aim', sendAt, marginMs: margin });
     this.note(task, `第一发定在${rel(sendAt - T)} 发出，预计${rel(margin)} 到达`);
+    const recheck = this.scheduleRecheck(task, config, readInventory, candidates, sendAt);
     if (!(await this.clock.waitUntil(sendAt, () => this.alive(task)))) return true;
+    if (recheck?.conflict) throw recheck.conflict;
+    if (recheck?.candidates) candidates = recheck.candidates;
 
     let chain;
     let snapshot: Snapshot | undefined;
@@ -724,7 +733,7 @@ export class Scheduler {
         allowFullPrice: task.allowFullPrice ?? !task.cardPay,
         allowSingleFallback: flex,
         choices,
-        refreshAfter: flex || choices ? 1 : 2,
+        refreshAfter: flex || choices || candidates.length === 1 ? 1 : 2,
         onCardRejected: () => { prepared.preparedCards = undefined; },
         beforeCreate: (candidate) => {
           this.markCreating(task);
@@ -774,7 +783,7 @@ export class Scheduler {
     }
     task.creatingAt = undefined;
     const rejected = chain.rejected;
-    if (choices && rejected) {
+    if (task.accountKey && rejected) {
       prepared.firstInventory = current => this.inventoryAfterRejection(task, current, rejected,
         config.stadiumId === current.stadiumId && config.propertyValueId === current.propertyValueId ? snapshot : undefined);
       const reason = (chain.shots.length === 1 ? '首发' : `第 ${chain.shots.length} 发`) +
@@ -787,6 +796,47 @@ export class Scheduler {
       this.note(task, `狙击没中（${chain.reason}），转入轮询兜底`);
     }
     return !this.alive(task);
+  }
+
+  /** 复核与准点等待并行。只剔除失效备单，不临时询价，也不把旧报价套给新场次。 */
+  private scheduleRecheck(
+    task: Task, config: AppConfig, read: PrefetchRead | undefined, prepared: SnipeCandidate[], sendAt: number,
+  ) {
+    const { plan, releaseAt } = task;
+    if (!read || !task.accountKey || plan.courtsNeeded !== 1 || plan.zoneFirst || plan.choices || plan.windows.length !== 1) return;
+    const cutoff = releaseAt - RECHECK_CUTOFF_MS;
+    if (sendAt <= cutoff || this.clock.now() >= cutoff) return;
+    const result: { candidates?: SnipeCandidate[]; conflict?: OrderRefusedError } = {};
+    const replay = this.replays.get(task);
+    const stage = (code: string) => replay?.add('recheck', { kind: 'stage', code });
+    setTimeout(async () => {
+      const remaining = cutoff - this.clock.now();
+      if (remaining <= 0 || !this.alive(task)) return;
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort();
+        if (this.alive(task)) stage('库存复核超时，保留原备单');
+      }, Math.ceil(remaining));
+      try {
+        const { stadiumId, propertyValueId } = config;
+        const { records } = await read({ stadiumId, propertyValueId, date: task.date }, controller.signal, replay?.observer('recheck'));
+        if (!this.alive(task) || controller.signal.aborted || this.clock.now() >= cutoff) return;
+        checkExistingOrder(records, plan);
+        if (!completeInventory(records, plan, 'preopen')) return stage('库存复核不完整，保留原备单');
+        const fresh = snipeTargets(records, plan);
+        const valid = prepared.filter(c => fresh.some(f => isDeepStrictEqual(f.cells, c.cells)));
+        if (this.clock.now() >= cutoff) return;
+        result.candidates = valid;
+        stage(valid.length === prepared.length ? '库存复核无变化' : '库存复核剔除失效备单');
+      } catch (error) {
+        if (!this.alive(task) || controller.signal.aborted || this.clock.now() >= cutoff) return;
+        if (error instanceof OrderRefusedError) result.conflict = error;
+        else stage('库存复核失败，保留原备单');
+      } finally {
+        clearTimeout(timer);
+      }
+    }, Math.max(0, Math.ceil(releaseAt - RECHECK_LEAD_MS - this.clock.now())));
+    return result;
   }
 
   private prefetchWhileCreating(task: Task, config: AppConfig, read: PrefetchRead, budget: PrearmData['budget']) {
@@ -834,7 +884,7 @@ export class Scheduler {
     let pacingNoted = false;
     for (;;) {
       try {
-        const canPrefetch = !watch && task.confirm && task.fast && task.accountKey && task.plan.choices?.length;
+        const canPrefetch = this.isFastRelease(task) && !!task.accountKey;
         let sent: number | undefined;
         let stopPrefetch: ReturnType<typeof startPrefetch> | undefined;
         const { api, config } = await this.taskClient(task, watch ? 'watch' : 'poll', canPrefetch ? read => {

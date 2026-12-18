@@ -5,7 +5,7 @@ import { formatMs, money } from './util.ts';
 type Plan = Extract<ReplayEvent, { kind: 'plan' }>;
 type Request = Extract<ReplayEvent, { kind: 'request' | 'sending' }>;
 const phase = {
-  waiting: '等待', preflight: '预检', prearm: '备单', calibration: '校时', snipe: '准点',
+  waiting: '等待', preflight: '预检', prearm: '备单', calibration: '校时', recheck: '开售前复核', snipe: '准点',
   prefetch: '库存预取', poll: '轮询', watch: '捡漏', sample: '补采', finish: '收尾',
 };
 const label = (s: string) => /^[\p{Script=Han}，。 、（）？！0-9]{1,60}$/u.test(s) && !/\d{6}/.test(s) ? s : '待核对';
@@ -163,6 +163,8 @@ export function reviewSummary(events: ReplayEvent[]): string {
     rows[index] = '| ' + [pay ? '储值卡支付' : choice, when, duration, amount, code].join(' | ') + ' |';
   }
   if (!end && !requests.length && !rows.length) return lines.join('\n') + '\n';
+  const recheck = requests.find(r => r.phase === 'recheck' && r.api === 'reserve.matrix.price');
+  if (recheck) lines.push(`- 开售前复核：相对开售 ${local(recheck.sent, recheck, t)} ms 发出，${local(recheck.received, recheck, t)} ms 返回，${responseCode(recheck.code)}`);
   const first = requests.find(e => e.phase === 'snipe' && e.api === 'trade.order.create');
   if (aim && first?.arrived != null) {
     const delta = Math.round(first.arrived - t - aim.marginMs);
@@ -187,7 +189,7 @@ export function reviewSummary(events: ReplayEvent[]): string {
   inventory(plan, requests, lines);
   if (requests.length) {
     lines.push('', '## 请求统计', '', '| 接口 | 回包或异常次数 | 中位耗时 ms | 最长耗时 ms | 非成功码 |', '|---|---|---|---|---|');
-    const group = (r: Request) => prefetch.length && r.api === 'reserve.matrix.price' ? r.api + '（' + phase[r.phase] + '）' : r.api;
+    const group = (r: Request) => (recheck || prefetch.length) && r.api === 'reserve.matrix.price' ? r.api + '（' + phase[r.phase] + '）' : r.api;
     for (const [api, items] of Map.groupBy(requests, group)) {
       const times = items.flatMap(i => i.elapsedMs == null ? [] : [i.elapsedMs]).sort((a, b) => a - b);
       const mid = Math.floor(times.length / 2);

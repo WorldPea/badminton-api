@@ -2,7 +2,7 @@ import { createApi, type Api, type MatrixCourt, type MatrixData } from './api.ts
 import { LoginExpiredError, MtopClient, MtopError, type Credentials } from './mtop.ts';
 import { defaultTransport, fetchTransport, type PrefetchLog, type Transport } from './transport.ts';
 import type { RequestObservation } from './requestObservation.ts';
-import { choiceSelections, tileCourt, type Plan } from './select.ts';
+import { isFlexPlan, select, tileCourt, type Plan } from './select.ts';
 
 export type PrefetchRead = (
   params: Parameters<Api['matrixPrice']>[0], signal: AbortSignal, observe?: (event: RequestObservation) => void,
@@ -10,16 +10,20 @@ export type PrefetchRead = (
 
 export type Snapshot = { sent: number; received: number; records: MatrixCourt[] };
 
-export function orderTransport(credentials: Credentials, onOrderSent: (read: PrefetchRead) => void): Transport {
-  const read: PrefetchRead = (params, signal, observe) => {
+export function inventoryReader(credentials: Credentials, timeoutMs: number): PrefetchRead {
+  return (params, signal, observe) => {
     const prefetchLog: PrefetchLog = {};
     const client = new MtopClient({ ...credentials }, {
-      retryToken: false, timeoutMs: QUERY_TIMEOUT_MS,
+      retryToken: false, timeoutMs,
       observe: observe && (event => observe({ ...event, ...prefetchLog })),
       transport: (url, req) => fetchTransport(url, { ...req, signal, prefetchLog }),
     });
     return createApi(client).matrixPrice(params);
   };
+}
+
+export function orderTransport(credentials: Credentials, onOrderSent: (read: PrefetchRead) => void): Transport {
+  const read = inventoryReader(credentials, QUERY_TIMEOUT_MS);
   return (url, req) => {
     if (req.method === 'POST' && url.includes('/mtop.sports.centre.c.trade.order.create/')) {
       req = { ...req, onSent: () => onOrderSent(read) };
@@ -112,22 +116,29 @@ export function usableInventory(
   if (!(failed.sent <= sent && sent <= received && received <= now && received - sent <= QUERY_TIMEOUT_MS)) return false;
   const age = now - sent;
   if (age > MAX_AGE_MS || (age > BASE_AGE_MS && now - received > MAX_SINCE_RECEIVED_MS)) return false;
-  if (!plan.choices || !Array.isArray(records)) return false;
+  if (!completeInventory(records, plan, 'open')) return false;
+  const next = select(records, plan, maxPrice);
+  return !!next && (next.window.join('-') !== failed.window.join('-') ||
+    next.plans.map(p => p.court).join('/') !== failed.court);
+}
+
+export function completeInventory(records: MatrixCourt[], plan: Plan, phase: 'preopen' | 'open'): boolean {
+  if (!Array.isArray(records) || (!plan.choices && plan.courtsNeeded !== 1 && !isFlexPlan(plan))) return false;
   if (records.some(c => !c?.name || !Array.isArray(c.rowList) || c.rowList.some(r =>
     typeof r?.startTime !== 'string' || typeof r.endTime !== 'string' || !(r.startTime < r.endTime)))) return false;
   const courts = new Map(records.map(c => [c.name, c]));
   if (courts.size !== records.length) return false;
-  for (const choice of plan.choices) {
+  const targets = plan.choices ?? plan.windows.map(window => ({ window, courts: plan.courts }));
+  for (const choice of targets) {
     for (const name of choice.courts) {
       const court = courts.get(name);
       if (!court) return false;
       const rows = court.rowList.filter(r => r.startTime < choice.window[1] && r.endTime > choice.window[0]);
-      const cells = tileCourt(court, choice.window, r => r.inSell === 'AVALIABLE_FOR_SALE' &&
+      const cells = tileCourt(court, choice.window, r =>
+        (r.inSell === 'AVALIABLE_FOR_SALE' || (phase === 'preopen' && r.inSell === 'NO_AVALIABLE_FOR_SALE')) &&
         (r.inventory === 0 || r.inventory === 1) && !!r.commodityId && r.pieceId != null);
       if (!cells || cells.length !== rows.length) return false;
     }
   }
-  const next = choiceSelections(records, plan, maxPrice)[0];
-  return !!next && (next.window.join('-') !== failed.window.join('-') ||
-    next.plans.map(p => p.court).join('/') !== failed.court);
+  return true;
 }

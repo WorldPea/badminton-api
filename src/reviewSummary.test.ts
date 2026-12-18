@@ -135,6 +135,16 @@ test('首发回包以后才观察到库存，报告保留首发决策的观测�
   assert.doesNotMatch(out, /库存预取/);
 });
 
+test('开售前复核记录校时后的发回时刻，单独统计，不算作首发后的预取', () => {
+  const out = reviewSummary([plan, { ...matrix(-9600), phase:'recheck', offsetMs:-12, code:'TIMEOUT', cells:undefined },
+    { kind:'stage', phase:'recheck', at:T-9600, code:'库存复核失败，保留原备单' }, choice, reply, matrix(1100)]);
+  assert.match(out, /开售前复核.*-9647 ms.*-9612 ms.*TIMEOUT/);
+  assert.match(out, /库存复核失败，保留原备单/);
+  assert.match(out, /reserve.matrix.price（开售前复核）.*1.*TIMEOUT/);
+  assert.match(out, /reserve.matrix.price（轮询）.*1/);
+  assert.doesNotMatch(out, /## 库存预取/);
+});
+
 test('库存预取逐轮列出实测时间、失败码和采用情况，与普通轮询分开统计', () => {
   const out = reviewSummary([plan, choice, sending,
     { ...matrix(400), phase:'prefetch', sent:T+100, offsetMs:-44, elapsedMs:299.8 },

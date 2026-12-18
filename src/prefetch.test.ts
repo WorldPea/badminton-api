@@ -146,6 +146,27 @@ test('预取只用发出至今足够新、完整开售且与拒单不冲突的�
   assert.equal(valid(rows), false);
 });
 
+test('单场和优先双场预取必须覆盖全部目标，且按原顺位选出的下一单不能与拒单相同', () => {
+  const single: Plan = { courts: ['B7','B4'], windows: [['14:00','16:00'],['16:00','18:00']], courtsNeeded: 1 };
+  const pair = { ...single, courtsNeeded: 2, zoneFirst: true, allowSingleFallback: true };
+  const valid = (plan: Plan, records: MatrixCourt[], court: string) =>
+    usableInventory({ records, sent: 1000, received: 1200 }, 1300, plan,
+      { court, window: ['14:00','16:00'], sent: 900 }, 50000);
+  const rows = matrix();
+  for (const [task, first] of [[single, 'B7'], [pair, 'B7/B4']] as const) {
+    assert.equal(valid(task, rows, first), false);
+    assert.equal(valid(task, rows, 'A7'), true);
+    assert.equal(valid(task, rows.slice(1), 'A7'), false);
+    const partial = matrix();
+    partial[1].rowList.pop();
+    assert.equal(valid(task, partial, 'A7'), false);
+    const mixed = matrix();
+    mixed[0].rowList[3].inSell = 'NO_AVALIABLE_FOR_SALE';
+    assert.equal(valid(task, mixed, 'A7'), false);
+  }
+  assert.equal(valid({ ...single, courtsNeeded: 2 }, rows, 'A7/A6'), false);
+});
+
 test('动态有效期保留发出后首秒，之后要求收到不超过 600 毫秒，绝不超过 1800 毫秒', () => {
   const valid = (latency: number, age: number) => usableInventory({
     records: matrix(), sent: 1000, received: 1000 + latency,

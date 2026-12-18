@@ -17,7 +17,7 @@ type Data =
   | { kind: 'stage'; code: string }
   | { kind: 'end'; outcome: string; payment?: string; court?: string; window?: string[]; amount?: number };
 
-export type Phase = 'waiting' | 'preflight' | 'prearm' | 'calibration' | 'snipe' | 'prefetch' | 'poll' | 'watch' | 'sample' | 'finish';
+export type Phase = 'waiting' | 'preflight' | 'prearm' | 'calibration' | 'recheck' | 'snipe' | 'prefetch' | 'poll' | 'watch' | 'sample' | 'finish';
 export type ReplayEvent = { at: number; phase: Phase; offsetMs?: number } & Data;
 
 const courtName = (name: string) => /^[ABV]\d{1,2}$/.test(name);

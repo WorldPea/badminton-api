@@ -18,7 +18,7 @@ import {
 import { cardDiscount, currentAccount, fetchMatrix, paymentNote, pickSelection } from './domain.ts';
 import { Scheduler, checkExistingOrder, type Task } from './scheduler.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
-import { orderTransport, type PrefetchRead } from './prefetch.ts';
+import { inventoryReader, orderTransport, type PrefetchRead } from './prefetch.ts';
 import type { BookingChoice, Plan } from './select.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import { availabilityGrid, cellOf, isBookable } from './select.ts';
@@ -90,7 +90,7 @@ function client(observe?: (event: RequestObservation) => void, sample = false, o
     boundAccount = { token: credentials.xCentreToken, key };
     return key;
   };
-  return { api, accountKey };
+  return { api, accountKey, readInventory: onOrderSent ? inventoryReader(credentials, 5000) : undefined };
 }
 
 /**
