@@ -500,6 +500,9 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     if (!Number.isSafeInteger(daysBefore) || daysBefore < 0 || daysBefore > 14 ||
         !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(at)) throw new Error('开售时间无效');
     const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
+    const snipeMarginMs = body.snipeMarginMs;
+    if (snipeMarginMs !== undefined && (typeof snipeMarginMs !== 'number' || !Number.isSafeInteger(snipeMarginMs) ||
+        Math.abs(snipeMarginMs) > 1000)) throw new Error('首发提前量应为 -1000 到 1000 之间的整数毫秒');
 
     const input = {
       date,
@@ -509,6 +512,7 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
       releaseText: `${formatMs(releaseAt, config.release.tzOffset)}（${at.slice(0, 5)}，提前 ${daysBefore} 天）`,
       ...limits,
       fast: body.fast === true,
+      snipeMarginMs: snipeMarginMs as number | undefined,
       timeoutMs: bounded(body.timeoutSeconds, 120, 10, 600) * 1000,
       intervalMs: bounded(body.intervalMs, 300, 300, 5000),
     };

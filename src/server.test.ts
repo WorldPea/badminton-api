@@ -202,6 +202,24 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
       await request('task/cancel', { id: task.id });
     }
   });
+  await ctx.test('工作日任务可单独设首发提前量，非整数或超范围拒绝', async () => {
+    const weekday = { ...base, date: '2099-12-21', window: ['20:00','22:00'], fast: true,
+      cardPay: true, maxCardPayment: 220, allowFullPrice: false };
+    for (const snipeMarginMs of ['-185', -185.5, -1001, 1001, null]) {
+      assert.equal((await request('task', { ...weekday, snipeMarginMs })).status, 400, String(snipeMarginMs));
+    }
+    const res = await request('task', { ...weekday, snipeMarginMs: -185 });
+    assert.equal(res.status, 200, res.data.error);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8'))
+      .find((t: any) => t.id === res.data.task.id);
+    try {
+      assert.equal(saved.snipeMarginMs, -185);
+      assert.equal(res.data.task.snipeMarginMs, -185);
+      assert.ok(saved.logs[0].text.includes('首发提前量 -185ms'));
+    } finally {
+      await request('task/cancel', { id: saved.id });
+    }
+  });
   await ctx.test('全局有卡但单次未授权支付，双击提交也只生成一张待付单', async () => {
     writes.length = 0;
     const results = await Promise.all([request('book', base), request('book', base)]);

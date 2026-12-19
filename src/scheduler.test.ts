@@ -886,6 +886,49 @@ test('捡漏、只探路、普通轮询和固定多场不接入建单预取', as
   }
 });
 
+test('任务上的首发提前量优先于全局配置，未设置时沿用全局', async ctx => {
+  for (const [margin, expected] of [[-185, -202], [undefined, -57]] as const) {
+    await ctx.test(String(margin ?? '全局'), async t => {
+      const releaseAt = Date.now() + 180_000;
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: releaseAt - 180_000 });
+      const advance = async (ms = 0) => {
+        t.mock.timers.tick(ms);
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      const sent: number[] = [];
+      const api = {
+        stadiumDetail: async () => ({}), myInfo: async () => ({}),
+        matrixPrice: async () => ({ records: [{ name:'B3', capacity:6, rowList:[{ ...records[0].rowList[0],
+          startTime:'20:00', endTime:'22:00', reserveId:'B3', price:25000, originPrice:25000, inSell:'NO_AVALIABLE_FOR_SALE' }] }] }),
+        optimumDiscount: async () => ({ originPrice:25000, discountedPrice:22000, discountItems:[{discountType:'CARDS', code:'card'}] }),
+        createOrder: async () => {
+          sent.push(Date.now() - releaseAt);
+          return {order:{orderId:'test',price:25000,status:'UNPAID',companyId:1}};
+        },
+        startCardPay: async () => ({status:'PAID',payment:22000}),
+      } as unknown as Api;
+      const clock = { rtt: 34, now: Date.now, calibrate: async (n: number) => ({offset:0,rtt:34,samples:n}),
+        waitUntil: async (target: number, alive: () => boolean) => {
+          await new Promise(r => setTimeout(r, target - Date.now()));
+          return alive();
+        } };
+      const s = new Scheduler({ tasksPath:tasksFile(), clock, notify:()=>{}, keepWarm:()=>{}, recordOrder:()=>{},
+        getApi: () => ({ api, config:{...config,cardPay:true,snipeMarginMs:-40}, accountKey:async ()=>'same' }) });
+      t.mock.method(s as any, 'sleepUntil', async () => true);
+      const task = s.create(input({ plan:{ courts:['B3'], windows:[['20:00','22:00']], courtsNeeded:1 }, releaseAt,
+        date:'2099-12-23', confirm:true, fast:true, accountKey:'same', cardPay:true, maxPrice:25000, maxCardPayment:22000,
+        allowFullPrice:false, snipeMarginMs:margin }));
+      assert.equal(task.logs[0].text.includes('首发提前量 -185ms'), margin !== undefined);
+      await advance();
+      await advance(180_000 + expected - 1);
+      assert.deepEqual(sent, []);
+      await advance(1);
+      assert.deepEqual(sent, [expected]);
+      assert.ok(task.logs.some(l => l.text.includes(`预计开售前 ${-(margin ?? -40)}.0ms 到达`)));
+    });
+  }
+});
+
 test('开售前库存复核只选原备单，独立读不改变首发时刻', async ctx => {
   for (const [scene, expected] of [
     ['有货', 'B3'], ['无货', 'B6'], ['锁定', 'B6'], ['备选标识变化', 'A4'], ['备选超卡价', 'A4'],

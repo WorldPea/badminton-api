@@ -66,6 +66,8 @@ export type Task = BookingLimits & {
   confirm: boolean;
   /** true = 极速模式：跳过 3 项前置校验直接建单，并在开售前后 5 秒以 150ms 高频轮询 */
   fast?: boolean;
+  /** 本任务首发的目标到网关时刻（相对开售毫秒，负数为提前）；缺省用 config.snipeMarginMs */
+  snipeMarginMs?: number;
   maxPrice: number;
   timeoutMs: number;
   deadlineAt?: number;
@@ -134,6 +136,7 @@ export type TaskInput = BookingLimits & {
   releaseText: string;
   confirm: boolean;
   fast?: boolean;
+  snipeMarginMs?: number;
   maxPrice: number;
   timeoutMs?: number;
   intervalMs?: number;
@@ -241,7 +244,7 @@ export class Scheduler {
         task.mode === 'watch'
           ? `捡漏${task.confirm ? '（命中自动建单）' : '（只探路不下单）'}`
           : task.confirm ? '到点自动建单' : '只探路不下单'
-      }${task.fast ? '（极速模式）' : ''}`,
+      }${task.fast ? '（极速模式）' : ''}${task.snipeMarginMs === undefined ? '' : `，首发提前量 ${task.snipeMarginMs}ms`}`,
     );
     for (const warning of input.warnings ?? []) this.note(task, `⚠ ${warning}`);
     this.tasks.set(task.id, task);
@@ -323,6 +326,7 @@ export class Scheduler {
       allowFullPrice: input.cardPay ? input.allowFullPrice === true : true,
       // 极速模式对捡漏不可用
       fast: watch ? false : Boolean(input.fast),
+      snipeMarginMs: watch ? undefined : input.snipeMarginMs,
       maxPrice: input.maxPrice,
       timeoutMs: input.timeoutMs ?? 120_000,
       deadlineAt: watch ? input.until : Math.max(input.releaseAt, createdAt) + (input.timeoutMs ?? 120_000),
@@ -708,7 +712,7 @@ export class Scheduler {
       stopPrefetch = this.prefetchWhileCreating(task, config, read, prepared.budget);
     } : undefined);
     if (!this.alive(task)) return true;
-    const margin = config.snipeMarginMs ?? Math.max(5, Math.ceil(this.clock.rtt));
+    const margin = task.snipeMarginMs ?? config.snipeMarginMs ?? Math.max(5, Math.ceil(this.clock.rtt));
     const sendAt = T + margin - this.clock.rtt / 2;
     task.status = 'running';
     task.startedAt = Date.now();

@@ -775,6 +775,8 @@ async function addTask(watch) {
     payload.daysBefore = Number($('task-days').value);
     payload.at = `${$('task-at').value}:00`;
     payload.fast = $('task-fast').checked;
+    const margin = $('task-margin').value.trim();
+    if (margin !== '') payload.snipeMarginMs = Number(margin);
   }
   if (!confirmBooking(payload, watch ? '捡漏自动建单' : '定时自动建单')) return;
   button.disabled = true;
@@ -783,6 +785,7 @@ async function addTask(watch) {
     const action = !data.task.confirm ? '只探路' : data.task.cardPay ? '已授权自动扣卡' : '建单后需手动付款';
     toast(`${watch ? '捡漏' : '定时'}任务已挂上，${action}`);
     $(watch ? 'watch-confirm' : 'task-confirm').checked = false;
+    if (!watch) $('task-margin').value = '';
     syncPayment();
     await loadTasks();
   } catch (error) {
