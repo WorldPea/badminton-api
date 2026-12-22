@@ -4,6 +4,8 @@
 
 | 修改范围 | 先运行 |
 |---|---|
+| 通用工具循环与订场适配 | `node --test src/core.test.ts src/agent.test.ts` |
+| 模块开关、笔记和通用聊天页 | `node --test src/modules.test.ts src/knowledge.test.ts src/assistantWeb.test.ts` |
 | 工具定义、权限、模型协议 | `node --test src/agent.test.ts` |
 | 助手、网页、HTTP 联动 | `node --test src/agent.test.ts src/web.test.ts src/server.test.ts` |
 | 选场和时间 | `node --test src/select.test.ts src/util.test.ts` |
@@ -12,6 +14,8 @@
 | 全量回归 | `npm test` |
 
 ## 调试工具循环
+
+[模块隔离测试](../src/modules.test.ts) 在临时目录里只复制通用服务、核心和笔记模块，使用模拟模型与虚构笔记，验证没有订场代码时也能独立查询。另一个临时目录同时启用两种业务，检查默认入口和工具隔离。不要为了测试切换正在执行任务的本机配置。
 
 [agent.test.ts](../src/agent.test.ts) 用 `fixture()` 注入固定时间、模拟模型和虚构场次。可以从「同一条件够两块生成订场草稿，不足生成捡漏草稿」这个用例开始，分别查看首轮工具清单、第二轮的 `tool_call_id` 和最终返回对象。
 

@@ -108,6 +108,15 @@ code { font-family: var(--font-num); }
 }
 .title { min-width: 0; }
 .status { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#module-nav:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; }
+#module-nav a {
+  color: var(--text);
+  text-decoration: none;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-s);
+  padding: 5px 12px;
+}
+#module-nav a:hover { border-color: var(--text); }
 .badge {
   font-family: var(--font-num);
   font-size: 12px;

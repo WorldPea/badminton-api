@@ -22,6 +22,6 @@
 | 送回模型的工具摘要 | `totalYuan`、`cardYuan` | 元，按需提供 |
 | 捡漏间隔 | `intervalSeconds` → `intervalMs` | 模型输入秒，草稿与任务使用毫秒 |
 
-模型输入由 [makeDraft()](../src/agent/draft.ts) 校验，库存汇总由 [工具循环](../src/agent/loop.ts) 转换，提交金额由 [bookingOptions()](../src/server.ts) 再次校验并换算成分。比如原价上限 500 元对应任务中的 50000 分。卡价试算不包含扣卡授权。
+模型输入由 [makeDraft()](../src/agent/draft.ts) 校验，库存汇总由 [订场助手](../src/agent/loop.ts) 转换，提交金额由 [bookingOptions()](../src/modules/badminton.ts) 再次校验并换算成分。比如原价上限 500 元对应任务中的 50000 分。卡价试算不包含扣卡授权。
 
 涉及时间的计算见 [shared/time.ts](../src/shared/time.ts)，涉及金额授权的检查见 [交易保护](transaction.md)。

@@ -2,7 +2,7 @@
 
 ## 谁可以提交
 
-助手只能准备方案。[页面 run()](../public/agent.js) 从当前卡片读取授权，经 [confirmBooking()](../public/app.js) 校验后提交。服务端在 [bookingOptions()](../src/server.ts) 复核账号、金额和扣卡条件。
+助手只能准备方案。[页面 run()](../public/agent.js) 从当前卡片读取授权，经 [confirmBooking()](../public/app.js) 校验后提交。服务端在 [bookingOptions()](../src/modules/badminton.ts) 复核账号、金额和扣卡条件。
 
 | 用户选择 | 执行边界 |
 |---|---|

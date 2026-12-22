@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <title>对话助手</title>
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem('theme') || 'night';
+    </script>
+    <link rel="stylesheet" href="/assistant.css" />
+  </head>
+  <body>
+    <header>
+      <h1 id="assistant-title">对话助手</h1>
+      <nav id="module-nav" aria-label="其他助手" hidden></nav>
+      <button type="button" id="assistant-clear" hidden>清空对话</button>
+    </header>
+
+    <main>
+      <section id="assistant-start">
+        <svg width="44" height="44" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 24V7a4 4 0 0 1 4-4h17v19H9a3 3 0 0 0 0 6h17M24 22v6M11 3v19M16 9h5M16 14h3"/>
+        </svg>
+        <h2 id="assistant-heading" role="status">正在加载助手…</h2>
+        <div id="knowledge-guide" hidden>
+          <p>把 <code>.md</code> 笔记直接放进项目根目录的 <code>notes.local/</code> 文件夹，再输入关键词查找。</p>
+          <button type="button" id="assistant-example">查找与项目复盘有关的笔记</button>
+        </div>
+      </section>
+      <div id="assistant-log" role="log" aria-label="对话记录"></div>
+    </main>
+
+    <form id="assistant-form" autocomplete="off" hidden>
+      <div id="assistant-status" role="status"></div>
+      <div class="editor">
+        <textarea id="assistant-input" disabled maxlength="800" rows="2" aria-label="消息" placeholder="输入问题…" enterkeyhint="send"></textarea>
+        <button type="submit" id="assistant-send">发送</button>
+      </div>
+      <div class="hint">每次只发送当前问题，不附带历史对话。<span>Shift + Enter 换行</span></div>
+    </form>
+    <script src="/assistant.js"></script>
+  </body>
+</html>

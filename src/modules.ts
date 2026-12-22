@@ -1,0 +1,54 @@
+import fs from 'node:fs';
+
+type Json = Record<string, unknown>;
+export type Route = (body: Json, url: URL) => Promise<unknown>;
+
+/** 只将 id、name 和可选的专用页面路径公开给浏览器。 */
+export type BusinessModule = {
+  id: string;
+  name: string;
+  page?: string;
+  /** 专用页面允许对浏览器公开的资源路径，省略时使用通用聊天页。 */
+  assets?: readonly string[];
+  reply: (messages: unknown) => Promise<unknown>;
+  routes?: Record<string, Route>;
+  errorStatus?: (error: Error) => number;
+};
+
+// 配置只能选择已注册的模块。禁用的模块不执行 import，也不创建后台任务。
+const factories: Record<string, () => Promise<BusinessModule>> = {
+  badminton: async () => (await import('./modules/badminton.ts')).createBadmintonModule(),
+  knowledge: async () => (await import('./modules/knowledge.ts')).createKnowledgeModule(),
+};
+
+export function enabledModules(file = new URL('../modules.local.json', import.meta.url)): string[] {
+  if (!fs.existsSync(file)) return ['badminton'];
+  let flags: unknown;
+  try {
+    flags = JSON.parse(fs.readFileSync(file, 'utf8'))?.modules;
+  } catch {
+    throw new Error('无法读取 modules.local.json，请检查文件权限和 JSON 格式。');
+  }
+  if (!flags || typeof flags !== 'object' || Array.isArray(flags)) throw new Error('modules 必须是模块开关对象。');
+  const enabled: string[] = [];
+  for (const [id, on] of Object.entries(flags)) {
+    if (!Object.hasOwn(factories, id) || typeof on !== 'boolean') throw new Error('模块名或开关无效。');
+    if (on) enabled.push(id);
+  }
+  if (!enabled.length) throw new Error('请至少启用一个业务模块。');
+  return enabled;
+}
+
+export async function loadModules(): Promise<Map<string, BusinessModule>> {
+  const ids = enabledModules();
+  if (!ids.includes('badminton') && fs.existsSync(new URL('../data/tasks.json', import.meta.url))) {
+    console.warn('订场模块已停用，本进程不会恢复或执行原有预约任务。请核对停用前的任务安排。');
+  }
+  const modules = new Map<string, BusinessModule>();
+  for (const id of ids) {
+    const mod = await factories[id]();
+    if (mod.id !== id) throw new Error('模块标识与注册信息不符。');
+    modules.set(id, mod);
+  }
+  return modules;
+}

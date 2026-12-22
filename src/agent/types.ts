@@ -1,12 +1,13 @@
 import type { MatrixCourt } from '../api.ts';
 import type { AppConfig } from '../config.ts';
+import type * as Core from '../core/types.ts';
 import type { Cell } from '../select.ts';
 
-export type JsonObject = Record<string, unknown>;
+export type AgentSettings = Core.AgentSettings;
+export type JsonObject = Core.JsonObject;
 
 /** HTTP 入口仅投影这三个配置项。maxPrice 保留系统配置中的分值。 */
 export type AgentConfig = Pick<AppConfig, 'stadiumId' | 'release' | 'maxPrice'>;
-export type AgentSettings = { url: URL; model: string; apiKey: string };
 
 /** 工具循环只接收两个读操作。quote 返回整单折后价（分），无合格报价时返回 null。 */
 export type AgentReads = {
@@ -22,31 +23,9 @@ export type ToolName =
   | 'getStadiumInfo' | 'getBookingRules' | 'checkLoginStatus' | 'listTasks'
   | 'listOrders' | 'prepareCancelTask' | 'prepareRefund';
 
-export type FunctionTool = {
-  type: 'function';
-  function: {
-    name: ToolName;
-    description: string;
-    parameters: { type: 'object'; properties: JsonObject; required: string[]; additionalProperties: false };
-  };
-};
-
-/** 只保留下一轮必须回传的工具调用信息，模型正文不会进入对话历史。 */
-export type ToolCall = {
-  id: string;
-  name: ToolName;
-  args: JsonObject;
-  message: {
-    role: 'assistant';
-    content: null;
-    tool_calls: [{ id: string; type: 'function'; function: { name: ToolName; arguments: string } }];
-  };
-};
-
-export type AgentMessage =
-  | { role: 'system' | 'user' | 'assistant'; content: string }
-  | ToolCall['message']
-  | { role: 'tool'; tool_call_id: string; content: string };
+export type FunctionTool = Core.FunctionTool<ToolName>;
+export type ToolCall = Core.ToolCall<ToolName>;
+export type AgentMessage = Core.AgentMessage<ToolName>;
 
 export type BookingAction = 'preview' | 'book' | 'release' | 'watch';
 export type ViewAction = 'tasks' | 'orders' | 'stadium' | 'login' | 'rules' | 'cancelTaskPreview' | 'refundPreview';

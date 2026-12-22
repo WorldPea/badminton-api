@@ -170,6 +170,32 @@ test('三轮查场、试算卡价、展示结果只用一次库存，不包含�
   assert.doesNotMatch(JSON.stringify(requests.map(r=>r.body)), /private-|reserveId|cardId|payment/);
 });
 
+test('新的订场请求可复用调用 ID，重新读取库存并使用新的选场条件', async () => {
+  const second = { ...plan, courts: ['B4'], courtsNeeded: 1 };
+  const f = fixture([tool('queryAvailableCourts', plan), tool('previewBooking'), tool('previewBooking', second)]);
+  await f.run();
+  const reply = await f.run();
+  assert.ok('params' in reply && 'inventory' in reply && reply.inventory);
+  assert.deepEqual(reply.params, second);
+  assert.deepEqual(reply.inventory.selected, ['B4']);
+  assert.equal(f.metrics.matrix, 2);
+  assert.equal(f.requests[2].body.tools.length, 14);
+  assert.deepEqual(f.requests[2].body.messages.slice(1), messages);
+});
+
+test('保留订场助手的配置、模型故障和敏感消息提示', async () => {
+  const unavailable = { message: '订场助手暂时不可用，请稍后再试或使用主页面订场。' };
+  assert.throws(() => agentSettings({}), unavailable);
+  const f = fixture([new Response('private-key', { status: 401 })]);
+  for (const content of ['xCentreToken test', '138 0000 0000']) {
+    await assert.rejects(f.run([{ role: 'user', content }]), {
+      message: '请移除手机号、订单号或密钥后再发。预留手机号使用主页面填写的号码。',
+    });
+  }
+  assert.equal(f.requests.length, 0);
+  await assert.rejects(f.run(), unavailable);
+});
+
 test('拒绝危险工具、授权参数、非法协议、并行决策和伪造的文字结果', async () => {
   for(const call of [
     tool('createOrder',plan),tool('payByCard'),tool('cancel'),tool('startRefund'),tool('constructor'),

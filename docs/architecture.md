@@ -4,13 +4,19 @@
 
 ```mermaid
 flowchart TD
-    Web["网页 · app.js / tasks.js / agent.js"] --> HTTP["HTTP 入口 · server.ts"]
-    HTTP -->|对话消息| Agent["Agent · agent/index.ts"]
-    Agent <-->|仅工具协议| Model["模型服务"]
+    Web["订场页面或通用聊天页"] --> HTTP["HTTP 入口 · server.ts"]
+    HTTP --> Registry["已启用的业务 · modules.ts"]
+    Registry -->|badminton| Booking["订场模块"]
+    Registry -->|knowledge| Notes["笔记模块"]
+    Booking -->|对话消息| Agent["订场工具 · agent/index.ts"]
+    Agent --> Core["通用模型通信与工具循环 · core"]
+    Notes --> Core
+    Core <-->|工具协议| Model["模型服务"]
+    Notes -->|本地只读| Files["notes.local/"]
     Agent -->|注入的 matrix 和 quote| Reads["库存与报价 · domain.ts"]
     Agent -->|追问、视图或草稿| Web
     Agent --> Select["纯选场算法 · select.ts"]
-    HTTP -->|用户提交订场或任务| Scheduler["调度器 · scheduler.ts"]
+    Booking -->|用户提交订场或任务| Scheduler["调度器 · scheduler.ts"]
     Scheduler --> Normal["即时与轮询 · domain.ts"]
     Scheduler --> Fast["准点备单与建单 · snipe.ts"]
     CLI["命令行 · cli.ts"] --> Normal
@@ -23,7 +29,7 @@ flowchart TD
     Scheduler -.-> Replay["复盘 · replay.ts / reviewSummary.ts"]
 ```
 
-图中 Agent 返回网页的结果经同一个 HTTP 请求传递。点击确认卡才会产生另一个请求。网页原有表单也可以直接提交，调度器运行时不依赖模型。
+服务启动时只加载配置中启用的业务。一次对话请求只使用一个模块的工具和上下文。订场确认卡由用户提交后才会产生独立交易请求，调度器运行时不依赖模型。模块配置和接入步骤见 [模块开发](modules.md)。
 
 ## 从哪里开始读
 
@@ -37,7 +43,7 @@ flowchart TD
 
 ## 运行边界
 
-- [服务入口](../src/server.ts) 创建调度器并监听端口。导入该文件会加载本地任务。调试对话时直接导入 [Agent 入口](../src/agent/index.ts)，注入模拟模型和场馆读取函数。
+- [服务入口](../src/server.ts) 加载启用的模块并监听端口。启用 [订场模块](../src/modules/badminton.ts) 时会创建调度器并恢复本地任务。调试订场对话时直接导入 [Agent 入口](../src/agent/index.ts)，注入模拟模型和场馆读取函数。
 - [CLI](../src/cli.ts) 独立运行，和网页共用部分预约逻辑。服务进程内的重复建单保护不能协调独立 CLI 和小程序的操作。
-- [配置模块](../src/config.ts) 负责本地业务配置、场馆凭据和订单记录。[模型客户端](../src/agent/client.ts) 单独读取根目录的 `agent.local.json`。模型密钥不通过网页配置。
+- [订场配置](../src/config.ts) 负责场馆配置、凭据和订单记录。[通用核心](../src/core/index.ts) 单独读取根目录的 `agent.local.json`。模型密钥不通过网页配置。
 - [日期计算](../src/shared/time.ts) 只处理时间与日期。[通用工具](../src/util.ts) 保留旧的时间函数导出，并提供终端输出、通知等能力。

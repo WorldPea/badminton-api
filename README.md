@@ -126,6 +126,25 @@ npm run serve          # 默认 http://127.0.0.1:8790
 
 要挂定时抢场 / 捡漏过夜，别用终端前台或 `nohup` 起，改用下面的 launchd 托管。
 
+### 选择业务模块
+
+不创建 `modules.local.json` 时，服务保持原有订场首页和任务恢复逻辑。只想使用独立笔记助手时，在项目根目录创建如下文件，重启本地服务后生效。
+
+```json
+{
+  "modules": {
+    "badminton": false,
+    "knowledge": true
+  }
+}
+```
+
+启用开关文件后，只有明确设为 `true` 的模块会加载。把两项都设为 `true` 可以同时使用两种业务。模块名错误、开关不是布尔值或没有启用任何模块时，服务会报错退出。
+
+**停用订场前请先核对等待中和执行中的任务。** 停用后这个服务进程不再执行或恢复预约任务，已有记录会保留。此开关只影响本地网页服务，独立启动的命令行、登录态探测和库存监控进程不受影响。
+
+笔记助手共用下文的服务端模型配置。把用于检索的 Markdown 文件放进项目根目录的 `notes.local/`，例如创建 `学习.md`，写入「周三复习向量检索」，然后在笔记助手里输入「查找向量检索」。模型提取查询词，笔记在本机读取，匹配内容仅返回浏览器。输入的消息会发送给模型，请勿粘贴敏感内容。
+
 ### 订场助手
 
 网页右上角的「订场助手」支持多轮对话、余场与卡价试算、立即订场、定时抢场和捡漏。还可以查场馆、预约规则、登录态、任务、近期订单和可退金额。「查看当前任务」快捷按钮直接读本地记录，不需要模型。
@@ -153,8 +172,8 @@ npm run serve          # 默认 http://127.0.0.1:8790
 
 #### Function Calling 调用路径
 
-1. `public/agent.js` 把消息发到 `POST /api/agent`。服务端从 `src/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
-2. `loop.ts` 在一次请求内最多调用模型三轮，每轮选一个工具。`tools.ts` 定义工具与页面动作，`policy.ts` 根据查询结果限定下一轮可选工具。模型正文不会直接显示在页面。
+1. `public/agent.js` 把消息发到 `POST /api/agent`。订场模块从 `src/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
+2. `src/core/` 提供模型通信和限次循环。订场业务在一次请求内最多调用模型三轮，每轮选一个工具。`src/agent/tools.ts` 定义工具与页面动作，`src/agent/policy.ts` 根据查询结果限定下一轮可选工具。模型正文不会直接显示在页面。
 3. `draft.ts` 校验选场条件。`inventory.ts` 检查场次完整性并调用原选场算法。一次请求内复用首次查询的条件和快照，收到下一条用户消息时重新解析。
 4. 页面展示追问、查询结果或确认卡。用户提交后才进入独立的建单或挂任务接口。即时订场会复查库存，已经挂好的任务由调度器独立执行。
 
@@ -376,10 +395,11 @@ node src/preopen.ts 2026-12-26 2026-12-27
 | 需要了解的内容 | 代码入口 | 阅读指南 |
 |---|---|---|
 | 网页、命令行和服务端的调用关系 | `public/`、`src/server.ts`、`src/cli.ts` | [项目架构](docs/architecture.md) |
+| 通用工具循环、模块注册、增加新业务 | `src/core/`、`src/modules.ts`、`src/modules/` | [模块开发](docs/modules.md) |
 | 工具定义、模型通信和草稿校验 | `src/agent/index.ts`、`public/agent.js` | [订场助手](docs/agent.md) |
 | 库存、连续时段和选场顺序 | `src/select.ts`、`src/domain.ts` | [选场和金额单位](docs/booking.md) |
 | 定时、捡漏、预取和复盘 | `src/scheduler.ts`、`src/snipe.ts`、`src/replay.ts` | [任务调度](docs/scheduler.md) |
 | 建单、扣款和结果未知时的处理 | `src/domain.ts`、`src/api.ts` | [交易保护](docs/transaction.md) |
 | 离线测试和重构验证 | `src/*.test.ts` | [测试指南](docs/testing.md) |
 
-以上链接指向源码仓库。运行数据在 `data/`，模型配置在 `agent.local.json`，两者均不纳入 Git。
+以上链接指向源码仓库。`data/`、`notes.local/`、`agent.local.json` 和 `modules.local.json` 均不纳入 Git。

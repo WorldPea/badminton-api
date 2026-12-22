@@ -1,3 +1,4 @@
+import { AgentLoopError, history as coreHistory } from '../core/loop.ts';
 import { addDays, formatMs } from '../shared/time.ts';
 import type { AgentConfig } from './types.ts';
 
@@ -14,18 +15,29 @@ export const questions = {
   unsupported: '我能试算、订场、挂定时或捡漏任务，也能查当前任务。每次处理一个时段，多时段和修改已有任务请用主页面。',
 };
 
-/** 只把校验过的角色和正文传给模型，工具结果由本次服务端循环生成。 */
+const errors = {
+  sensitive: '请移除手机号、订单号或密钥后再发。预留手机号使用主页面填写的号码。',
+  timeout: '查询超时，未提交任何操作。',
+  limit: '本轮查询未完成，请简化条件再试。未提交任何操作。',
+};
+
+export function bookingError(error: unknown): never {
+  if (error instanceof AgentLoopError) throw new Error(errors[error.code]);
+  throw error;
+}
+
+export function checkCredentials(raw: unknown) {
+  if (Array.isArray(raw) && raw.some(m => typeof m?.content === 'string' && /xCentreToken/i.test(m.content)))
+    throw new Error(errors.sensitive);
+}
+
 export function history(raw: unknown) {
-  if (!Array.isArray(raw) || !raw.length || raw.length > 11 || raw.length % 2 !== 1) throw new Error('对话格式有误，请新建对话。');
-  return raw.map((message, i) => {
-    const { role, content } = message ?? {};
-    if (role !== (i % 2 ? 'assistant' : 'user') || typeof content !== 'string' || !content.trim() || content.length > 800)
-      throw new Error('请检查对话格式，每条消息最多 800 字。');
-    if (/1[3-9]\d{9}|\d{15,}/.test(content.replace(/[\s-]/g, '')) ||
-        /sk-[\w-]{8,}|xCentreToken|api[ _-]?key|cookie|bearer|token\s*[=:]|SCT[\da-z]{10,}/i.test(content))
-      throw new Error('请移除手机号、订单号或密钥后再发。预留手机号使用主页面填写的号码。');
-    return { role, content };
-  });
+  checkCredentials(raw);
+  try {
+    return coreHistory(raw);
+  } catch (error) {
+    bookingError(error);
+  }
 }
 
 export function instructions(config: AgentConfig, now: number) {

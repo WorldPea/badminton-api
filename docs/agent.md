@@ -1,5 +1,7 @@
 # 订场助手开发指南
 
+通用核心通过 [runAgent()](../src/core/loop.ts) 执行工具循环。下文以订场为例，说明业务如何向核心提供规则、工具和处理函数。独立启停业务和接入其他助手见 [模块开发](modules.md)。
+
 ## 从一个需求看两轮调用
 
 假设用户说「周六 14–16 点，按 B7、B6、B4 要两块，总价最多 500 元，够就订，不够就捡漏」。下面用已开售、仅 B7 全程可用的模拟库存说明一次请求。
@@ -8,19 +10,24 @@
 sequenceDiagram
     participant Page as 客户页面
     participant Server as server.ts
-    participant Loop as agentReply
+    participant Adapter as 订场适配
+    participant Loop as 通用工具循环
     participant LLM as 模型
     participant Reads as 本地只读函数
     Page->>Server: POST /api/agent
-    Server->>Loop: 消息、必要配置、reads
+    Server->>Adapter: 消息、必要配置、reads
+    Adapter->>Loop: 本次请求的规则和工具
     Loop->>LLM: 首轮工具定义与对话
     LLM-->>Loop: queryAvailableCourts(选场条件)
-    Loop->>Reads: matrix(date)
-    Reads-->>Loop: 场次矩阵
-    Loop->>Loop: 校验时段，固定选场条件，生成库存摘要
+    Loop->>Adapter: 通过本轮白名单校验的工具调用
+    Adapter->>Reads: matrix(date)
+    Reads-->>Adapter: 场次矩阵
+    Adapter-->>Loop: feedback 仅含库存摘要
     Loop->>LLM: 工具调用、结果摘要和收窄后的工具清单
     LLM-->>Loop: prepareWatchTask({})
-    Loop-->>Server: watch 草稿和库存信息
+    Loop->>Adapter: 执行已校验的工具
+    Adapter-->>Loop: reply 包含 watch 草稿和库存信息
+    Loop-->>Server: 结束请求，返回草稿
     Server-->>Page: 展示待确认卡，未挂任务
 ```
 
@@ -37,9 +44,10 @@ sequenceDiagram
 | 模块 | 主要职责 |
 |---|---|
 | [index.ts](../src/agent/index.ts) | 对外提供 `agentReply`、配置读取和草稿校验。原来的 [src/agent.ts](../src/agent.ts) 保留兼容导出。 |
-| [loop.ts](../src/agent/loop.ts) | 组织最多三轮调用，检查重复 ID，维护本次请求内的 `fixed` 和 `snapshot`，生成回传摘要。 |
-| [prompt.ts](../src/agent/prompt.ts) | 校验对话历史，生成场馆当地日历与规则，维护追问文本。 |
-| [client.ts](../src/agent/client.ts) | 读取模型配置，发送工具定义，接收并校验单个 `tool_call` 的名称、参数格式和字段名。 |
+| [core/loop.ts](../src/core/loop.ts) | 校验对话历史、组织最多三轮调用、检查重复 ID，区分本地回复与回传给模型的结果。 |
+| [core/client.ts](../src/core/client.ts) | 读取模型配置，发送工具定义，接收并校验单个 `tool_call` 的名称、参数格式和字段名。 |
+| [agent/loop.ts](../src/agent/loop.ts) | 维护本次请求内的 `fixed` 和 `snapshot`，按订场条件决定工具集合，生成库存摘要或确认卡。 |
+| [agent/prompt.ts](../src/agent/prompt.ts) | 补充场馆凭据检查，生成场馆当地日历与规则，维护追问文本。 |
 | [tools.ts](../src/agent/tools.ts) | 在 `definitions` 注册参数、工具类别和页面动作。`availableTools()` 只向模型输出协议要求的字段。 |
 | [policy.ts](../src/agent/policy.ts) | 用 `canUseTool()` 判断本轮允许的工具。 |
 | [draft.ts](../src/agent/draft.ts) | 检查日期、场地、数量、时段和上限，补全开抢或截止时间。 |
