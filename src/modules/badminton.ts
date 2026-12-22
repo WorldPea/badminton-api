@@ -5,8 +5,8 @@ import type { BusinessModule, Route } from '../modules.ts';
 import { createApi, type MatrixCourt } from '../api.ts';
 import { agentReply, loadAgentSettings, type AgentReads } from '../agent/index.ts';
 import { loadPreferences } from '../agent/preferences.ts';
-import { sessionReply, type BookingSession } from '../agent/session.ts';
-import { SessionStore } from '../core/session.ts';
+import { editMaxPrice, sessionReply, type BookingSession } from '../agent/session.ts';
+import { SessionStore, sessionId } from '../core/session.ts';
 import {
   loadConfig,
   loadCredentials,
@@ -288,6 +288,13 @@ export function createBadmintonModule(): BusinessModule {
   });
 
   const routes: Record<string, Route> = {
+    // 只更新待确认草稿的原价上限，不建单、不改任务，也不接收授权。
+    'POST /api/agent/max-price': async ({ session, maxPrice }) => {
+      const id = sessionId(session as string);
+      if (!id) throw new Error('会话标识无效，请新建对话。');
+      return sessions.run(id, async previous => ({ value: editMaxPrice(previous, maxPrice, loadConfig()), result: { maxPrice } }));
+    },
+
     'GET /api/state': async () => {
       const config = loadConfig();
       const credentials = loadCredentials();

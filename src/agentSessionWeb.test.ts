@@ -21,6 +21,7 @@ async function open(secure = true) {
   const paths: string[] = [];
   const requests: { path: string; headers: Record<string, string>; body: any }[] = [];
   const replies: any[] = [];
+  const caps: any[] = [];
   let ids = 0;
   const ctx = vm.createContext({
     ...(secure ? { crypto: { randomUUID: () => `00000000-0000-4000-8000-00000000000${++ids}` } } : {}),
@@ -31,6 +32,10 @@ async function open(secure = true) {
       paths.push(path);
       if (path === '/api/tasks') return { ok: true, json: async () => ({ tasks: [] }) };
       const body = JSON.parse(options.body!);
+      if (path === '/api/agent/max-price') {
+        caps.push(body);
+        return { ok: true, json: async () => ({ maxPrice: body.maxPrice }) };
+      }
       requests.push({ path, headers: { ...options.headers }, body });
       const reply = path === '/api/task' ? { task: { id: 'task1', ...body, maxPrice: 40000 } } : replies.shift();
       return reply.error ? { ok: false, status: 400, json: async () => reply } : { ok: true, json: async () => reply };
@@ -65,7 +70,7 @@ async function open(secure = true) {
   };
   const granted = () => ['agent-auto', 'agent-fast', 'agent-pay'].filter(id => el(id).checked);
   const session = () => requests.at(-1)!.headers['X-Agent-Session'];
-  return { el, log, paths, requests, replies, send, grant, granted, session, submit: () => el('agent-run').onclick() };
+  return { el, log, paths, requests, replies, caps, send, grant, granted, session, submit: () => el('agent-run').onclick() };
 }
 
 const release = {
@@ -215,6 +220,22 @@ test('普通问答不进入后续请求，“只改间隔”仍接着原方案�
   assert.doesNotMatch(JSON.stringify(body), /已下单|987654321|你能做什么/);
   await page.submit();
   assert.equal(page.requests.at(-1)!.body.intervalMs, 20_000);
+});
+
+test('手改上限先写回会话，只带会话标识和金额，不带授权', async () => {
+  const page = await open();
+  await page.send('定时抢场', release);
+  page.grant();
+  page.el('agent-max').value = '380';
+  await page.send('你能做什么', text);
+  assert.deepEqual({ ...page.caps[0] }, { session: page.session(), maxPrice: 380 });
+  await page.send('你好', text);
+  assert.equal(page.caps.length, 1, '没有再改时不重复提交');
+  page.el('agent-max').value = '400';
+  await page.send('只改成一块', { ...release, params: { ...release.params, courtsNeeded: 1 } });
+  assert.equal(page.caps[1].maxPrice, 400, '改回原来的金额也要写回');
+  assert.deepEqual(page.granted(), []);
+  assert.equal(page.el('agent-limit').value, '');
 });
 
 test('追问期间的普通问答不丢失追问上下文', async () => {

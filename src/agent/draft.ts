@@ -12,6 +12,11 @@ export function validDate(value: unknown): value is string {
     Number.isFinite(Date.parse(value)) && addDays(value, 0) === value;
 }
 
+export function checkMaxPrice(value: unknown, config: AgentConfig): asserts value is number {
+  if (typeof value !== 'number' || !(value > 0 && value <= config.maxPrice / 100) || Math.round(value * 100) / 100 !== value)
+    throw new Error(`原价上限需大于 0 且不超过 ${config.maxPrice / 100} 元，最多两位小数。`);
+}
+
 /**
  * 校验模型参数并补全时刻。白名单按动作区分，模型不能提供授权、手机号或订单标识。
  * 草稿金额以元计。读取系统原价上限时将分换算成元。
@@ -31,8 +36,7 @@ export function makeDraft(input: JsonObject, config: AgentConfig, now: number): 
       !courts.every(c => typeof c === 'string' && /^(A([1-9]|10)|B[1-7]|V[1-3])$/.test(c))) throw new Error(questions.courts);
   if (typeof courtsNeeded !== 'number' || !Number.isInteger(courtsNeeded) ||
       courtsNeeded < 1 || courtsNeeded > Math.min(4, courts.length)) throw new Error(questions.courtsNeeded);
-  if (maxPrice !== undefined && (typeof maxPrice !== 'number' || !(maxPrice > 0 && maxPrice <= config.maxPrice / 100) ||
-      Math.round(maxPrice * 100) / 100 !== maxPrice)) throw new Error(`原价上限需大于 0 且不超过 ${config.maxPrice / 100} 元，最多两位小数。`);
+  if (maxPrice !== undefined) checkMaxPrice(maxPrice, config);
 
   const tz = config.release.tzOffset;
   const start = epochOf(date, window[0], tz);

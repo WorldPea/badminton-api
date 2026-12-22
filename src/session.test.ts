@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { MatrixCourt } from './api.ts';
 import { agentReply, agentSettings } from './agent/index.ts';
-import { sessionReply, type BookingSession } from './agent/session.ts';
+import { editMaxPrice, sessionReply, type BookingSession } from './agent/session.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { SessionStore, sessionId } from './core/session.ts';
 
@@ -182,6 +182,18 @@ test('模型改错未提及的场地顺序、块数、限额、日期和动作�
   assert.equal(card.params.maxPrice, 400, '扣卡上限不能当成原价上限');
   const cheaper = await f.say('原价上限再低一点', ['prepareWatchTask', { ...wrong, maxPrice: undefined }]);
   assert.equal(cheaper.params.maxPrice, 400, '模型漏传不等于取消上限');
+});
+
+test('手改原价上限只更新这一项，之后改其他条件时沿用，无效金额不写入', async () => {
+  const f = chat();
+  const first = await f.say('捡漏', ['prepareWatchTask', plan]);
+  const before = f.session();
+  for (const bad of [0, -1, 380.123, 500.01, '380', null, NaN]) assert.throws(() => editMaxPrice(before, bad, config), /原价上限需大于 0/);
+  assert.deepEqual(f.session(), before);
+  f.reset(editMaxPrice(before, 380, config));
+  assert.deepEqual((await f.say('只改间隔为15秒')).params, { ...first.params, maxPrice: 380, intervalMs: 15000 });
+  assert.equal((await f.say('原价上限改成400元')).params.maxPrice, 400);
+  assert.equal(editMaxPrice(undefined, 380, config).draft, undefined, '会话失效后不凭空生成草稿');
 });
 
 test('用户点名的场地以外不得加入，只调先后时不得减少场地', async () => {

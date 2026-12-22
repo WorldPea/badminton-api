@@ -1,5 +1,5 @@
 import { businessMessages, conversationTopic } from './conversation.ts';
-import { makeDraft } from './draft.ts';
+import { checkMaxPrice, makeDraft } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
 import { canUseTool } from './policy.ts';
 import { badReply, history, questions } from './prompt.ts';
@@ -267,6 +267,13 @@ function remember(draft: BookingDraft, config: AgentConfig, now: number): DraftI
 function conditions(action: BookingAction, from: Conditions): DraftInput {
   const fields = [...baseFields, ...(action === 'watch' ? watchFields : action === 'release' ? releaseFields : [])];
   return structuredClone({ action, ...Object.fromEntries(fields.filter(f => from[f] !== undefined).map(f => [f, from[f]])) }) as DraftInput;
+}
+
+/** 用户在方案卡上手改的原价上限写回草稿，只改这一项。会话已失效时没有草稿可改，按失效处理。 */
+export function editMaxPrice(previous: BookingSession | undefined, maxPrice: unknown, config: AgentConfig): BookingSession {
+  checkMaxPrice(maxPrice, config);
+  if (previous?.stadiumId !== config.stadiumId || !previous.draft) return previous ?? { stadiumId: config.stadiumId, stale: true };
+  return { ...previous, draft: { ...previous.draft, maxPrice } };
 }
 
 const selectionKey = (p: Conditions) => JSON.stringify(baseFields.map(f => p[f]));

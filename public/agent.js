@@ -216,8 +216,28 @@
     syncCard();
   }
 
+  // 手改的原价上限先写回服务端草稿和对话文字，之后只改其他条件时才不会恢复成旧值。
+  async function syncMaxPrice() {
+    const typed = $('agent-max').value;
+    if (!current || typed === '' || Number(typed) === current.params.maxPrice) return;
+    const maxPrice = Number(typed);
+    if (session) await post('/api/agent/max-price', { session, maxPrice });
+    current.params = { ...current.params, maxPrice };
+    const last = history.at(-1);
+    last.content = last.content.replace(/，原价上限 [\d.]+ 元|$/, `，原价上限 ${maxPrice} 元`);
+  }
+
   async function chat(text, localTasks = false) {
     if (busy || !text) return;
+    if (!localTasks) {
+      progress('正在核对方案…');
+      try {
+        await syncMaxPrice();
+      } catch (error) {
+        progress();
+        return warn(error.message);
+      }
+    }
     const previous = current && { draft: current, max: $('agent-max').value, granted: grants.some(id => $(id).checked) };
     if (!localTasks) {
       discard();
