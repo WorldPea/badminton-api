@@ -10,9 +10,10 @@ import { MtopClient } from './mtop.ts';
 import { ServerClock } from './clock.ts';
 import { Replay } from './replay.ts';
 
+const fixtureMobile = '13800000000';
 const input = (confirm = false): TaskInput => ({
   date: '2099-12-19', releaseAt: Date.now(), releaseText: '模拟开售',
-  mobile: '13800000000', accountKey: 'private-account', confirm, maxPrice: 25000, intervalMs: 1, timeoutMs: 1000,
+  mobile: fixtureMobile, accountKey: 'private-account', confirm, maxPrice: 25000, intervalMs: 1, timeoutMs: 1000,
   plan: { courts: ['B3'], windows: [['14:00', '16:00']], courtsNeeded: 1 },
 });
 
@@ -50,7 +51,7 @@ function setup(dir: string, mode: 'ordered' | 'unknown' | 'empty' | 'probe-fail'
             if (mode === 'unknown') throw new Error('private-error');
             return success({ order: { orderId:'private-order', status:'UNPAID', price:25000, companyId:1 } });
           }
-          if (name.endsWith('user.my.info')) return success({ mobile: '13800000000' });
+          if (name.endsWith('user.my.info')) return success({ mobile: fixtureMobile });
           if (name.endsWith('stadium.detail')) return success({});
           throw new Error('unexpected endpoint');
         },
@@ -76,6 +77,24 @@ function files(dir: string, id: string) {
     events: () => read('.jsonl').trim().split('\n').filter(Boolean).map(s=>JSON.parse(s)) };
 }
 
+function assertNoMobile(events: unknown[], report = '') {
+  // 浮点计时的小数位可能碰巧包含测试号码。只在检查时去掉该字段的小数，保留整数和所有文本。
+  const text = JSON.stringify(events, (key, value) =>
+    key === 'elapsedMs' && typeof value === 'number' ? Math.trunc(value) : value);
+  assert.ok(!text.includes(fixtureMobile) && !report.includes(fixtureMobile), '复盘中出现了测试手机号');
+}
+
+test('计时小数与手机号重合不误报，文本、整数和报告中的手机号仍会被拦截', () => {
+  const elapsedMs = 1000.013802 - 1000.000002;
+  assert.ok(String(elapsedMs).includes(fixtureMobile));
+  assertNoMobile([{ kind: 'request', elapsedMs }]);
+  for (const leak of [{ nested: { note: '联系' + fixtureMobile } }, { mobile: Number(fixtureMobile) },
+    { elapsedMs: fixtureMobile }, { elapsedMs: Number(fixtureMobile) }]) {
+    assert.throws(() => assertNoMobile([leak]), /测试手机号/);
+  }
+  assert.throws(() => assertNoMobile([], '联系' + fixtureMobile), /测试手机号/);
+});
+
 test('恢复等待中的预约启动监控，取消记录留存，不向平台发请求', async () => {
   const dir = makeDir();
   const { deps, counts } = setup(dir);
@@ -91,7 +110,8 @@ test('恢复等待中的预约启动监控，取消记录留存，不向平台�
   assert.equal(entries[0].restored, true);
   assert.equal(entries.at(-1).kind, 'end');
   assert.equal(counts.reads + counts.samples + counts.bookings, 0);
-  assert.doesNotMatch(file.raw(), /13800000000|private-/);
+  assertNoMobile(entries);
+  assert.doesNotMatch(file.raw(), /private-/);
   assert.equal(fs.statSync(file.base + '.jsonl').mode & 0o777, 0o600);
   assert.equal(fs.statSync(file.base + '.md').mode & 0o777, 0o600);
 });
@@ -103,13 +123,16 @@ test('未命中保留每轮耗时，库存去重，最终报告不依赖任务�
   const task = s.create({ ...input(), timeoutMs: 180 });
   const file = files(dir, task.id);
   await until(() => task.status === 'failed' && file.md().includes('无合格场地'));
-  const matrices = file.events().filter(e => e.api === 'reserve.matrix.price');
+  const events = file.events();
+  const matrices = events.filter(e => e.api === 'reserve.matrix.price');
   assert.ok(matrices.length > 2);
   assert.equal(matrices.length, counts.reads);
+  assert.ok(matrices.every(e => Number.isFinite(e.elapsedMs) && e.elapsedMs >= 0));
   assert.equal(matrices[0].cells.length, 1);
   assert.ok(matrices.some(e => e.sameAs && !e.cells));
   assert.equal(counts.samples + counts.bookings, 0);
-  assert.doesNotMatch(file.raw(), /13800000000|private-|A1|18:00/);
+  assertNoMobile(events);
+  assert.doesNotMatch(file.raw(), /private-|A1|18:00/);
 });
 
 test('校时保留每个已有样本含失败，不增加校时次数', async () => {
@@ -147,7 +170,8 @@ test('成功和建单未知均在任务结束后补两次快照，补采异常�
       assert.equal(events.filter(e => e.api === 'trade.order.create' && e.kind === 'request').length, 1);
       assert.equal(events.find(e => e.kind === 'choice').court, 'B3');
       assert.equal(task.status, mode === 'unknown' ? 'failed' : 'success');
-      assert.doesNotMatch(file.raw() + file.md(), /private-|13800000000|traceId/);
+      assertNoMobile(events, file.md());
+      assert.doesNotMatch(file.raw() + file.md(), /private-|traceId/);
     });
   }
 });
@@ -239,7 +263,8 @@ test('准点多时段同场两次提交可区分，校时、报价、扣卡和�
   assert.equal(journal.filter(e=>e.kind==='request').length, calls.length);
   assert.match(file.md(), /已建单.*B3 10:00–12:00.*已支付.*220/);
   assert.match(file.md(), /B3 14:00–16:00.*-36.*INVENTORY_NONE/);
-  assert.doesNotMatch(file.raw()+file.md(), /private-|13800000000/);
+  assertNoMobile(journal, file.md());
+  assert.doesNotMatch(file.raw() + file.md(), /private-/);
 });
 
 test('双场任务持久化回退授权和同窗两场，仍过滤含非标准场号的组合', async () => {
@@ -284,7 +309,8 @@ test('原位调整待执行任务后同一份复盘保留历次计划，未开�
   assert.match(file.md(), /2 块优先.*1 块兜底/);
   assert.match(file.md(), /B7 → B4/);
   assert.doesNotMatch(file.md(), /B3/);
-  assert.doesNotMatch(file.raw(), /private-|13800000000/);
+  assertNoMobile(file.events());
+  assert.doesNotMatch(file.raw(), /private-/);
 });
 
 test('指定组合只保存授权的场号和时段，不能从场地和时间列表拼出新候选', async () => {
