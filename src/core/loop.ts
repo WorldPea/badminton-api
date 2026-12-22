@@ -1,4 +1,4 @@
-import { chooseTool, defaultBadReply } from './client.ts';
+import { chooseTool, chooseToolOrText, defaultBadReply, hasSensitive, maxContentLength } from './client.ts';
 import { localTrace, startTrace } from './trace.ts';
 import type {
   AgentMessage, AgentSession, AgentSettings, ToolCall, TraceOutcome, TraceSink, TraceUsage,
@@ -24,11 +24,9 @@ export function history(raw: unknown) {
   if (!Array.isArray(raw) || !raw.length || raw.length > 11 || raw.length % 2 !== 1) throw new Error('对话格式有误，请新建对话。');
   return Array.from(raw, (message, i) => {
     const { role, content } = message ?? {};
-    if (role !== (i % 2 ? 'assistant' : 'user') || typeof content !== 'string' || !content.trim() || content.length > 800)
+    if (role !== (i % 2 ? 'assistant' : 'user') || typeof content !== 'string' || !content.trim() || content.length > maxContentLength)
       throw new Error('请检查对话格式，每条消息最多 800 字。');
-    if (/1[3-9]\d{9}|\d{15,}/.test(content.replace(/[\s-]/g, '')) ||
-        /sk-[\w-]{8,}|api[ _-]?key|cookie|bearer|token\s*[=:]|SCT[\da-z]{10,}/i.test(content))
-      throw new AgentLoopError('sensitive');
+    if (hasSensitive(content)) throw new AgentLoopError('sensitive');
     return { role, content };
   });
 }
@@ -57,19 +55,29 @@ export async function runAgent<Reply, Name extends string = string>(
       failure = 'unavailable';
       let usage: TraceUsage | undefined;
       const endModel = start();
-      let call: ToolCall<Name>;
+      // 查过数据之后必须继续选工具，自然语言答复只在首轮开放。
+      const choose = round === 0 && session.onText ? chooseToolOrText : chooseTool;
+      let choice: ToolCall<Name> | { text: string };
       try {
-        call = await chooseTool(settings, messages, tools, deadline, send, { badReply, unavailable }, reported => {
+        choice = await choose(settings, messages, tools, deadline, send, { badReply, unavailable }, reported => {
           failure = 'bad_reply';
           usage = reported;
         });
         if (deadline.aborted) throw new AgentLoopError('timeout');
-        if (ids.has(call.id)) throw new Error(badReply);
+        if (!('text' in choice) && ids.has(choice.id)) throw new Error(badReply);
       } catch (error) {
         if (deadline.aborted) failure = 'timeout';
         endModel({ type: 'model', round: rounds, outcome: failure, usage });
         throw error;
       }
+      if ('text' in choice) {
+        endModel({ type: 'model', round: rounds, outcome: 'ok', usage });
+        failure = 'error';
+        const reply = session.onText!(choice.text);
+        endRequest({ type: 'request', rounds, outcome: 'ok' });
+        return reply;
+      }
+      const call = choice;
       endModel({ type: 'model', round: rounds, outcome: 'ok', tool: call.name, usage });
       ids.add(call.id);
 

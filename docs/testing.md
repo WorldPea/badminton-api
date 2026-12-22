@@ -5,6 +5,7 @@
 | 修改范围 | 先运行 |
 |---|---|
 | 通用工具循环与订场适配 | `node --test src/core.test.ts src/agent.test.ts` |
+| 普通问答、强制工具调用和页面展示 | `node --test src/coreHybrid.test.ts src/agentHybrid.test.ts src/agentSessionWeb.test.ts src/models.test.ts` |
 | [条件分支](workflow.md)与[跨轮草稿](session.md) | `node --test src/workflow.test.ts src/session.test.ts src/agentSessionWeb.test.ts` |
 | [订场偏好](preferences.md) | `node --test src/preferences.test.ts src/preferencesIntegration.test.ts` |
 | [多模型](models.md)与[追踪](tracing.md) | `node --test src/models.test.ts src/trace.test.ts` |

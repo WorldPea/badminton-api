@@ -134,6 +134,7 @@ test('按规范顺序握手、分页、选工具、调用并结束会话，模�
     assert.equal(headers['mcp-protocol-version'], '2025-11-25');
     assert.equal(headers.authorization, 'Bearer ' + token);
   }
+  assert.equal(modelBody.tool_choice, 'required');
   assert.deepEqual(modelBody.tools.map((tool: any) => tool.function.name), ['get_weather', 'askUser']);
   assert.deepEqual(modelBody.tools[0].function, {
     name: 'get_weather', description: '查询城市天气，days 为天数',

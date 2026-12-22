@@ -2,6 +2,19 @@
 
 通用核心通过 [runAgent()](../src/core/loop.ts) 执行工具循环。下文以订场为例，说明业务如何向核心提供规则、工具和处理函数。独立启停业务和接入其他助手见 [模块开发](modules.md)。
 
+## 普通问答与业务请求如何分流
+
+| 用户消息 | 模型首轮 | 页面处理 |
+|---|---|---|
+| 你能做什么 | 允许自然语言或调用 `getCapabilities` | 显示功能介绍，不读取场馆信息 |
+| 为什么要提前预检 | 允许自然语言 | 显示解释，不要求先给出打球日期 |
+| 你好，帮我订场 | 必须选择业务工具 | 缺少条件时追问，条件齐全再试算 |
+| 查看我的订单 | 必须选择业务工具 | 页面按动作读取订单，模型不能编写订单状态 |
+
+通用核心默认要求调用工具。业务会话显式传入 `onText` 时，只有首轮用 `tool_choice: "auto"`。收到合法的工具调用就忽略附带正文。多工具、未知工具、参数不合规或响应截断时不能退回使用模型正文。工具反馈进入下一轮后恢复 `required`。笔记与 MCP 模块仍然要求工具调用。
+
+普通文本走独立的 `{ action: "text", text }` 分支。页面用 `textContent` 展示，既不解析里面的命令，也不把普通问答加入订场历史。询问功能后可以继续修改原方案，建单、极速、扣卡选项和扣卡限额需要重新确认。具体规则见[普通对话与安全边界](hybrid.md)。
+
 ## 从一个需求看两轮调用
 
 假设用户说「周六 14–16 点，按 B7、B6、B4 要两块，总价最多 500 元，够就订，不够就捡漏」。下面用已开售、仅 B7 全程可用的模拟库存说明一次请求。
@@ -50,6 +63,8 @@ sequenceDiagram
 | [core/trace.ts](../src/core/trace.ts) | 可选的[执行追踪](tracing.md)，仅记录工具名、轮次、耗时、结果分类和用量等元数据。 |
 | [agent/session.ts](../src/agent/session.ts) | 使用 [SessionStore](../src/core/session.ts) 中的草稿[核对跨轮修改](session.md)，沿用未点名的条件。 |
 | [agent/preferences.ts](../src/agent/preferences.ts) | 仅明确要求时补充[常用条件](preferences.md)，处理排除与冲突。 |
+| [agent/conversation.ts](../src/agent/conversation.ts) | 识别普通问答，隔离订场历史，定义能力工具 `getCapabilities`、普通问答提示词和本地说明。 |
+| [agent/textGuard.ts](../src/agent/textGuard.ts) | 检查模型普通回答中的虚假交易结论、实时状态断言和索要敏感信息等内容。 |
 | [agent/workflow.ts](../src/agent/workflow.ts) | 从用户消息识别[只读要求、条件分支和卡价门槛](workflow.md)。 |
 | [agent/loop.ts](../src/agent/loop.ts) | 维护本次请求内的 `fixed` 和 `snapshot`，按订场条件决定工具集合，生成库存摘要或确认卡。 |
 | [agent/prompt.ts](../src/agent/prompt.ts) | 补充场馆凭据检查，生成场馆当地日历与规则，维护追问文本。 |
@@ -67,7 +82,7 @@ sequenceDiagram
 
 ## 库存如何限制下一轮
 
-普通请求首轮提供 14 个工具。明确只查询时移除三个生成订场或任务草稿的工具。刚提出「够就订，不够就捡漏」时，只提供追问、查库存、询价和内部先查库存的 `prepareBooking`。只说了「不够就捡漏」时，连订场方案也不开放。
+订场业务首轮最多提供 14 个工具。明确只查询时移除三个生成订场或任务草稿的工具。刚提出「够就订，不够就捡漏」时，只提供追问、查库存、询价和内部先查库存的 `prepareBooking`。只说了「不够就捡漏」时，连订场方案也不开放。
 
 已有库存快照时，`ask` 和 `previewBooking` 始终保留。下表列出库存允许的其他工具，实际还要满足[用户要求](workflow.md)。条件请求只开放用户提过的分支。
 

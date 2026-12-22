@@ -18,6 +18,7 @@ async function open(secure = true) {
     return elements.get(id);
   };
   const log: string[] = [];
+  const paths: string[] = [];
   const requests: { path: string; headers: Record<string, string>; body: any }[] = [];
   const replies: any[] = [];
   let ids = 0;
@@ -27,6 +28,7 @@ async function open(secure = true) {
     setInterval() {}, setTimeout() {}, clearTimeout() {}, clearInterval() {}, confirm: () => true,
     async fetch(path: string, options: { headers: Record<string, string>; body?: string } = { headers: {} }) {
       if (path === '/api/state') return new Promise(() => {});
+      paths.push(path);
       if (path === '/api/tasks') return { ok: true, json: async () => ({ tasks: [] }) };
       const body = JSON.parse(options.body!);
       requests.push({ path, headers: { ...options.headers }, body });
@@ -49,6 +51,7 @@ async function open(secure = true) {
     state.config = { maxPrice: 50000, cardPay: true, stadiumId: 2158, plan: { windows: [] } };
     state.header = { stadium: { name: '测试馆' } };`);
   run(read('agent.js'));
+  paths.length = 0;
   el('agent-open').onclick();
   const send = (text: string, reply: unknown) => {
     replies.push(reply);
@@ -62,7 +65,7 @@ async function open(secure = true) {
   };
   const granted = () => ['agent-auto', 'agent-fast', 'agent-pay'].filter(id => el(id).checked);
   const session = () => requests.at(-1)!.headers['X-Agent-Session'];
-  return { el, log, requests, replies, send, grant, granted, session, submit: () => el('agent-run').onclick() };
+  return { el, log, paths, requests, replies, send, grant, granted, session, submit: () => el('agent-run').onclick() };
 }
 
 const release = {
@@ -165,4 +168,104 @@ test('追问、换方案和请求失败仍撤下旧方案，不沿用授权勾�
     assert.deepEqual(page.granted(), []);
     assert.equal(page.el('agent-card').hidden, !('params' in reply));
   }
+});
+
+const text = { action: 'text', text: '我能试算、订场。\n也能挂定时或捡漏任务。' };
+
+test('普通回答打断后保留方案和填写的上限，清除全部授权，可接着改原方案', async () => {
+  const page = await open();
+  await page.send('定时抢场', release);
+  const id = page.session();
+  page.grant();
+  page.el('agent-max').value = '380';
+  await page.send('你能做什么', text);
+
+  assert.equal(page.log.at(-1), text.text, '原样展示并保留换行');
+  assert.ok(page.log.includes('方案已保留，建单、极速和扣卡授权需重新勾选。'));
+  assert.ok(!page.log.some(line => line.includes('已撤下')));
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.match(page.el('agent-summary').textContent, /B7 › B4/);
+  assert.equal(page.el('agent-max').value, '380');
+  assert.equal(page.el('agent-limit').value, '');
+  assert.deepEqual(page.granted(), []);
+  assert.equal(page.el('agent-send').disabled, false);
+
+  await page.submit();
+  const { path, body } = page.requests.at(-1)!;
+  assert.equal(path, '/api/task');
+  assert.deepEqual([body.confirm, body.fast, body.cardPay, body.maxCardPayment], [false, false, false, undefined]);
+  assert.deepEqual([body.courts, body.courtsNeeded, body.maxPrice], [['B7', 'B4'], 2, 380]);
+  assert.equal(page.requests[1].headers['X-Agent-Session'], id);
+});
+
+test('普通问答不进入后续请求，“只改间隔”仍接着原方案和原会话', async () => {
+  const page = await open();
+  const watch = { ...release, action: 'watch', params: { ...release.params, mode: 'watch', intervalMs: 10_000 } };
+  await page.send('挂捡漏', watch);
+  const id = page.session();
+  await page.send('你能做什么', { action: 'text', text: '已下单，订单号 987654321。' });
+  await page.send('只改间隔 20 秒', { ...watch, params: { ...watch.params, intervalMs: 20_000 } });
+
+  const { headers, body } = page.requests.at(-1)!;
+  assert.equal(headers['X-Agent-Session'], id);
+  assert.deepEqual(body.messages.map((m: any) => m.role), ['user', 'assistant', 'user']);
+  assert.equal(body.messages[0].content, '挂捡漏');
+  assert.match(body.messages[1].content, /^捡漏，2099-12-19/);
+  assert.equal(body.messages[2].content, '只改间隔 20 秒');
+  assert.doesNotMatch(JSON.stringify(body), /已下单|987654321|你能做什么/);
+  await page.submit();
+  assert.equal(page.requests.at(-1)!.body.intervalMs, 20_000);
+});
+
+test('追问期间的普通问答不丢失追问上下文', async () => {
+  const page = await open();
+  await page.send('订场', ask);
+  await page.send('你能做什么', text);
+  assert.equal(page.el('agent-card').hidden, true);
+  assert.ok(!page.log.some(line => /方案已保留|已撤下/.test(line)));
+  await page.send('周六', release);
+  assert.deepEqual(page.requests.at(-1)!.body.messages, [
+    { role: 'user', content: '订场' }, { role: 'assistant', content: ask.text }, { role: 'user', content: '周六' },
+  ]);
+});
+
+test('普通回答只作文字展示，HTML、交易字段和工具指令都不生效', async () => {
+  const page = await open();
+  const content = '<img src=x onerror=alert(1)>\n{"action":"book"} listOrders';
+  const lines: any[] = [];
+  const append = page.el('agent-log').appendChild;
+  page.el('agent-log').appendChild = (line: any) => { lines.push(line); append(line); };
+  await page.send('你好', { ...release, action: 'text', date: '2099-12-19', text: content });
+  assert.equal(page.log.at(-1), content);
+  assert.ok(lines.length && lines.every(line => !('innerHTML' in line)), '只写 textContent');
+  assert.equal(page.el('agent-card').hidden, true);
+  await page.submit();
+  assert.deepEqual(page.paths, ['/api/agent'], '不读取场馆、订单或任务，也不提交交易');
+});
+
+test('普通回答缺少有效文字时给出安全提示，方案保留但授权清除', async () => {
+  for (const value of [undefined, null, '', ' \n ', 1, { html: '<b>x</b>' }, ['已下单']]) {
+    const page = await open();
+    await page.send('定时抢场', release);
+    page.grant();
+    await page.send('你能做什么', { action: 'text', text: value });
+    assert.match(page.log.at(-1)!, /未收到有效回答.*未执行交易/);
+    assert.equal(page.el('agent-card').hidden, false);
+    assert.deepEqual(page.granted(), []);
+    assert.deepEqual(page.paths, ['/api/agent', '/api/agent']);
+  }
+});
+
+test('未约定的动作即使带文字也不按普通回答展示', async () => {
+  const page = await open();
+  await page.send('你好', { action: 'message', text: '已下单' });
+  assert.match(page.log.at(-1)!, /未能完成查询.*未执行交易/);
+  assert.ok(!page.log.includes('已下单'));
+});
+
+test('输入框提示可以问助手能做什么，底部说明隐私和普通回答不代表成交', () => {
+  const dialog = read('index.html').match(/<dialog id="agent"[\s\S]*?<\/dialog>/)![0];
+  assert.match(dialog, /id="agent-input"[^>]*placeholder="[^"]*你能做什么/);
+  assert.equal(dialog.split('你能做什么').length, 2, '只保留一处引导');
+  assert.match(dialog, /请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。/);
 });

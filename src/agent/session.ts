@@ -1,3 +1,4 @@
+import { businessMessages, conversationTopic } from './conversation.ts';
 import { makeDraft } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
 import { canUseTool } from './policy.ts';
@@ -279,10 +280,12 @@ export async function sessionReply(
   { reads, now = Date.now() }: { reads: AgentReads; now?: number },
   decide: (reads: AgentReads) => Promise<AgentReply>,
 ): Promise<{ value: BookingSession; result: AgentReply }> {
-  const messages = history(raw)!;
+  const messages = businessMessages(history(raw));
   const message = messages.at(-1)!.content;
   const known = previous?.stadiumId === config.stadiumId ? previous : undefined;
   const session: BookingSession = known ?? { stadiumId: config.stadiumId, stale: messages.length > 1 };
+  // 普通对话不识别条件，也不改动会话里的草稿。
+  if (conversationTopic(message)) return { value: session, result: await decide(reads) };
   const old = session.draft;
   const ask = (text: string) => ({ value: session, result: { action: 'ask' as const, text } });
 

@@ -124,6 +124,12 @@
     reviewAt('去最近订单核对', () => $('orders'));
   }
 
+  // 普通回答由模型自由生成，只展示文字，不触发查询或交易，也不代表实际执行状态。
+  function showText(text) {
+    if (typeof text !== 'string' || !text.trim()) return say('未收到有效回答，请重新描述。未执行交易。', 'agent-warn');
+    say(text);
+  }
+
   async function showLocalView({ action, date }) {
     if (action === 'tasks' || action === 'cancelTaskPreview') return listTasks(date, action === 'cancelTaskPreview');
     if (action === 'orders' || action === 'refundPreview') return listOrders(date, action === 'refundPreview');
@@ -226,15 +232,17 @@
       }
       const messages = [...history.slice(-10), { role: 'user', content: text }];
       let reply;
-      let view = false;
+      let keep = false;
       try {
         reply = await ask(messages);
-        view = reply.action !== 'ask' && !Object.hasOwn(names, reply.action);
+        // 本地查询和普通回答都不改订场条件，保留上一份方案，也不写入 history。
+        keep = reply.action !== 'ask' && !Object.hasOwn(names, reply.action);
       } finally {
-        if (previous && !view) say('上一份方案已撤下，未提交。', 'hint');
+        if (previous && !keep) say('上一份方案已撤下，未提交。', 'hint');
       }
-      if (view) {
+      if (keep) {
         if (previous) restore(previous);
+        if (reply.action === 'text') return showText(reply.text);
         try {
           return await showLocalView(reply);
         } catch {

@@ -1,11 +1,17 @@
 import { runAgent, type AgentSession } from '../core/index.ts';
+import { UnlistedToolError } from '../core/client.ts';
 import { AgentLoopError } from '../core/loop.ts';
 import { isWeekend } from '../shared/time.ts';
 import { unavailable } from './client.ts';
+import {
+  businessMessages, conversationMessages, conversationPrompt, conversationTools, conversationTopic, localAnswer,
+  type ConversationTool, type Topic,
+} from './conversation.ts';
 import { makeDraft, validDate } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
 import { preferenceNote, preferencePlan, usesPreferences, type Preferences } from './preferences.ts';
 import { badReply, bookingError, history, instructions, questions } from './prompt.ts';
+import { safeAnswer } from './textGuard.ts';
 import { availableTools, definitions } from './tools.ts';
 import { cardAllowed, readWorkflow } from './workflow.ts';
 import type {
@@ -33,7 +39,29 @@ function modelFailed(error: unknown) {
 }
 
 /**
- * 处理一条用户消息，返回追问、本地视图或待确认的预约方案。
+ * 回答问候、功能和原理问题。不读偏好、库存和旧的订场条件，也不提供业务工具。
+ * 模型写的文字通过检查才展示，否则改用本地说明。模型不可用和协议错误照常报错。
+ */
+async function converse(
+  settings: AgentSettings, messages: ReturnType<typeof history>, topic: Topic, send: typeof fetch,
+): Promise<AgentReply> {
+  const local: AgentReply = { action: 'text', text: localAnswer(topic) };
+  try {
+    return await runAgent<AgentReply, ConversationTool>(settings, conversationMessages(messages), {
+      instructions: conversationPrompt,
+      tools: () => conversationTools,
+      execute: async () => ({ reply: local }),
+      onText: text => safeAnswer(text, topic) ? { action: 'text', text } : local,
+      badReply, unavailable,
+    }, { send });
+  } catch (error) {
+    if (error instanceof UnlistedToolError && error.matches(definitions)) return local;
+    return bookingError(error);
+  }
+}
+
+/**
+ * 处理一条用户消息，返回普通回答、追问、本地视图或待确认的预约方案。
  * 最长路径是查余场、查卡价、生成方案。一次请求中的各轮共用库存和首次查询条件，
  * 下一条消息重新解析。readWorkflow() 识别到的明确要求会收窄每轮工具，模型不能跳过。
  * 建单、挂任务和扣卡都由页面经独立接口确认。
@@ -42,7 +70,10 @@ export async function agentReply(
   settings: AgentSettings, config: AgentConfig, raw: unknown,
   { reads, send, now, readPreferences }: AgentOptions,
 ): Promise<AgentReply> {
-  const messages = history(raw);
+  const all = history(raw);
+  const topic = conversationTopic(all.at(-1)!.content);
+  if (topic) return converse(settings, all, topic, send ?? fetch);
+  const messages = businessMessages(all);
   const flow = readWorkflow(messages);
   const message = messages.at(-1)!.content;
   let system = instructions(config, now ?? Date.now());
@@ -119,7 +150,7 @@ export async function agentReply(
   };
 
   try {
-    return await runAgent(settings, raw, {
+    return await runAgent(settings, messages, {
       instructions: system,
       tools: () => availableTools(snapshot?.info, flow),
       execute, badReply, unavailable,

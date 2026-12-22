@@ -268,3 +268,53 @@ test('可以为已注册但未启用的模块保留配置', async t => {
   assert.equal((await ask('?module=knowledge')).status, 200);
   assert.deepEqual(sent.map(target), [toLocal]);
 });
+
+test('同一 HTTP 入口按业务和问题选择回复模式，客户端不能自行放开文字回复', async t => {
+  const { sent, ask, mock, get } = await app(t);
+  const natural = '我可以帮你查余场、试算卡价，也能准备订场和捡漏方案，提交前由你确认。';
+  const answer = (content: string) => Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content } }] });
+  const message = (content: string) => ({ messages: [{ role: 'user', content }] });
+  mock.respond = async () => answer(natural);
+
+  const help = await ask('', message('你能做什么'));
+  assert.equal(help.status, 200);
+  assert.deepEqual(JSON.parse(help.text), { action: 'text', text: natural });
+  const request = JSON.parse(sent[0].body);
+  assert.equal(request.tool_choice, 'auto');
+  assert.ok(request.tools.some((t: any) => t.function.name === 'getCapabilities'));
+  assert.equal((await ask('?module=knowledge', message('你能做什么'))).status, 400);
+  assert.equal((await ask('?module=badminton&tool_choice=auto', message('你好，帮我订场'))).status, 400);
+  assert.deepEqual(sent.map(r => JSON.parse(r.body).tool_choice), ['auto', 'required', 'required']);
+  assert.deepEqual(sent.map(target), [toMain, toLocal, toMain]);
+
+  assert.equal((await ask('', { ...message('帮我订场'), tool_choice: 'auto' })).status, 400);
+  assert.equal(sent.length, 3);
+  mock.respond = async () => answer('你好，' + main.apiKey);
+  assert.equal((await ask('', message('你好'))).status, 400);
+  assert.deepEqual((await (await get('/api/tasks')).json()).tasks, []);
+});
+
+test('询问能力时只读取一次模型响应，误选场馆工具不会展示地址或掩盖协议错误', async t => {
+  const { ask, mock } = await app(t);
+  let clones = 0;
+  const query = async (args: string, id = 'test') => {
+    mock.respond = async () => {
+      const response = Response.json({ choices: [{ finish_reason: 'tool_calls', message: {
+        content: '已提交', tool_calls: [{ type: 'function', id, function: { name: 'getStadiumInfo', arguments: args } }],
+      } }] });
+      const clone = response.clone.bind(response);
+      response.clone = () => { clones++; return clone(); };
+      return response;
+    };
+    return ask('', { messages: [{ role: 'user', content: '你能做什么' }] });
+  };
+  const reply = await query('{}');
+  assert.equal(reply.status, 200);
+  assert.equal(JSON.parse(reply.text).action, 'text');
+  assert.match(reply.text, /预约|订场/);
+  assert.doesNotMatch(reply.text, /已提交|stadium/);
+  assert.equal((await query('{"confirm":true}')).status, 400);
+  assert.equal((await query('{')).status, 400);
+  assert.equal((await query('{}', '')).status, 400);
+  assert.equal(clones, 0);
+});

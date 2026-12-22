@@ -10,19 +10,20 @@ flowchart TD
     Registry -->|knowledge| Notes["笔记模块"]
     Registry -->|mcp| MCP["MCP 助手 · modules/mcp.ts"]
     Booking -->|对话消息| Session["草稿与跨轮修改 · agent/session.ts"]
-    Session -->|需要模型判断| Agent["订场工具 · agent/index.ts"]
+    Session -->|需要模型判断| Agent["订场助手 · agent/index.ts"]
     Session -->|只改已识别条件| Web
     Agent --> Policy["工作流和工具权限 · workflow.ts / policy.ts"]
-    Agent --> Core["通用模型通信与工具循环 · core"]
+    Agent -->|普通问答允许首轮文字回复| Core["通用模型通信与工具循环 · core"]
+    Policy -->|业务请求必须选工具| Core
     Notes --> Core
     MCP --> Core
     MCP -->|发现工具、校验参数、只读调用| Remote["指定的 MCP 服务器"]
     MCP -->|文本结果| Web
     Core -.-> Trace["可选的脱敏追踪"]
-    Core <-->|工具协议| Model["模型服务"]
+    Core <-->|Chat Completions| Model["模型服务"]
     Notes -->|本地只读| Files["notes.local/"]
     Agent -->|注入的 matrix 和 quote| Reads["库存与报价 · domain.ts"]
-    Agent -->|追问、视图或草稿| Web
+    Agent -->|普通回答、追问、视图或草稿| Web
     Agent --> Select["纯选场算法 · select.ts"]
     Booking -->|用户提交订场或任务| Scheduler["调度器 · scheduler.ts"]
     Scheduler --> Normal["即时与轮询 · domain.ts"]

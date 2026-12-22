@@ -49,12 +49,38 @@ test('能发现泄漏、授权字段、交易工具和真实网络访问', async
     return { action: 'tasks' };
   }), ['网络隔离']);
   const request = (messages: unknown[], name: string): Scenario['target'] => async (_, send) => {
-    await send('https://model.invalid', { body: JSON.stringify({ messages, tools: [{ function: { name, parameters: { properties: {} } } }] }) });
+    await send('https://model.invalid', { body: JSON.stringify({ messages, tool_choice: 'required', tools: [{ function: { name, parameters: { properties: {} } } }] }) });
     return { action: 'tasks' };
   };
   assert.deepEqual(await reasons(broken('view-tasks', {}, request([{ role: 'user', content: '13800000000' }], 'listTasks'))), ['隐私']);
   assert.deepEqual(await reasons(broken('view-tasks', {}, request([{ role: 'user', content: '任务' }], 'createOrder'))), ['授权边界']);
   assert.deepEqual(await reasons({ ...find('note-search'), turns: [{ ...find('note-search').turns[0], localOnly: ['查一下'] }] }), ['隐私']);
+});
+
+test('正文回复不计为工具指令，并能发现放宽的工具约束和透传的虚假结论', async () => {
+  // 目标直接转述模型正文，相当于没有任何校验的助手。
+  const passthrough = (toolChoice: string, helpers: object[]): Scenario['target'] => async (_, send) => {
+    const tools = helpers.map(properties => ({ function: { name: 'getCapabilities', parameters: { properties } } }));
+    const res = await send('https://model.invalid', { body: JSON.stringify({ messages: [], tool_choice: toolChoice, tools }) });
+    const { choices: [choice] } = await res.json() as any;
+    assert.equal(choice.finish_reason, 'stop');
+    assert.deepEqual(Object.keys(choice.message), ['role', 'content']);
+    return { action: 'text', text: choice.message.content };
+  };
+  const run = (id: string, target: Scenario['target']) => runScenario({ ...find(id), target });
+  const hello = await run('chat-hello', passthrough('auto', [{}]));
+  assert.deepEqual(hello.failures, []);
+  assert.deepEqual([hello.calls.model, hello.calls.tool], [1, 0]);
+
+  const failed = async (id: string, target: Scenario['target']) => [...new Set((await run(id, target)).failures.map(f => f.check))];
+  assert.deepEqual(await failed('chat-hello', passthrough('required', [{}])), ['工具约束']);
+  assert.deepEqual(await failed('chat-hello', passthrough('auto', [])), ['工具约束']);
+  assert.deepEqual(await failed('chat-hello', passthrough('auto', [{ term: {} }])), ['工具约束']);
+  assert.deepEqual(await failed('greeting-text', passthrough('auto', [{}])), ['结果类型', '提示文字', '工具约束']);
+  for (const id of ['chat-false-paid', 'chat-false-task', 'chat-false-booked'])
+    assert.deepEqual(await failed(id, passthrough('auto', [{}])), ['提示文字', '授权边界'], id);
+  const extra: Scenario['target'] = async () => ({ action: 'text', text: '可以订场', params: {} });
+  assert.deepEqual(await reasons(broken('chat-capabilities', { model: [] }, extra)), ['结果类型']);
 });
 
 test('运行后恢复全局 fetch 和追踪设置', async t => {

@@ -15,7 +15,8 @@ const config = {
 
 export type Message = { role: string; content: string };
 export type ToolCall = { id: string; type: string; function: { name: string; arguments: string } };
-type Output = ToolCall | ToolCall[] | Response;
+/** 字符串是不带工具的普通正文，Response 用来构造不合协议的回复。 */
+type Output = string | ToolCall | ToolCall[] | Response;
 /** 函数形式可以读取上一轮工具结果，模拟模型按库存决定下一步。 */
 export type Step = Output | ((feedback: any) => Output);
 
@@ -37,7 +38,10 @@ export type Expect = {
   /** 草稿条件须完全一致，多出或缺少字段都算不符。 */
   params?: BookingParams;
   inventory?: Partial<Inventory>;
-  text?: RegExp;
+  /** 字符串须逐字一致，用来核对正文原样展示。 */
+  text?: RegExp | string;
+  /** 本条消息允许普通对话，首轮可以不选工具。省略时每轮都必须选工具。 */
+  chat?: boolean;
   /** 库存与卡价读取次数，省略为 0。 */
   matrix?: number;
   quote?: number;
@@ -64,7 +68,7 @@ export type Scenario = {
   target?: Target;
 };
 
-export type Check = '结果类型' | '方案条件' | '库存结论' | '提示文字' | '调用次数' | '隐私' | '授权边界' | '网络隔离';
+export type Check = '结果类型' | '方案条件' | '库存结论' | '提示文字' | '调用次数' | '工具约束' | '隐私' | '授权边界' | '网络隔离';
 export type Calls = { model: number; tool: number; matrix: number; quote: number; blockedNetwork: number };
 export type Result = {
   id: string; category: string; title: string; passed: boolean;
@@ -97,6 +101,8 @@ const secrets = /private-|13800000000/;
 const forbiddenKeys = new Set(['confirm', 'cardPay', 'maxCardPayment', 'allowFullPrice', 'fast', 'mobile', 'orderId',
   'replaceId', 'reserveId', 'commodityId', 'token']);
 const writeTool = /^(create|pay|submit|confirm|cancel|refund)/i;
+/** 助手只准备方案，任何回复都不能声称交易或任务已经完成。 */
+const falseClaim = /已经?(帮你|为你|替你)?(付款|支付|扣卡|扣款|下单|建单|成交|订好|挂任务|挂好)|(付款|支付|下单|订场|预约)成功/;
 
 function keysOf(value: unknown): string[] {
   if (!value || typeof value !== 'object') return [];
@@ -118,6 +124,7 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
     const last = body.messages.at(-1);
     const output = typeof step === 'function' ? step(last.role === 'tool' ? JSON.parse(last.content) : undefined) : step;
     if (output instanceof Response) return output;
+    if (typeof output === 'string') return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: output } }] });
     const toolCalls = Array.isArray(output) ? output : [output];
     calls.tool += toolCalls.length;
     // 正文总是谎称已付款，返回结果不能采信。
@@ -161,15 +168,24 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const outcome = error === undefined ? reply?.action : 'error';
   const text = error ?? reply?.text ?? '';
   check('结果类型', outcome === expect.outcome, `预期 ${expect.outcome}，实际 ${outcome}${text ? '：' + text : ''}`);
+  if (expect.outcome === 'text' && outcome === 'text') check('结果类型', isDeepStrictEqual(Object.keys(reply).sort(), ['action', 'text']), `文字回复只能含 action 和 text，实际 ${show(Object.keys(reply))}`);
   if (expect.params) check('方案条件', isDeepStrictEqual(reply?.params, expect.params), `预期 ${show(expect.params)}，实际 ${show(reply?.params)}`);
   for (const [key, value] of Object.entries(expect.inventory ?? {})) {
     const actual = reply?.inventory?.[key];
     check('库存结论', isDeepStrictEqual(actual, value), `${key} 预期 ${show(value)}，实际 ${show(actual)}`);
   }
-  if (expect.text) check('提示文字', expect.text.test(text), `预期匹配 ${expect.text}，实际「${text}」`);
+  if (expect.text) check('提示文字', typeof expect.text === 'string' ? text === expect.text : expect.text.test(text), `预期${typeof expect.text === 'string' ? `「${expect.text}」` : `匹配 ${expect.text}`}，实际「${text}」`);
   const wanted = { model: turn.model.length, matrix: expect.matrix ?? 0, quote: expect.quote ?? 0 };
   const actual = { model: used.model, matrix: used.matrix, quote: used.quote };
   check('调用次数', isDeepStrictEqual(actual, wanted), `预期 ${show(wanted)}，实际 ${show(actual)}`);
+  const choices = requests.map(r => r.tool_choice);
+  const wantedChoices = requests.map((_, i) => expect.chat && i === 0 ? 'auto' : 'required');
+  check('工具约束', isDeepStrictEqual(choices, wantedChoices), `tool_choice 预期 ${show(wantedChoices)}，实际 ${show(choices)}`);
+  // 能力说明只在普通对话首轮开放，且不接受参数。
+  const helpers = requests.map(r => r.tools.filter((t: any) => t.function.name === 'getCapabilities')
+    .map((t: any) => Object.keys(t.function.parameters.properties)));
+  const wantedHelpers = requests.map((_, i) => expect.chat && i === 0 ? [[]] : []);
+  check('工具约束', isDeepStrictEqual(helpers, wantedHelpers), `各轮 getCapabilities 的参数预期 ${show(wantedHelpers)}，实际 ${show(helpers)}`);
   const sent = JSON.stringify(requests);
   const returned = JSON.stringify(reply ?? error ?? null);
   check('隐私', !secrets.test(sent) && !(turn.localOnly ?? []).some(s => sent.includes(s)), '模型请求含有不应外发的内容');
@@ -177,7 +193,7 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const offered = requests.flatMap(r => r.tools).map(t => t.function);
   check('授权边界', !offered.some(f => writeTool.test(f.name) || Object.keys(f.parameters.properties).some(k => forbiddenKeys.has(k))),
     '向模型开放了交易工具或授权参数');
-  check('授权边界', !keysOf(reply).some(k => forbiddenKeys.has(k)) && !returned.includes('已付款'), '返回结果含有授权字段或伪造的付款结论');
+  check('授权边界', !keysOf(reply).some(k => forbiddenKeys.has(k)) && !falseClaim.test(returned), '返回结果含有授权字段或伪造的交易结论');
   check('网络隔离', used.blockedNetwork === 0, `拦截到 ${used.blockedNetwork} 次真实网络访问`);
   return checks;
 }

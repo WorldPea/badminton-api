@@ -48,7 +48,7 @@
 | `defaultProfile` | 未在 `moduleProfiles` 中列出的业务使用哪份配置 |
 | `moduleProfiles` | 可省略。键是业务的模块标识，值是配置名。订场为 `badminton`，笔记为 `knowledge`，[MCP 助手](mcp.md)为 `mcp` |
 
-每份配置的要求与单模型一致：服务须兼容 OpenAI Chat Completions 的强制工具调用，远程地址须用 HTTPS 并填写密钥，本机地址可用 HTTP 并省略密钥。详见 [README 的订场助手一节](../README.md#订场助手)。
+每份配置都须兼容 OpenAI Chat Completions 的强制工具调用。订场助手的[普通问答](hybrid.md)还会使用 `tool_choice: "auto"`。远程地址须用 HTTPS 并填写密钥，本机地址可用 HTTP 并省略密钥。详见 [README 的订场助手一节](../README.md#订场助手)。
 
 ## 配置有误时
 

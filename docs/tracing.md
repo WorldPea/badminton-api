@@ -16,7 +16,7 @@ AGENT_TRACE=1 npm run serve
 
 ## 事件内容
 
-一次请求中，每轮先后记录 `model` 和 `tool`，结束时记录一条 `request`。同一请求的 `requestId` 相同，它是随机生成的，与模型的调用 ID 无关。
+一次请求中，每轮记录 `model`，实际执行工具时再记录 `tool`，结束时记录一条 `request`。普通问答直接返回正文时只有 `model` 和 `request`，两条都不含正文和工具名。同一请求的 `requestId` 相同，它是随机生成的，与模型的调用 ID 无关。
 
 ```json
 {"requestId":"6f0c…","at":"2026-12-22T02:30:01.200Z","ms":812,"type":"model","round":1,"outcome":"ok","tool":"searchNotes","usage":{"inputTokens":310,"outputTokens":18}}

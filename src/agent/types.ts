@@ -101,5 +101,7 @@ export type BookingDraft = {
 
 export type AgentReply =
   | { action: 'ask'; text: string }
+  /** 普通对话的回答，页面只展示，不含任何订场条件。 */
+  | { action: 'text'; text: string }
   | { action: ViewAction; date?: string }
   | (BookingDraft & { inventory?: Inventory });
