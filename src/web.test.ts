@@ -465,7 +465,6 @@ async function agentPage() {
     el('agent-limit').value = '';
   };
   el('agent-input').focus = () => {};
-  el('agent-url').focus = () => {};
   el('agent').showModal = () => {};
   el('agent').request = (path: string, body: string) => requests.push({ path, body: JSON.parse(body) });
   run(`
@@ -474,10 +473,9 @@ async function agentPage() {
     state.config.stadiumId = 2158;
     let action = 'book';
     api = async (path, options) => {
-      if (!options) return { model: 'demo', baseUrl: 'http://localhost/v1', host:'localhost', hasApiKey: true };
+      if (!options) throw new Error('助手初始化不应请求模型信息');
       const body = JSON.parse(options.body);
       $('agent').request(path, options.body);
-      if (path === '/api/agent/config') return {model:body.model,baseUrl:body.baseUrl,host:'localhost',hasApiKey:true};
       if (path === '/api/agent') {
         if (action === 'ask') return {action, text:'哪天？'};
         const params = {date:'2099-12-19',window:['14:00','16:00'],courts:['B7','B4'],courtsNeeded:1,maxPrice:250};
@@ -502,32 +500,15 @@ async function agentPage() {
   return { run, el, check, log, requests, questions, send, execute };
 }
 
-test('助手设置不回填密钥，保存后清空草稿，后续请求不带密钥和旧对话', async () => {
-  const { el, requests, send, execute } = await agentPage();
-  await send('release', '原服务需求');
-  el('agent-settings').onclick();
-  assert.equal(el('agent-setup').hidden, false);
-  assert.equal(el('agent-url').value, 'http://localhost/v1');
-  assert.equal(el('agent-name').value, 'demo');
-  assert.equal(el('agent-key').value, '');
-  assert.match(el('agent-key').placeholder, /已保存/);
-  el('agent-key').value = 'discarded';
-  el('agent-cancel').onclick();
-  assert.equal(el('agent-key').value, '');
-  assert.equal(requests.length, 1);
-  el('agent-settings').onclick();
-  el('agent-name').value = 'other-model';
-  el('agent-key').value = 'unit-test-key';
-  await el('agent-setup').onsubmit({ preventDefault() {} });
-  assert.equal(requests[1].path, '/api/agent/config');
-  assert.equal(requests[1].body.apiKey, 'unit-test-key');
-  assert.equal(el('agent-key').value, '');
-  assert.equal(el('agent-setup').hidden, true);
-  assert.match(el('agent-model').textContent, /other-model/);
-  await execute();
-  assert.equal(requests.length, 2);
+test('客户聊天框不展示或请求模型配置，对话只提交消息', async () => {
+  const { requests, send, run, log } = await agentPage();
+  assert.doesNotMatch(read('index.html') + read('agent.js'), /agent-(settings|setup|model|key|name|url)|模型设置|API Key|deepseek|apiKey|baseUrl|agent\/config/i);
+  assert.equal(requests.length, 0);
   await send('ask');
-  assert.doesNotMatch(JSON.stringify(requests[2]), /unit-test-key|原服务需求/);
+  assert.deepEqual(requests, [{ path: '/api/agent', body: { messages: [{ role: 'user', content: '订场' }] } }]);
+  run("api = async () => { throw new Error('订场助手暂时不可用。'); }");
+  await send('ask', '再试试');
+  assert.equal(log.at(-1), '订场助手暂时不可用。');
 });
 
 test('助手追问、试算、改方案只读，确认前不交易，确认后只订试算命中的场地', async () => {

@@ -7,8 +7,6 @@
   const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
   let history = [];
   let current = null;
-  let settings = {};
-  let ready = false;
   let busy = false;
 
   function bottom() {
@@ -26,74 +24,9 @@
   function progress(text = '') {
     busy = Boolean(text);
     $('agent-progress').textContent = text;
-    for (const id of ['agent-new', 'agent-tasks', 'agent-settings', 'agent-save', 'agent-cancel']) $(id).disabled = busy;
-    $('agent-send').disabled = busy || !ready;
-    input.disabled = !ready;
-    $('agent-start').hidden = !ready || $('agent-log').childElementCount > 0;
-    if ($('agent-setup').hidden) bottom();
-  }
-
-  function editSettings(editing) {
-    dialog.dataset.editing = String(editing);
-    $('agent-setup').hidden = !editing;
-    $('agent-settings').setAttribute('aria-expanded', String(editing));
-    $('agent-key').value = '';
-    $('agent-config-error').textContent = '';
-    if (editing) {
-      $('agent-url').value = settings.baseUrl || 'https://api.deepseek.com';
-      $('agent-name').value = settings.model || 'deepseek-flash';
-      $('agent-key').placeholder = settings.hasApiKey ? '已保存，留空保留原密钥' : '请输入 API Key';
-      $('agent-key-hint').textContent = '更换服务地址需重新输入密钥。本机服务可不填。';
-      $('agent-scroll').scrollTop = 0;
-      $('agent-url').focus();
-    } else if (ready) {
-      input.focus();
-    }
-  }
-
-  function applySettings(data) {
-    settings = data;
-    ready = Boolean(data.model);
-    $('agent-model').textContent = ready ? `${data.model} · ${data.host}` : '尚未配置模型';
-    editSettings(!ready);
-  }
-
-  async function configure() {
-    if (busy) return;
-    progress('正在读取模型配置…');
-    try {
-      applySettings(await api('/api/agent'));
-    } catch (error) {
-      settings = {};
-      ready = false;
-      $('agent-model').textContent = error.status === 404 ? '请重启本地服务以加载订场助手' : error.message;
-      editSettings(true);
-    } finally {
-      progress();
-      if (ready) input.focus();
-    }
-  }
-
-  async function saveSettings(event) {
-    event.preventDefault();
-    if (busy) return;
-    progress('正在保存设置…');
-    $('agent-config-error').textContent = '';
-    try {
-      const saved = await post('/api/agent/config', {
-        baseUrl: $('agent-url').value.trim(),
-        model: $('agent-name').value.trim(),
-        apiKey: $('agent-key').value.trim(),
-      });
-      applySettings(saved);
-      resetChat();
-      $('agent-model').textContent += ' · 已保存';
-    } catch (error) {
-      $('agent-config-error').textContent = error.status === 404 ? '请重启本地服务后再保存。' : error.message;
-    } finally {
-      $('agent-key').value = '';
-      progress();
-    }
+    for (const id of ['agent-new', 'agent-tasks', 'agent-send']) $(id).disabled = busy;
+    $('agent-start').hidden = $('agent-log').childElementCount > 0;
+    bottom();
   }
 
   function discard() {
@@ -176,7 +109,7 @@
   }
 
   async function chat(text, localTasks = false) {
-    if (busy || !text || (!ready && !localTasks)) return;
+    if (busy || !text) return;
     if (!localTasks) {
       if (current) say('上一份方案已撤下，未提交。', 'hint');
       discard();
@@ -262,24 +195,19 @@
     }
   }
 
-  $('agent-open').onclick = () => { dialog.showModal(); return configure(); };
+  $('agent-open').onclick = () => { dialog.showModal(); input.focus(); bottom(); };
   $('agent-close').onclick = () => dialog.close();
-  dialog.onclose = () => { $('agent-key').value = ''; };
-  $('agent-settings').onclick = () => editSettings(true);
-  $('agent-cancel').onclick = () => { editSettings(false); bottom(); };
-  $('agent-setup').onsubmit = saveSettings;
   $('agent-auto').onchange = $('agent-pay').onchange = syncCard;
   $('agent-run').onclick = run;
   card.onsubmit = e => e.preventDefault();
-  function resetChat() {
+  $('agent-new').onclick = () => {
     discard();
     history = [];
     $('agent-log').replaceChildren();
     input.value = '';
     progress();
     input.focus();
-  }
-  $('agent-new').onclick = resetChat;
+  };
   $('agent-tasks').onclick = () => chat('查看当前任务', true);
   $('agent-compose').onsubmit = e => {
     e.preventDefault();

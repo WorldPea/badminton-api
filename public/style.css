@@ -1760,8 +1760,7 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 #agent::backdrop { background: #050a1266; }
 .agent-head, .agent-editor { display: flex; align-items: center; gap: 10px; }
 .agent-head { padding: 14px 18px; border-bottom: 1px solid var(--line); }
-.agent-head > div { flex: 1; }
-.agent-head h2 { font-size: 16px; }
+.agent-head h2 { flex: 1; font-size: 16px; }
 #agent-close { font-size: 22px; border: none; padding: 2px 6px; line-height: 1; }
 #agent-scroll { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 18px; }
 #agent-start { padding-top: min(6vh, 54px); }
@@ -1769,14 +1768,6 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 #agent-start p { color: var(--muted); line-height: 1.7; margin: 8px 0 20px; }
 #agent-start button { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 13px; margin: 8px 0; border-radius: 8px; }
 #agent-start b { min-width: 4em; color: var(--ok-strong); }
-#agent-setup { display: grid; gap: 16px; }
-#agent-setup h2 { font-size: 17px; }
-#agent-setup label { color: var(--text); font-size: 13px; gap: 6px; }
-#agent-setup input { height: 38px; }
-.agent-config-actions { display: flex; justify-content: flex-end; gap: 8px; }
-#agent-config-error { color: var(--warn); }
-#agent-config-error:empty { display: none; }
-#agent[data-editing="true"] :is(#agent-start, #agent-log, #agent-card, #agent-compose, #agent-new, #agent-settings) { display: none; }
 #agent-log > div { line-height: 1.65; margin: 0 0 16px; white-space: pre-wrap; }
 #agent-log .agent-user { background: var(--sel-fill); border: 1px solid var(--line-2); border-radius: 12px 12px 2px 12px; padding: 8px 12px; margin-left: auto; width: fit-content; max-width: 88%; }
 #agent-error, .agent-warn { color: var(--warn); }

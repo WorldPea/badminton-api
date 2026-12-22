@@ -234,35 +234,11 @@
 
     <dialog id="agent" aria-labelledby="agent-title">
       <div class="agent-head">
-        <div>
-          <h2 id="agent-title">订场助手</h2>
-          <div id="agent-model" class="hint"></div>
-        </div>
-        <button type="button" class="small ghost" id="agent-settings" aria-controls="agent-setup" aria-expanded="false">模型设置</button>
+        <h2 id="agent-title">订场助手</h2>
         <button type="button" class="small ghost" id="agent-new">新对话</button>
         <button type="button" class="ghost" id="agent-close" aria-label="关闭订场助手">×</button>
       </div>
       <div id="agent-scroll">
-        <form id="agent-setup" hidden autocomplete="off">
-          <h2>模型设置</h2>
-          <label>模型地址
-            <input id="agent-url" type="url" required spellcheck="false" placeholder="https://api.deepseek.com" />
-            <span class="hint">使用 OpenAI 兼容接口，自动补全 /chat/completions。</span>
-          </label>
-          <label>模型名称
-            <input id="agent-name" required spellcheck="false" placeholder="deepseek-flash" />
-          </label>
-          <label>API Key
-            <input id="agent-key" type="password" autocomplete="new-password" spellcheck="false" />
-            <span class="hint" id="agent-key-hint"></span>
-          </label>
-          <div class="hint">密钥保存在本机 agent.local.json。保存后将开启新对话，不会修改已挂任务。</div>
-          <div role="alert" id="agent-config-error"></div>
-          <div class="agent-config-actions">
-            <button type="button" class="ghost" id="agent-cancel">取消</button>
-            <button type="submit" class="primary" id="agent-save">保存设置</button>
-          </div>
-        </form>
         <section id="agent-start">
           <h2>想什么时候打球？</h2>
           <p>告诉我日期、时段、场地顺序和块数。可以接着补充条件，确认前不会建单或挂任务。</p>
@@ -290,7 +266,7 @@
           <textarea id="agent-input" maxlength="800" rows="2" aria-label="订场消息" placeholder="输入需求，或继续修改上一份方案…" autofocus></textarea>
           <button id="agent-send" class="primary" type="submit">发送</button>
         </div>
-        <div class="hint">对话会发给所配模型。请勿输入手机号、订单号或密钥。</div>
+        <div class="hint">对话会发送给 AI 服务。请勿输入手机号、订单号或密钥。</div>
       </form>
     </dialog>
     <div id="toast" class="toast"></div>

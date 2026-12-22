@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
 import { createApi, type MatrixCourt } from './api.ts';
-import { agentReply, loadAgentSettings, saveAgentSettings, visibleAgentSettings } from './agent.ts';
+import { agentReply, loadAgentSettings } from './agent.ts';
 import {
   loadConfig,
   loadCredentials,
@@ -271,13 +271,9 @@ function visibleTask({ accountKey, mobile, ...visible }: Task) {
 }
 
 const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
-  'GET /api/agent': async () => visibleAgentSettings(loadAgentSettings()),
-  'POST /api/agent/config': async (body) => saveAgentSettings(body),
-
   'POST /api/agent': async (body) => {
-    const settings = loadAgentSettings();
-    if (!settings) throw new Error('请先在项目根目录配置 agent.local.json。');
-    return agentReply(settings, loadConfig(), body.messages);
+    if (!body || !Array.isArray(body.messages) || Object.keys(body).length !== 1) throw new Error('请只提交对话消息。');
+    return agentReply(loadAgentSettings(), loadConfig(), body.messages);
   },
 
   'GET /api/state': async () => {

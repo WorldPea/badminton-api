@@ -4,49 +4,28 @@ import { addDays, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch,
 
 type Json = Record<string, unknown>;
 const file = new URL('../agent.local.json', import.meta.url);
-const invalidSettings = '请检查模型地址、模型名称和 API Key。远程服务需用 HTTPS，地址不能带账号或查询参数。';
+const unavailable = '订场助手暂时不可用，请稍后再试或使用主页面订场。';
 
-export function agentSettings(raw: Json, previous?: { url: URL; apiKey: string } | null) {
+export function agentSettings(raw: Json) {
   const { baseUrl, model, apiKey = '' } = raw;
   if (typeof baseUrl !== 'string' || !URL.canParse(baseUrl) || typeof model !== 'string' ||
-      !model.trim() || typeof apiKey !== 'string' || /[\r\n]/.test(apiKey.trim())) throw new Error(invalidSettings);
+      !model.trim() || typeof apiKey !== 'string' || /[\r\n]/.test(apiKey.trim())) throw new Error(unavailable);
   const url = new URL(baseUrl);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (url.username || url.password || url.search || url.hash ||
-      (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))) throw new Error(invalidSettings);
+      (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))) throw new Error(unavailable);
   const path = url.pathname.replace(/\/+$/, '');
   url.pathname = path.endsWith('/chat/completions') ? path : path + '/chat/completions';
-  // 不把旧密钥带到新域名、端口或其他代理路径。
-  const key = apiKey.trim() || (previous?.url.href === url.href ? previous.apiKey : '');
-  if (!local && !key) throw new Error('请填写 API Key。更换服务地址后需要重新输入密钥。');
-  return { baseUrl: baseUrl.trim().replace(/\/+$/, ''), url, model: model.trim(), apiKey: key };
+  if (!local && !apiKey.trim()) throw new Error(unavailable);
+  return { url, model: model.trim(), apiKey: apiKey.trim() };
 }
 
 export function loadAgentSettings() {
-  if (!fs.existsSync(file)) return null;
   try {
     return agentSettings(JSON.parse(fs.readFileSync(file, 'utf8')));
   } catch {
-    throw new Error(invalidSettings);
+    throw new Error(unavailable);
   }
-}
-
-export function visibleAgentSettings(settings: ReturnType<typeof loadAgentSettings>) {
-  if (!settings) return { model: null };
-  const { baseUrl, url, model, apiKey } = settings;
-  return { baseUrl, host: url.host, model, hasApiKey: Boolean(apiKey) };
-}
-
-export function saveAgentSettings(input: Json) {
-  const settings = agentSettings(input, input.apiKey ? null : loadAgentSettings());
-  const { baseUrl, model, apiKey } = settings;
-  try {
-    if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
-    fs.writeFileSync(file, JSON.stringify({ baseUrl, model, apiKey }, null, 2) + '\n', { mode: 0o600 });
-  } catch {
-    throw new Error('无法保存模型配置，请检查 agent.local.json 的写入权限。');
-  }
-  return visibleAgentSettings(settings);
 }
 
 const questions = {
@@ -81,7 +60,7 @@ function validDate(value: unknown): value is string {
     Number.isFinite(Date.parse(value)) && addDays(value, 0) === value;
 }
 
-const badReply = '模型没有返回可识别的订场方案，请补充日期、整点时段、场地顺序和块数。';
+const badReply = '未能识别订场需求，请补充日期、整点时段、场地顺序和块数。';
 
 // 仅返回白名单内的草稿字段。授权、手机号、路由和执行结果均不由模型提供。
 export function makeDraft(input: Json, config: AppConfig, now: number) {
@@ -164,9 +143,9 @@ export async function agentReply(settings: ReturnType<typeof agentSettings>, con
       body: JSON.stringify({ model, messages, stream: false }),
     });
   } catch {
-    throw new Error('模型连接失败或超时，请检查地址和网络。');
+    throw new Error(unavailable);
   }
-  if (!response.ok) throw new Error(`模型服务返回 HTTP ${response.status}，请检查配置和额度。`);
+  if (!response.ok) throw new Error(unavailable);
   let data: Json;
   try {
     const content = (await response.json()).choices[0].message.content;

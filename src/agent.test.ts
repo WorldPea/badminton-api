@@ -91,7 +91,7 @@ test('模型可请求追问和查任务，但不能编造执行结果；时间�
   assert.equal(expired.action, 'ask');
   assert.ok('text' in expired && typeof expired.text === 'string');
   assert.match(expired.text, /开抢时刻/);
-  await assert.rejects(reply({ ...base, confirm: true, cardPay: true }), /没有返回可识别/);
+  await assert.rejects(reply({ ...base, confirm: true, cardPay: true }), /未能识别订场需求/);
   const full = agentSettings({ baseUrl: 'https://example.test/v1/chat/completions', model: 'demo', apiKey: 'test' });
   assert.equal(full.url.href, settings.url.href);
 });
