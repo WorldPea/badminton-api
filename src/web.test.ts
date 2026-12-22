@@ -481,9 +481,9 @@ async function agentPage() {
         const params = {date:'2099-12-19',window:['14:00','16:00'],courts:['B7','B4'],courtsNeeded:1,maxPrice:250};
         if (action === 'release') Object.assign(params,{mode:action,daysBefore:2,at:'07:00:00'});
         if (action === 'watch') Object.assign(params,{mode:action,intervalMs:10000,until:'2099-12-18T15:00'});
-        return {action,params,stadiumId:2158,expiresAt:Date.parse('2099-12-17'),timing:params.mode ? '测试时刻' : ''};
+        const inventory = params.mode ? undefined : {status:'available',available:['B4'],selected:['B4'],totalPrice:25000,cardPrice:22000};
+        return {action,params,inventory,stadiumId:2158,expiresAt:Date.parse('2099-12-17'),timing:params.mode ? '测试时刻' : ''};
       }
-      if (path === '/api/preview') return {selection:{cells:[{court:'B4'},{court:'B4'}],totalPrice:25000,window:body.window}};
       if (path === '/api/book') return {order:{status:'UNPAID'},paymentUnknown:true};
       if (path === '/api/task') return {task:{id:'task1',...body,maxPrice:25000}};
       throw new Error(path);
@@ -519,15 +519,16 @@ test('助手追问、试算、改方案只读，确认前不交易，确认后�
   assert.equal(el('agent-card').hidden, true);
   assert.deepEqual(requests[1].body.messages.map((m:any) => m.content), ['订场','哪天？','周六下午两点到四点']);
   await send('book', '就订一块');
-  assert.deepEqual(requests.map(r => r.path), ['/api/agent','/api/agent','/api/preview','/api/agent','/api/preview']);
+  assert.deepEqual(requests.map(r => r.path), ['/api/agent','/api/agent','/api/agent']);
   assert.doesNotMatch(JSON.stringify(requests), /13800000000|试算命中/);
   assert.match(el('agent-summary').textContent, /仅订 B4/);
+  assert.match(el('agent-summary').textContent, /储值卡试算 ¥220 · 约 8.8 折/);
   run('const originalConfirm = confirm; confirm = () => false');
   await execute();
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 3);
   run('confirm = originalConfirm');
   await Promise.all([execute(), execute()]);
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 4);
   const book = requests.at(-1)!;
   assert.equal(book.path, '/api/book');
   assert.deepEqual(book.body.courts, ['B4']);
@@ -579,7 +580,7 @@ test('助手请求丢失时撤下原方案，不能重复点击提交', async ()
   await execute();
   await execute();
   assert.equal(run('attempts'), 1);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 1);
   assert.match(log.at(-1)!, /核对原订单/);
 });
 
@@ -599,4 +600,79 @@ test('查看当前任务走本地查询，提示未知订单，任务信息不�
   await send('watch', '改成捡漏');
   assert.equal(requests.length, 2);
   assert.doesNotMatch(JSON.stringify(requests[1].body), /private-|结果未知|A4/);
+});
+
+test('组合查询只展示实时结果和固定的捡漏草稿，确认前不挂任务', async () => {
+  const { el, run, requests, send, execute } = await agentPage();
+  run(`const normalApi = api;
+    api = async (path, options) => {
+      const data = await normalApi(path, options);
+      if (path === '/api/agent') {
+        data.params.courtsNeeded = 2;
+        data.inventory = {status:'insufficient',available:['B7'],selected:[]};
+      }
+      return data;
+    }`);
+  await send('watch', '有两块就订，不够就挂捡漏');
+  assert.match(el('agent-summary').textContent, /全程可订 1 块[\s\S]*凑不够 2 块/);
+  assert.equal(el('agent-auto').checked, false);
+  assert.equal(requests.length, 1);
+  await execute();
+  assert.equal(requests[1].path, '/api/task');
+  assert.equal(requests[1].body.confirm, false);
+  assert.equal(requests[1].body.courtsNeeded, 2);
+  assert.deepEqual(requests[1].body.courts, ['B7', 'B4']);
+  assert.equal(requests[1].body.inventory, undefined);
+});
+
+test('本地订单和退款预览按当前账号和日期匹配，不回传订单号或触发退款', async () => {
+  const { el, run, requests, log, send, execute } = await agentPage();
+  run(`const originalApi=api;
+    const paths=[];
+    api=async (path, options)=>{
+      paths.push(path);
+      if(path==='/api/orders')return {account:'mine',orders:[
+        {account:'mine',orderId:'private-id',date:'2099-12-19',courts:['A5'],window:['14:00','16:00'],status:'PAID'},
+        {account:'other',orderId:'other-id',date:'2099-12-19',courts:['A7'],window:['14:00','16:00'],status:'PAID'},
+      ]};
+      if(path==='/api/refund/preview?id=private-id')return {order:{status:'PAID'},items:[
+        {refundStatus:'NONE',refundMoney:16000},{refundStatus:'FULLY',refundMoney:99900}]};
+      const reply=await originalApi(path,options);
+      if(action==='refundPreview'||action==='orders')return {action,date:'2099-12-19'};
+      return reply;
+    }`);
+  await send('orders','最近的订单');
+  await send('refundPreview','核对可退金额');
+  assert.match(log.join(' '),/A5[\s\S]*预计可退 ¥160/);
+  assert.doesNotMatch(log.join(' '),/private-id|other-id|A7/);
+  assert.equal(el('agent-review').hidden,false);
+  await execute();
+  await send('ask', '你好');
+  assert.equal(el('agent-review').hidden,true);
+  assert.doesNotMatch(JSON.stringify(requests), /private-id|other-id|A5|A7|可退 ¥160/);
+  assert.equal(run("paths.includes('/api/cancel')"), false);
+});
+
+test('取消预览及场馆、登录、规则查询由本地页面完成，不执行写入', async () => {
+  const { el, run, requests, log, send, execute } = await agentPage();
+  run(`state.config.release={daysBefore:2,time:'07:00:00'};
+    state.header.stadium={name:'测试馆',address:'测试地址',workdayTime:'08:00',weekendTime:'09:00'};
+    const localPaths=[];
+    api=async (path,options)=>{
+      if(path==='/api/agent') {
+        $('agent').request(path,options.body);
+        return {action,date:'2099-12-19'};
+      }
+      localPaths.push(path);
+      if(path==='/api/state')return {credentials:{source:'private-source'}};
+      if(path==='/api/tasks')return {tasks:[{date:'2099-12-19',status:'waiting',mode:'release',releaseAt:Date.now(),
+        id:'private-task',plan:{windows:[['14:00','16:00']],courts:['A4'],courtsNeeded:1}}]};
+      throw new Error(path);
+    }`);
+  for (const a of ['stadium','rules','login','cancelTaskPreview']) await send(a);
+  assert.match(log.join(' '), /测试地址[\s\S]*提前 2 天[\s\S]*登录态可用[\s\S]*尚未取消/);
+  assert.equal(el('agent-review').hidden,false);
+  await execute();
+  assert.equal(run('localPaths.join()'),'/api/state,/api/tasks');
+  assert.doesNotMatch(JSON.stringify(requests),/private-|测试地址|A4/);
 });

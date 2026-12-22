@@ -244,9 +244,10 @@
           <p>告诉我日期、时段、场地顺序和块数。可以接着补充条件，确认前不会建单或挂任务。</p>
           <button type="button" data-example="帮我订明天 20–22 点的一块场，按 B7、B6、B5 顺序，原价不超过 250 元"><b>立即订场</b>明晚 8 点，优先 B7</button>
           <button type="button" data-example="挂下周六 14–16 点的定时抢场，按 B7、B6、B4 顺序要两块，提前 2 天早上 7 点开抢，原价总计上限 500 元"><b>定时抢场</b>下周六下午，连打两小时</button>
-          <button type="button" data-example="捡漏后天 20–22 点的一块场，按 B7、B6 顺序，每 10 秒查一次"><b>捡漏</b>后天晚上，盯 B7、B6</button>
+          <button type="button" data-example="查后天 20–22 点，按 B7、B6、B4 顺序要两块场，原价合计不超过 500 元。够两块就订，不够就捡漏，每 10 秒查一次。"><b>先查再订</b>后天晚上，凑不够两块就捡漏</button>
         </section>
         <div id="agent-log" role="log" aria-label="对话记录"></div>
+        <button type="button" id="agent-review" hidden></button>
         <form id="agent-card" hidden autocomplete="off">
           <div id="agent-summary"></div>
           <label>整单原价上限（元）<input id="agent-max" type="number" min="0.01" step="0.01" /></label>
@@ -266,7 +267,7 @@
           <textarea id="agent-input" maxlength="800" rows="2" aria-label="订场消息" placeholder="输入需求，或继续修改上一份方案…" autofocus></textarea>
           <button id="agent-send" class="primary" type="submit">发送</button>
         </div>
-        <div class="hint">对话会发送给 AI 服务。请勿输入手机号、订单号或密钥。</div>
+        <div class="hint">AI 会收到对话，按需收到余场数量和报价。请勿输入手机号、订单号或密钥。</div>
       </form>
     </dialog>
     <div id="toast" class="toast"></div>

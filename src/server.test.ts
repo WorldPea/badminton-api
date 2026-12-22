@@ -81,12 +81,26 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
       calls++;
       let body = '';
       for await (const chunk of req) body += chunk;
-      assert.equal(JSON.parse(body).model, 'test');
+      const input = JSON.parse(body);
+      assert.equal(input.model, 'test');
+      assert.equal(input.tool_choice, 'required');
+      assert.ok(input.tools.every((t: any) => t.type === 'function'));
       assert.equal(req.url, '/v1/chat/completions');
       assert.equal(req.headers.authorization, 'Bearer fake-key');
       const { confirm, ...plan } = base;
-      const content = JSON.stringify({ ...plan, action: 'release' });
-      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      const last = input.messages.at(-1);
+      const name = calls === 1 ? 'prepareReleaseTask' : calls === 2 ? 'queryAvailableCourts'
+        : calls === 3 ? 'queryCardPrice' : 'prepareBooking';
+      if (calls > 2) {
+        assert.equal(last.role, 'tool');
+        assert.equal(last.tool_call_id, 'call-' + (calls - 1));
+        assert.doesNotMatch(last.content, /fake|test|13800000000|reserveId|mobile|cardId/);
+        assert.equal(JSON.parse(last.content).totalYuan, 250);
+        if (calls === 4) assert.equal(JSON.parse(last.content).cardYuan, 220);
+      }
+      const message = { tool_calls: [{ id: 'call-' + calls, type: 'function',
+        function: { name, arguments: JSON.stringify(calls <= 2 ? plan : {}) } }] };
+      res.end(JSON.stringify({ choices: [{ message }] }));
     });
     model.listen(0, '127.0.0.1');
     await once(model, 'listening');
@@ -108,6 +122,13 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     assert.equal(calls, 1);
     assert.equal(reply.data.params.mode, 'release');
     assert.doesNotMatch(JSON.stringify(reply.data), /fake-key|confirm|cardPay|mobile/);
+    const composite = await request('agent', { messages:[{role:'user', content:'先查余场、卡价，有场就订'}] });
+    assert.equal(composite.status, 200, composite.data.error);
+    assert.equal(calls, 4);
+    assert.equal(composite.data.action, 'book');
+    assert.deepEqual(composite.data.inventory.selected, ['B3']);
+    assert.equal(composite.data.inventory.cardPrice, 22000);
+    assert.doesNotMatch(JSON.stringify(composite.data), /fake-key|confirm|cardPay|mobile|reserveId|discountItems/);
     assert.deepEqual((await request('tasks')).data.tasks, []);
     assert.deepEqual(writes, []);
   });

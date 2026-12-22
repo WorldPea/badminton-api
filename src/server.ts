@@ -273,7 +273,15 @@ function visibleTask({ accountKey, mobile, ...visible }: Task) {
 const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
   'POST /api/agent': async (body) => {
     if (!body || !Array.isArray(body.messages) || Object.keys(body).length !== 1) throw new Error('请只提交对话消息。');
-    return agentReply(loadAgentSettings(), loadConfig(), body.messages);
+    const config = loadConfig();
+    let api: ReturnType<typeof createApi> | undefined;
+    const readApi = () => api ??= client().api;
+    return agentReply(loadAgentSettings(), config, body.messages, {
+      reads: {
+        matrix: date => fetchMatrix(readApi(), config, date),
+        quote: async (date, cells) => (await cardDiscount(readApi(), config, cells, date, () => {}))?.discountedPrice ?? null,
+      },
+    });
   },
 
   'GET /api/state': async () => {

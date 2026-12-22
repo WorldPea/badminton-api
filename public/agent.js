@@ -1,8 +1,9 @@
-// 对话只保留在本页。模型只看需求与草稿，不回传库存、任务、订单或付款结果。
+// 任务、订单和账号信息只在本地页面展示，不加入模型上下文。
 (() => {
   const dialog = $('agent');
   const input = $('agent-input');
   const card = $('agent-card');
+  const review = $('agent-review');
   const names = { preview: '试算', book: '立即订场', release: '定时抢场', watch: '捡漏' };
   const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
   let history = [];
@@ -31,17 +32,31 @@
 
   function discard() {
     current = null;
+    review.hidden = true;
+    review.onclick = null;
     card.hidden = true;
     card.reset();
     $('agent-error').textContent = '';
   }
 
-  async function listTasks() {
-    const { tasks } = await api('/api/tasks');
+  // 取消、退款只定位到原页面，确认和执行仍使用原有流程。
+  function reviewAt(label, locate) {
+    review.hidden = false;
+    review.textContent = label;
+    review.onclick = () => {
+      if (busy) return;
+      dialog.close();
+      locate().scrollIntoView({ block: 'center' });
+    };
+  }
+
+  async function listTasks(date, cancel = false) {
+    const { tasks: all } = await api('/api/tasks');
+    const tasks = all.filter(t => !date || t.date === date);
     const pending = tasks.filter(isUnknownTask);
     const active = tasks.filter(isActiveTask);
     const lines = pending.map(t => `${t.date} · ${t.paymentUnknown ? '支付' : '建单'}结果未知，请先核对原订单，勿重复提交。`);
-    lines.push(active.length ? `当前有 ${active.length} 个进行中的任务` : '当前没有等待或运行中的任务。');
+    lines.push((date ? date + ' · ' : '') + (active.length ? `当前有 ${active.length} 个进行中的任务` : '当前没有等待或运行中的任务。'));
     for (const task of active) {
       const watch = task.mode === 'watch';
       const when = watch ? `盯到 ${clockText(task.until, true)}` : `${clockText(task.releaseAt, true)} 开抢`;
@@ -51,6 +66,62 @@
       lines.push(`${task.date} · ${watch ? '捡漏' : '定时'} · ${when}\n${plan.windows.map(windowText).join(' / ')} · ${policy}\n${courts}`);
     }
     say(lines.join('\n\n'));
+    if (!cancel || !active.length) return;
+    if (active.length !== 1 || active[0].creatingAt) return say('存在多个任务或正在建单，请到任务列表逐一核对。未取消任务。');
+    const task = active[0];
+    say('尚未取消。请在任务列表核对后点击取消。');
+    reviewAt('去核对待取消的任务', () => {
+      setBookMode(task.mode === 'watch' ? 'watch' : 'schedule');
+      return document.querySelector(`[data-task="${CSS.escape(task.id)}"]`) || $('tasks-panel');
+    });
+  }
+
+  async function listOrders(date, refund) {
+    const data = await api('/api/orders');
+    if (!data.account) return say('无法核对当前账号，请先检查登录态。');
+    const orders = data.orders.filter(o => o.account === data.account && (!date || o.date === date));
+    if (!orders.length) return say('最近的本地记录中没有匹配当前账号和日期的订单。');
+    const lines = orders.map(o => {
+      const live = state.orderLive.get(o.orderId)?.order;
+      const status = live ? '上次同步为' + liveStatus(live).text
+        : o.cardPay?.unknown ? '支付结果未知，请先核对原单' : '建单时为' + orderStatus(o.status).text;
+      return `${o.date} · ${o.window.join('–')} · ${o.courts.join('、')} · ${status}`;
+    });
+    say(lines.join('\n'));
+    if (!refund) return;
+    if (orders.length === 1) {
+      const { order, items } = await api('/api/refund/preview?id=' + encodeURIComponent(orders[0].orderId));
+      if (order.status !== 'PAID' || isTerminalOrder(order)) return say('订单当前为' + liveStatus(order).text + '，未申请退款。');
+      const refundable = items.filter(i => i.refundStatus === 'NONE');
+      if (!refundable.length) return say('当前没有可退场次。');
+      say(`预计可退 ${money(refundable.reduce((sum, i) => sum + i.refundMoney, 0))}，提交前须重新核对。未申请退款。`);
+    } else say('当天有多张订单，请先选择要处理的原订单。未申请退款。');
+    reviewAt('去最近订单核对', () => $('orders'));
+  }
+
+  async function showLocalView({ action, date }) {
+    if (action === 'tasks' || action === 'cancelTaskPreview') return listTasks(date, action === 'cancelTaskPreview');
+    if (action === 'orders' || action === 'refundPreview') return listOrders(date, action === 'refundPreview');
+    if (action === 'login') {
+      try {
+        const { credentials } = await api('/api/state');
+        return say(credentials ? '已通过场馆查询，当前登录态可用。' : '没有登录态，请先登录。');
+      } catch {
+        return say('当前无法通过场馆查询验证登录态，请检查登录和网络。');
+      }
+    }
+    if (action === 'stadium') {
+      const { stadium } = state.header || await api('/api/state');
+      return say([stadium.name, stadium.address, stadium.workdayTime && '工作日 ' + stadium.workdayTime,
+        stadium.weekendTime && '周末 ' + stadium.weekendTime].filter(Boolean).join('\n'));
+    }
+    if (action === 'rules') {
+      const cfg = state.config;
+      return say('每次选一个连续整点时段，每块全程同场，需凑足指定块数。任务默认只探路，自动建单和扣卡须分别确认。' +
+        (cfg ? `\n本机默认提前 ${cfg.release.daysBefore} 天 ${cfg.release.time} 开抢，原价上限 ${money(cfg.maxPrice)}。` : '') +
+        '\n捡漏默认工作日在开场前 24 小时 10 分钟截止，周末按最后一小时开场前 24 小时截止。已过默认截止则盯到开场。');
+    }
+    throw new Error('未能识别操作，请重新描述。');
   }
 
   function syncCard() {
@@ -74,8 +145,8 @@
     bottom();
   }
 
-  async function showDraft(draft) {
-    const { action, timing, params } = draft;
+  function showDraft(draft) {
+    const { action, timing, params, inventory } = draft;
     const { date, window, courts, courtsNeeded } = params;
     const venue = state.header?.stadium?.name;
     if (!venue || state.config?.stadiumId !== draft.stadiumId) throw new Error('请先刷新主页面，核对登录态和场馆。');
@@ -84,20 +155,26 @@
       venue, `${courtsNeeded} 块 · 全程同场 · ${courts.join(' › ')}`,
     ];
     if (timing) summary.push(timing);
-    if (action === 'book' || action === 'preview') {
-      progress('正在试算实时余场…');
-      if (action === 'preview') say(summary.join('\n'));
-      const { selection } = await post('/api/preview', params);
-      const selected = [...new Set(selection.cells.map(c => c.court))];
-      if (selected.length !== courtsNeeded || selected.some(c => !courts.includes(c)) ||
-          selection.window.join('-') !== window.join('-')) throw new Error('试算结果与条件不符，请重新核对。');
-      const total = selection.totalPrice / 100;
-      const result = `试算命中 ${selected.join('、')}，原价合计 ${money(selection.totalPrice)}`;
-      if (params.maxPrice != null && total > params.maxPrice) return say(result + '，超过原价上限。未建单。', 'agent-warn');
-      if (action === 'preview') return say(result + '。仅试算，未锁场。');
+    if (!inventory && (action === 'preview' || action === 'book')) throw new Error('未收到试算结果，请重新查询。');
+    if (inventory) {
+      const { status, available, selected, totalPrice, cardPrice } = inventory;
+      if (action !== 'book') summary.push(`全程可订 ${available.length} 块${available.length ? ' · ' + available.join('、') : ''}`);
+      if (status === 'notOnSale') summary.push('所选场次尚未全部开售。');
+      if (status === 'insufficient') summary.push(`凑不够 ${courtsNeeded} 块，保留原条件。`);
+      if (selected.length) summary.push(`${action === 'book' ? '仅订' : '试算命中'} ${selected.join('、')} · 原价合计 ${money(totalPrice)}`);
+      if (cardPrice !== undefined) summary.push(cardPrice == null ? '未获取到合格的储值卡报价。'
+        : `储值卡试算 ${money(cardPrice)} · 约 ${+(10 * cardPrice / totalPrice).toFixed(2)} 折，试算不扣款。`);
+      if (status === 'overBudget') return say(summary.join('\n') + '\n超过原价上限。未建单。', 'agent-warn');
+      if (action === 'preview') return say(summary.join('\n') + '\n仅试算，未锁场。');
+    }
+    if (action === 'book') {
+      const { selected, totalPrice } = inventory;
+      if (inventory.status !== 'available' || !Number.isSafeInteger(totalPrice) || totalPrice <= 0 ||
+          new Set(selected).size !== courtsNeeded || selected.length !== courtsNeeded || selected.some(c => !courts.includes(c)) ||
+          (params.maxPrice != null && totalPrice / 100 > params.maxPrice)) throw new Error('试算结果与条件不符，请重新核对。');
       // 复查库存时只允许试算命中的场地，缺任意一块即失败。
-      summary.push(`仅订 ${selected.join('、')} · 试算原价 ${money(selection.totalPrice)} · 未锁场`);
-      draft = { ...draft, params: { ...params, courts: selected, maxPrice: params.maxPrice ?? total } };
+      summary.push('尚未锁场，提交时会复查这组场地。');
+      draft = { ...draft, params: { ...params, courts: selected, maxPrice: params.maxPrice ?? totalPrice / 100 } };
     }
     if (draft.expiresAt <= nowMs()) throw new Error('方案时间已过，请重新指定时间。');
     current = { ...draft, venue };
@@ -116,12 +193,18 @@
       input.value = '';
     }
     say(text, 'agent-user');
-    progress(localTasks ? '正在读取任务…' : '正在整理订场条件…');
+    progress(localTasks ? '正在读取任务…' : '正在解析需求，按需查询场次…');
     try {
       if (localTasks) return await listTasks();
       const messages = [...history.slice(-10), { role: 'user', content: text }];
       const reply = await post('/api/agent', { messages });
-      if (reply.action === 'tasks') return await listTasks();
+      if (reply.action !== 'ask' && !Object.hasOwn(names, reply.action)) {
+        try {
+          return await showLocalView(reply);
+        } catch {
+          return say('未能完成查询，请在主页面核对。未执行交易。', 'agent-warn');
+        }
+      }
       if (reply.action === 'ask') {
         say(reply.text);
         history = [...messages, { role: 'assistant', content: reply.text }];
@@ -130,7 +213,7 @@
         const context = [names[reply.action], p.date, p.window.join('–'), p.courts.join(' › '), p.courtsNeeded + ' 块',
           p.maxPrice ? '原价上限 ' + p.maxPrice + ' 元' : '', reply.timing].filter(Boolean).join('，');
         history = [...messages, { role: 'assistant', content: context }];
-        await showDraft(reply);
+        showDraft(reply);
       }
     } catch (error) {
       say(error.message, 'agent-warn');
