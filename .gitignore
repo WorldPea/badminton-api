@@ -1,4 +1,5 @@
 data/
+agent.local.json
 node_modules/
 *.har
 *.log

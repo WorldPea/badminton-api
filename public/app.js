@@ -527,19 +527,23 @@ function formPayload() {
   };
 }
 
-function confirmBooking(payload, action) {
+function confirmBooking(payload, action, options = {
+  cardPay: $('card-pay').checked,
+  allowFullPrice: $('allow-full-price').checked,
+  maxCardPayment: Number($('card-max').value),
+}, warn = toast) {
   const validAmount = (n) => Number.isFinite(n) && n > 0 && Math.round(n * 100) / 100 === n;
   if (!validAmount(payload.maxPrice) || !(payload.maxPrice <= state.config?.maxPrice / 100)) {
-    toast(`原价上限必须大于 0，最多两位小数，且不超过配置的 ${money(state.config?.maxPrice)}`);
+    warn(`原价上限必须大于 0，最多两位小数，且不超过配置的 ${money(state.config?.maxPrice)}`);
     return false;
   }
-  payload.cardPay = payload.confirm && $('card-pay').checked;
-  payload.allowFullPrice = !payload.cardPay || $('allow-full-price').checked;
+  payload.cardPay = payload.confirm && options.cardPay;
+  payload.allowFullPrice = !payload.cardPay || options.allowFullPrice;
   if (!payload.confirm) return true;
   if (payload.cardPay) {
-    payload.maxCardPayment = Number($('card-max').value);
+    payload.maxCardPayment = options.maxCardPayment;
     if (!state.config.cardPay || !validAmount(payload.maxCardPayment) || payload.maxCardPayment > payload.maxPrice) {
-      toast('请检查储值卡授权。扣款上限必须大于 0，最多两位小数，且不超过原价上限');
+      warn('请检查储值卡授权。扣款上限必须大于 0，最多两位小数，且不超过原价上限');
       return false;
     }
   }
@@ -612,6 +616,12 @@ async function onPreview() {
   }
 }
 
+function bookingStatus(data) {
+  const paid = data.cardPay?.paid || data.order.status === 'PAID';
+  const unknown = !paid && (data.paymentUnknown || data.persistenceError || data.cardPay?.unknown || data.order.status !== 'UNPAID');
+  return { paid, unknown };
+}
+
 async function onBook() {
   if ($('book').disabled) return;
   const payload = { ...formPayload(), confirm: true, maxPrice: Number($('book-max').value) };
@@ -628,8 +638,7 @@ async function onBook() {
   try {
     const data = await api('/api/book', { method: 'POST', body: JSON.stringify(payload) });
     const order = data.order;
-    const paid = data.cardPay?.paid || order.status === 'PAID';
-    const unknown = !paid && (data.paymentUnknown || data.persistenceError || data.cardPay?.unknown || order.status !== 'UNPAID');
+    const { paid, unknown } = bookingStatus(data);
     const status = paid ? '已支付' : unknown ? '支付结果未知' : '待支付';
     box.className = unknown ? 'result err' : 'result ok';
     box.innerHTML = `<div class="order-card">

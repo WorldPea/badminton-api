@@ -65,6 +65,59 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const base = { date: '2099-12-19', window: ['14:00','16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
+  await ctx.test('助手只生成方案，配置可重读，密钥不回显，聊天本身不挂任务或建单', async (t) => {
+    const file = path.join(dir, 'agent.local.json');
+    const messages = [{ role: 'user', content: '定时抢场' }];
+    assert.deepEqual((await request('agent')).data, { model: null });
+    assert.equal((await request('agent', { messages })).status, 400);
+    const model = http.createServer((req, res) => {
+      assert.equal(req.url, '/v1/chat/completions');
+      assert.equal(req.headers.authorization, 'Bearer fake-key');
+      const { confirm, ...plan } = base;
+      const content = JSON.stringify({ ...plan, action: 'release' });
+      res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+    });
+    model.listen(0, '127.0.0.1');
+    await once(model, 'listening');
+    t.after(() => { model.close(); fs.unlinkSync(file); });
+    const addr = model.address();
+    assert.ok(addr && typeof addr === 'object');
+    const host = '127.0.0.1:' + addr.port;
+    const baseUrl = 'http://' + host + '/v1';
+    const settings = { baseUrl, model: 'test', apiKey: 'fake-key' };
+    const saved = await request('agent/config', settings);
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.data, { baseUrl, host, model: 'test', hasApiKey: true });
+    assert.deepEqual((await request('agent')).data, saved.data);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(read(), settings);
+    for (const patch of [
+      { baseUrl:'https://example.test/v1', apiKey:'' }, { baseUrl:'http://example.test/v1' },
+      { baseUrl:baseUrl + '?key=test' }, { model:' ' }, { apiKey:1 },
+    ]) {
+      const rejected = await request('agent/config', { ...settings, ...patch });
+      assert.equal(rejected.status, 400);
+      assert.doesNotMatch(JSON.stringify(rejected.data), /fake-key/);
+      assert.deepEqual(read(), settings);
+    }
+    const changed = await request('agent/config', { baseUrl:baseUrl + '/', model:'edited', apiKey:'' });
+    assert.deepEqual(changed.data, { ...saved.data, model:'edited' });
+    assert.deepEqual(read(), { ...settings, model:'edited' });
+    const reply = await request('agent', { messages, confirm: true, cardPay: true });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.data.params.mode, 'release');
+    assert.doesNotMatch(JSON.stringify(reply.data), /fake-key|confirm|cardPay|mobile/);
+    const other = await request('agent/config', { baseUrl:baseUrl + '/other', model:'local', apiKey:'' });
+    assert.equal(other.data.hasApiKey, false);
+    assert.equal(read().apiKey, '');
+    const replaced = await request('agent/config', { ...settings, apiKey:'replacement-key' });
+    assert.equal(replaced.data.hasApiKey, true);
+    assert.doesNotMatch(JSON.stringify(replaced.data), /replacement-key/);
+    assert.equal(read().apiKey, 'replacement-key');
+    assert.deepEqual((await request('tasks')).data.tasks, []);
+    assert.deepEqual(writes, []);
+  });
   const weekend = { ...base, window: undefined, windows: [['14:00','16:00'],['10:00','12:00'],['12:00','14:00'],['16:00','18:00']],
     zoneFirst: true, fast: true, cardPay: true, maxCardPayment: 220, allowFullPrice: false };
   await ctx.test('未开售场次分别返回库存与锁定状态，缺失或异常库存未知，不改变可订状态', async () => {

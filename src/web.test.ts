@@ -453,3 +453,169 @@ test('指定组合只展开前五个，单场兜底顺序可查，备单期间�
   run("taskUI('priority').courtsOpen = true");
   assert.match(run('cardHTML(priority)'), /B4 12:00–14:00.*B2 12:00–14:00/);
 });
+
+async function agentPage() {
+  const { run, el, check, questions } = page('now');
+  const log: string[] = [];
+  const requests: { path: string; body: any }[] = [];
+  el('agent-log').appendChild = (line: any) => log.push(line.textContent);
+  el('agent-log').replaceChildren = () => { log.length = 0; };
+  el('agent-card').reset = () => {
+    for (const id of ['agent-auto', 'agent-fast', 'agent-pay']) el(id).checked = false;
+    el('agent-limit').value = '';
+  };
+  el('agent-input').focus = () => {};
+  el('agent-url').focus = () => {};
+  el('agent').showModal = () => {};
+  el('agent').request = (path: string, body: string) => requests.push({ path, body: JSON.parse(body) });
+  run(`
+    document.createElement = () => ({});
+    state.header = { stadium: { name:'测试馆' } };
+    state.config.stadiumId = 2158;
+    let action = 'book';
+    api = async (path, options) => {
+      if (!options) return { model: 'demo', baseUrl: 'http://localhost/v1', host:'localhost', hasApiKey: true };
+      const body = JSON.parse(options.body);
+      $('agent').request(path, options.body);
+      if (path === '/api/agent/config') return {model:body.model,baseUrl:body.baseUrl,host:'localhost',hasApiKey:true};
+      if (path === '/api/agent') {
+        if (action === 'ask') return {action, text:'哪天？'};
+        const params = {date:'2099-12-19',window:['14:00','16:00'],courts:['B7','B4'],courtsNeeded:1,maxPrice:250};
+        if (action === 'release') Object.assign(params,{mode:action,daysBefore:2,at:'07:00:00'});
+        if (action === 'watch') Object.assign(params,{mode:action,intervalMs:10000,until:'2099-12-18T15:00'});
+        return {action,params,stadiumId:2158,expiresAt:Date.parse('2099-12-17'),timing:params.mode ? '测试时刻' : ''};
+      }
+      if (path === '/api/preview') return {selection:{cells:[{court:'B4'},{court:'B4'}],totalPrice:25000,window:body.window}};
+      if (path === '/api/book') return {order:{status:'UNPAID'},paymentUnknown:true};
+      if (path === '/api/task') return {task:{id:'task1',...body,maxPrice:25000}};
+      throw new Error(path);
+    };
+  `);
+  run(read('agent.js'));
+  await el('agent-open').onclick();
+  const send = async (action: string, text = '订场') => {
+    run(`action = '${action}'`);
+    el('agent-input').value = text;
+    await el('agent-compose').onsubmit({ preventDefault() {} });
+  };
+  const execute = () => el('agent-run').onclick();
+  return { run, el, check, log, requests, questions, send, execute };
+}
+
+test('助手设置不回填密钥，保存后清空草稿，后续请求不带密钥和旧对话', async () => {
+  const { el, requests, send, execute } = await agentPage();
+  await send('release', '原服务需求');
+  el('agent-settings').onclick();
+  assert.equal(el('agent-setup').hidden, false);
+  assert.equal(el('agent-url').value, 'http://localhost/v1');
+  assert.equal(el('agent-name').value, 'demo');
+  assert.equal(el('agent-key').value, '');
+  assert.match(el('agent-key').placeholder, /已保存/);
+  el('agent-key').value = 'discarded';
+  el('agent-cancel').onclick();
+  assert.equal(el('agent-key').value, '');
+  assert.equal(requests.length, 1);
+  el('agent-settings').onclick();
+  el('agent-name').value = 'other-model';
+  el('agent-key').value = 'unit-test-key';
+  await el('agent-setup').onsubmit({ preventDefault() {} });
+  assert.equal(requests[1].path, '/api/agent/config');
+  assert.equal(requests[1].body.apiKey, 'unit-test-key');
+  assert.equal(el('agent-key').value, '');
+  assert.equal(el('agent-setup').hidden, true);
+  assert.match(el('agent-model').textContent, /other-model/);
+  await execute();
+  assert.equal(requests.length, 2);
+  await send('ask');
+  assert.doesNotMatch(JSON.stringify(requests[2]), /unit-test-key|原服务需求/);
+});
+
+test('助手追问、试算、改方案只读，确认前不交易，确认后只订试算命中的场地', async () => {
+  const { run, check, el, log, requests, questions, send, execute } = await agentPage();
+  check('card-pay');
+  await send('ask');
+  await send('preview', '周六下午两点到四点');
+  assert.equal(el('agent-card').hidden, true);
+  assert.deepEqual(requests[1].body.messages.map((m:any) => m.content), ['订场','哪天？','周六下午两点到四点']);
+  await send('book', '就订一块');
+  assert.deepEqual(requests.map(r => r.path), ['/api/agent','/api/agent','/api/preview','/api/agent','/api/preview']);
+  assert.doesNotMatch(JSON.stringify(requests), /13800000000|试算命中/);
+  assert.match(el('agent-summary').textContent, /仅订 B4/);
+  run('const originalConfirm = confirm; confirm = () => false');
+  await execute();
+  assert.equal(requests.length, 5);
+  run('confirm = originalConfirm');
+  await Promise.all([execute(), execute()]);
+  assert.equal(requests.length, 6);
+  const book = requests.at(-1)!;
+  assert.equal(book.path, '/api/book');
+  assert.deepEqual(book.body.courts, ['B4']);
+  assert.equal(book.body.cardPay, false);
+  assert.match(questions[0], /测试馆.*\n.*2099-12-19/);
+  assert.doesNotMatch(questions[0], /B7/);
+  assert.match(log.at(-1)!, /支付结果未知/);
+  assert.equal(el('agent-card').hidden, true);
+});
+
+test('助手定时和捡漏逐次授权，扣卡缺限额拒绝，换方案不沿用旧勾选', async () => {
+  const { el, check, requests, questions, send, execute } = await agentPage();
+  await send('release');
+  check('agent-auto');
+  check('agent-fast');
+  check('agent-pay');
+  await execute();
+  assert.equal(requests.length, 1);
+  assert.match(el('agent-error').textContent, /扣款上限/);
+  el('agent-limit').value = '220';
+  await execute();
+  const task = requests[1];
+  assert.equal(task.path, '/api/task');
+  assert.equal(task.body.mode, 'release');
+  assert.equal(task.body.confirm, true);
+  assert.equal(task.body.fast, true);
+  assert.equal(task.body.maxCardPayment, 220);
+  assert.equal(task.body.allowFullPrice, false);
+  assert.match(questions[0], /测试时刻[\s\S]*极速[\s\S]*250[\s\S]*220/);
+  await send('release');
+  check('agent-auto');
+  check('agent-pay');
+  await send('watch', '改成捡漏');
+  await execute();
+  const watch = requests.at(-1)!.body;
+  assert.equal(watch.mode, 'watch');
+  assert.equal(watch.until, '2099-12-18T15:00');
+  assert.equal(watch.intervalMs, 10000);
+  assert.equal(watch.confirm, false);
+  assert.equal(watch.cardPay, false);
+  assert.equal(watch.fast, undefined);
+  assert.equal(questions.length, 1);
+});
+
+test('助手请求丢失时撤下原方案，不能重复点击提交', async () => {
+  const { run, log, requests, send, execute } = await agentPage();
+  await send('book');
+  run("let attempts = 0; api = async () => { attempts++; throw new Error('timeout'); }");
+  await execute();
+  await execute();
+  assert.equal(run('attempts'), 1);
+  assert.equal(requests.length, 2);
+  assert.match(log.at(-1)!, /核对原订单/);
+});
+
+test('查看当前任务走本地查询，提示未知订单，任务信息不进入模型对话', async () => {
+  const { run, el, log, requests, send } = await agentPage();
+  await send('release');
+  run(`const originalApi = api;
+    api = async (path, options) => path === '/api/tasks' ? {tasks:[
+      {date:'2099-01-01',status:'failed',message:'建单结果未知',orderId:'private-order'},
+      {date:'2099-01-02',status:'running',mode:'watch',until:Date.parse('2099-01-01'),
+        plan:{windows:[['10:00','12:00']],courts:['A4','A3'],courtsNeeded:1},logs:[{text:'private-log'}]}
+    ]} : originalApi(path,options)`);
+  await el('agent-tasks').onclick();
+  assert.equal(el('agent-card').hidden, false);
+  assert.match(log.at(-1)!, /建单结果未知[\s\S]*捡漏[\s\S]*A4 › A3/);
+  assert.doesNotMatch(log.at(-1)!, /private-/);
+  await send('watch', '改成捡漏');
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(requests[1].body), /private-|结果未知|A4/);
+});

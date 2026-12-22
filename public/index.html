@@ -24,6 +24,12 @@
           <button data-theme-set="heat">热力</button>
         </span>
         <button id="refresh" class="ghost">刷新</button>
+        <button id="agent-open" class="primary" aria-haspopup="dialog" aria-controls="agent">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-6 4v-5a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z"/><path d="M7 9h10M7 13h6"/>
+          </svg>
+          订场助手
+        </button>
       </div>
     </header>
 
@@ -226,9 +232,71 @@
       </aside>
     </div>
 
+    <dialog id="agent" aria-labelledby="agent-title">
+      <div class="agent-head">
+        <div>
+          <h2 id="agent-title">订场助手</h2>
+          <div id="agent-model" class="hint"></div>
+        </div>
+        <button type="button" class="small ghost" id="agent-settings" aria-controls="agent-setup" aria-expanded="false">模型设置</button>
+        <button type="button" class="small ghost" id="agent-new">新对话</button>
+        <button type="button" class="ghost" id="agent-close" aria-label="关闭订场助手">×</button>
+      </div>
+      <div id="agent-scroll">
+        <form id="agent-setup" hidden autocomplete="off">
+          <h2>模型设置</h2>
+          <label>模型地址
+            <input id="agent-url" type="url" required spellcheck="false" placeholder="https://api.deepseek.com" />
+            <span class="hint">使用 OpenAI 兼容接口，自动补全 /chat/completions。</span>
+          </label>
+          <label>模型名称
+            <input id="agent-name" required spellcheck="false" placeholder="deepseek-flash" />
+          </label>
+          <label>API Key
+            <input id="agent-key" type="password" autocomplete="new-password" spellcheck="false" />
+            <span class="hint" id="agent-key-hint"></span>
+          </label>
+          <div class="hint">密钥保存在本机 agent.local.json。保存后将开启新对话，不会修改已挂任务。</div>
+          <div role="alert" id="agent-config-error"></div>
+          <div class="agent-config-actions">
+            <button type="button" class="ghost" id="agent-cancel">取消</button>
+            <button type="submit" class="primary" id="agent-save">保存设置</button>
+          </div>
+        </form>
+        <section id="agent-start">
+          <h2>想什么时候打球？</h2>
+          <p>告诉我日期、时段、场地顺序和块数。可以接着补充条件，确认前不会建单或挂任务。</p>
+          <button type="button" data-example="帮我订明天 20–22 点的一块场，按 B7、B6、B5 顺序，原价不超过 250 元"><b>立即订场</b>明晚 8 点，优先 B7</button>
+          <button type="button" data-example="挂下周六 14–16 点的定时抢场，按 B7、B6、B4 顺序要两块，提前 2 天早上 7 点开抢，原价总计上限 500 元"><b>定时抢场</b>下周六下午，连打两小时</button>
+          <button type="button" data-example="捡漏后天 20–22 点的一块场，按 B7、B6 顺序，每 10 秒查一次"><b>捡漏</b>后天晚上，盯 B7、B6</button>
+        </section>
+        <div id="agent-log" role="log" aria-label="对话记录"></div>
+        <form id="agent-card" hidden autocomplete="off">
+          <div id="agent-summary"></div>
+          <label>整单原价上限（元）<input id="agent-max" type="number" min="0.01" step="0.01" /></label>
+          <label class="check" id="agent-auto-row"><input type="checkbox" id="agent-auto" /> 允许本次任务自动建单</label>
+          <label class="check" id="agent-fast-row"><input type="checkbox" id="agent-fast" /> 极速模式（跳过前置校验）</label>
+          <label class="check" id="agent-pay-row"><input type="checkbox" id="agent-pay" /> 允许本次建单后自动扣储值卡</label>
+          <label id="agent-limit-row">最高扣卡金额（元）<input id="agent-limit" type="number" min="0.01" step="0.01" /></label>
+          <div class="hint" id="agent-policy"></div>
+          <div role="alert" id="agent-error"></div>
+          <button type="button" id="agent-run" class="primary"></button>
+        </form>
+        <div class="hint" id="agent-progress" role="status"></div>
+      </div>
+      <form id="agent-compose">
+        <button type="button" id="agent-tasks" class="small ghost">查看当前任务</button>
+        <div class="agent-editor">
+          <textarea id="agent-input" maxlength="800" rows="2" aria-label="订场消息" placeholder="输入需求，或继续修改上一份方案…" autofocus></textarea>
+          <button id="agent-send" class="primary" type="submit">发送</button>
+        </div>
+        <div class="hint">对话会发给所配模型。请勿输入手机号、订单号或密钥。</div>
+      </form>
+    </dialog>
     <div id="toast" class="toast"></div>
     <script src="/tasks.js"></script>
     <script src="/app.js"></script>
+    <script src="/agent.js"></script>
     <script>
       for (const btn of document.querySelectorAll('[data-theme-set]')) {
         btn.onclick = () => {
