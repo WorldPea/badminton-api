@@ -5,7 +5,11 @@
   const card = $('agent-card');
   const review = $('agent-review');
   const names = { preview: '试算', book: '立即订场', release: '定时抢场', watch: '捡漏' };
-  const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body) });
+  const grants = ['agent-auto', 'agent-fast', 'agent-pay'];
+  const post = (path, body, headers) => api(path, { method: 'POST', body: JSON.stringify(body), ...(headers ? { headers } : {}) });
+  // 会话标识只留在本页内存。浏览器无法生成安全随机数时不带标识，沿用无会话的请求方式。
+  const newSession = () => globalThis.crypto?.randomUUID?.();
+  let session = newSession();
   let history = [];
   let current = null;
   let busy = false;
@@ -37,6 +41,27 @@
     card.hidden = true;
     card.reset();
     $('agent-error').textContent = '';
+  }
+
+  function resetChat() {
+    history = [];
+    session = newSession();
+  }
+
+  function ask(messages) {
+    // api() 的默认请求头会被整体替换，需一并写上 Content-Type。
+    return post('/api/agent', { messages },
+      session ? { 'Content-Type': 'application/json', 'X-Agent-Session': session } : undefined);
+  }
+
+  // 查询打断后保留方案和填写的原价上限，建单、极速和扣卡须重新勾选。
+  function restore({ draft, max, granted }) {
+    if (granted) say('方案已保留，建单、极速和扣卡授权需重新勾选。', 'hint');
+    discard();
+    current = draft;
+    $('agent-max').value = max;
+    card.hidden = false;
+    syncCard();
   }
 
   // 取消、退款只定位到原页面，确认和执行仍使用原有流程。
@@ -187,18 +212,29 @@
 
   async function chat(text, localTasks = false) {
     if (busy || !text) return;
+    const previous = current && { draft: current, max: $('agent-max').value, granted: grants.some(id => $(id).checked) };
     if (!localTasks) {
-      if (current) say('上一份方案已撤下，未提交。', 'hint');
       discard();
       input.value = '';
     }
     say(text, 'agent-user');
     progress(localTasks ? '正在读取任务…' : '正在解析需求，按需查询场次…');
     try {
-      if (localTasks) return await listTasks();
+      if (localTasks) {
+        if (previous) restore(previous);
+        return await listTasks();
+      }
       const messages = [...history.slice(-10), { role: 'user', content: text }];
-      const reply = await post('/api/agent', { messages });
-      if (reply.action !== 'ask' && !Object.hasOwn(names, reply.action)) {
+      let reply;
+      let view = false;
+      try {
+        reply = await ask(messages);
+        view = reply.action !== 'ask' && !Object.hasOwn(names, reply.action);
+      } finally {
+        if (previous && !view) say('上一份方案已撤下，未提交。', 'hint');
+      }
+      if (view) {
+        if (previous) restore(previous);
         try {
           return await showLocalView(reply);
         } catch {
@@ -250,6 +286,8 @@
 
     const summary = $('agent-summary').textContent;
     discard();
+    // 不论提交结果如何，都不能再接着这份方案改条件。
+    resetChat();
     say(summary);
     progress('正在提交…');
     try {
@@ -269,7 +307,6 @@
         say(`已挂${names[action]}任务 · ${policy}\n${task.releaseText} · 原价上限 ${money(task.maxPrice)}\n任务编号 ${task.id}`);
         loadTasks();
       }
-      history = [];
     } catch (error) {
       const reason = error.status ? error.message.replace(/\d{11,}/g, '***') : '未收到有效结果。';
       say(reason + (immediate ? ' 请先到小程序核对原订单，切勿重复建单或付款。' : ' 请先核对任务列表，勿重复提交。'), 'agent-warn');
@@ -285,7 +322,7 @@
   card.onsubmit = e => e.preventDefault();
   $('agent-new').onclick = () => {
     discard();
-    history = [];
+    resetChat();
     $('agent-log').replaceChildren();
     input.value = '';
     progress();

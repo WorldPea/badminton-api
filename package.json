@@ -16,6 +16,7 @@
     "order": "node src/cli.ts order",
     "cancel": "node src/cli.ts cancel",
     "token-watch": "node src/tokenWatch.ts --interval 300",
-    "test": "node --test src/*.test.ts"
+    "test": "node --test src/*.test.ts",
+    "eval": "node src/eval/cli.ts"
   }
 }

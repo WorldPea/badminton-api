@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sessionHeader, sessionId } from './core/session.ts';
 import { loadModules, type BusinessModule } from './modules.ts';
 
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -106,7 +107,7 @@ const server = http.createServer(async (req, res) => {
       if (!mod || ids.length > 1) return json(res, 404, { error: '模块不可用' });
       const body = await readBody(req);
       if (!body || !Array.isArray(body.messages) || Object.keys(body).length !== 1) throw new Error('请只提交对话消息。');
-      return json(res, 200, await mod.reply(body.messages));
+      return json(res, 200, await mod.reply(body.messages, sessionId(req.headers[sessionHeader])));
     }
 
     mod = enabled.find(item => item.routes?.[key]);

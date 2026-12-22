@@ -1,6 +1,8 @@
 data/
 agent.local.json
 modules.local.json
+mcp.local.json
+preferences.local.json
 notes.local/
 node_modules/
 *.har

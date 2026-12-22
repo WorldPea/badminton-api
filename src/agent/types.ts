@@ -2,6 +2,7 @@ import type { MatrixCourt } from '../api.ts';
 import type { AppConfig } from '../config.ts';
 import type * as Core from '../core/types.ts';
 import type { Cell } from '../select.ts';
+import type { Preferences } from './preferences.ts';
 
 export type AgentSettings = Core.AgentSettings;
 export type JsonObject = Core.JsonObject;
@@ -15,7 +16,12 @@ export type AgentReads = {
   quote: (date: string, cells: Cell[]) => Promise<number | null>;
 };
 
-export type AgentOptions = { reads: AgentReads; send?: typeof fetch; now?: number };
+export type AgentOptions = {
+  reads: AgentReads;
+  send?: typeof fetch;
+  now?: number;
+  readPreferences?: () => Preferences | undefined;
+};
 
 export type ToolName =
   | 'ask' | 'previewBooking' | 'prepareBooking' | 'queryCardPrice'
@@ -64,6 +70,21 @@ export type Inventory = {
   totalPrice?: number;
   /** 整单卡价（分）。未查时省略，查过但没有合格报价时为 null。 */
   cardPrice?: number | null;
+};
+
+/** 整单卡价筛选条件。max 以分计，省略表示只要求有合格报价。它不是扣卡授权，也不是原价上限。 */
+export type CardCondition = { max?: number } | 'unclear';
+
+/** 从用户原话识别出的明确要求。open 表示没有识别到，由模型理解。 */
+export type Workflow = {
+  mode: 'open' | 'query' | 'conditional' | 'unclear';
+  /** conditional 时用户说过的分支。 */
+  book: boolean;
+  watch: boolean;
+  release: boolean;
+  /** 要求来自最新一条消息，而不是沿用上文。 */
+  latest: boolean;
+  card?: CardCondition;
 };
 
 /** cells 包含场次标识，仅供本次请求在本地询价。 */

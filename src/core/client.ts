@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ToolCall } from './types.ts';
+import { selectProfile } from './models.ts';
+import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ToolCall, TraceUsage } from './types.ts';
 
 const file = new URL('../../agent.local.json', import.meta.url);
 const unavailable = '助手暂时不可用，请稍后再试。';
@@ -19,24 +20,36 @@ export function agentSettings(raw: JsonObject): AgentSettings {
   return { url, model: model.trim(), apiKey: apiKey.trim() };
 }
 
-export function loadAgentSettings() {
+/** moduleId 只能由服务端代码写定，不能取自请求内容。省略时使用默认配置。 */
+export function loadAgentSettings(moduleId?: string) {
   try {
-    return agentSettings(JSON.parse(fs.readFileSync(file, 'utf8')));
+    return agentSettings(selectProfile(JSON.parse(fs.readFileSync(file, 'utf8')), moduleId) as JsonObject);
   } catch {
     throw new Error(unavailable);
   }
+}
+
+/** 只取兼容协议中的两个计数，其余用量字段不进入追踪。 */
+function tokenUsage(raw: any): TraceUsage | undefined {
+  const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0 ? Number(n) : undefined;
+  const inputTokens = count(raw?.prompt_tokens);
+  const outputTokens = count(raw?.completion_tokens);
+  if (inputTokens === undefined && outputTokens === undefined) return undefined;
+  return { inputTokens, outputTokens };
 }
 
 /** 只接受一个本轮开放的工具。这里检查字段名，参数值交给各业务分支校验。 */
 export async function chooseTool<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[],
   signal: AbortSignal, send: typeof fetch, errors: { badReply: string; unavailable?: string },
+  onResponse?: (usage?: TraceUsage) => void,
 ): Promise<ToolCall<Name>> {
   const { url, model, apiKey } = settings;
   const { badReply } = errors;
   // DeepSeek 的思考模式不支持强制选工具。其他兼容服务不传专有参数。
   const extra = url.hostname === 'api.deepseek.com' ? { thinking: { type: 'disabled' } } : {};
   let choice;
+  let usage;
   try {
     const res = await send(url, {
       method: 'POST', redirect: 'error', signal,
@@ -44,10 +57,14 @@ export async function chooseTool<Name extends string>(
       body: JSON.stringify({ model, messages, tools, tool_choice: 'required', stream: false, ...extra }),
     });
     if (!res.ok) throw new Error();
-    choice = (await res.json()).choices?.[0];
+    const body = await res.json();
+    choice = body.choices?.[0];
+    usage = tokenUsage(body.usage);
   } catch {
     throw new Error(errors.unavailable ?? unavailable);
   }
+  // 先于协议校验上报，格式不合格的回复也已消耗 token。
+  onResponse?.(usage);
   const calls = choice?.message?.tool_calls;
   if ((choice?.finish_reason && choice.finish_reason !== 'tool_calls') ||
       !Array.isArray(calls) || calls.length !== 1) throw new Error(badReply);

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { setKnownModuleIds } from './core/models.ts';
 
 type Json = Record<string, unknown>;
 export type Route = (body: Json, url: URL) => Promise<unknown>;
@@ -10,7 +11,8 @@ export type BusinessModule = {
   page?: string;
   /** 专用页面允许对浏览器公开的资源路径，省略时使用通用聊天页。 */
   assets?: readonly string[];
-  reply: (messages: unknown) => Promise<unknown>;
+  /** sessionId 已校验格式，旧客户端不提供。模块可以忽略，需要时用自己的 SessionStore 隔离。 */
+  reply: (messages: unknown, sessionId?: string) => Promise<unknown>;
   routes?: Record<string, Route>;
   errorStatus?: (error: Error) => number;
 };
@@ -19,6 +21,7 @@ export type BusinessModule = {
 const factories: Record<string, () => Promise<BusinessModule>> = {
   badminton: async () => (await import('./modules/badminton.ts')).createBadmintonModule(),
   knowledge: async () => (await import('./modules/knowledge.ts')).createKnowledgeModule(),
+  mcp: async () => (await import('./modules/mcp.ts')).createMcpModule(),
 };
 
 export function enabledModules(file = new URL('../modules.local.json', import.meta.url)): string[] {
@@ -41,6 +44,7 @@ export function enabledModules(file = new URL('../modules.local.json', import.me
 
 export async function loadModules(): Promise<Map<string, BusinessModule>> {
   const ids = enabledModules();
+  setKnownModuleIds(Object.keys(factories));
   if (!ids.includes('badminton') && fs.existsSync(new URL('../data/tasks.json', import.meta.url))) {
     console.warn('订场模块已停用，本进程不会恢复或执行原有预约任务。请核对停用前的任务安排。');
   }

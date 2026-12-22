@@ -1,9 +1,13 @@
 import { runAgent, type AgentSession } from '../core/index.ts';
+import { AgentLoopError } from '../core/loop.ts';
+import { isWeekend } from '../shared/time.ts';
 import { unavailable } from './client.ts';
 import { makeDraft, validDate } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
-import { badReply, bookingError, checkCredentials, instructions, questions } from './prompt.ts';
+import { preferenceNote, preferencePlan, usesPreferences, type Preferences } from './preferences.ts';
+import { badReply, bookingError, history, instructions, questions } from './prompt.ts';
 import { availableTools, definitions } from './tools.ts';
+import { cardAllowed, readWorkflow } from './workflow.ts';
 import type {
   AgentConfig, AgentOptions, AgentReply, AgentSettings, BookingDraft, BookingParams,
   Inventory, InventorySnapshot, ToolName,
@@ -20,17 +24,41 @@ function inventorySummary(info: Inventory, requestedCount: number) {
   };
 }
 
+const interrupted = '助手中途未能完成判断，仅展示已查到的结果，未生成订场或任务方案';
+const cardNote = '卡价条件不会写入任务，授权扣卡时请另填上限';
+
+/** 只认模型不可用、超时和轮次用尽。协议或越权问题仍须报错，不能当成正常结果。 */
+function modelFailed(error: unknown) {
+  return error instanceof AgentLoopError || (error instanceof Error && error.message === unavailable);
+}
+
 /**
  * 处理一条用户消息，返回追问、本地视图或待确认的预约方案。
  * 最长路径是查余场、查卡价、生成方案。一次请求中的各轮共用库存和首次查询条件，
- * 下一条消息重新解析。建单、挂任务和扣卡都由页面经独立接口确认。
+ * 下一条消息重新解析。readWorkflow() 识别到的明确要求会收窄每轮工具，模型不能跳过。
+ * 建单、挂任务和扣卡都由页面经独立接口确认。
  */
 export async function agentReply(
   settings: AgentSettings, config: AgentConfig, raw: unknown,
-  { reads, send, now }: AgentOptions,
+  { reads, send, now, readPreferences }: AgentOptions,
 ): Promise<AgentReply> {
-  checkCredentials(raw);
+  const messages = history(raw);
+  const flow = readWorkflow(messages);
+  const message = messages.at(-1)!.content;
+  let system = instructions(config, now ?? Date.now());
+  let defaults: Preferences | undefined;
+  if (readPreferences && usesPreferences(message)) {
+    try {
+      const plan = preferencePlan(message, readPreferences());
+      if (plan.missing) return { action: 'ask', text: questions[plan.missing] };
+      defaults = plan.defaults;
+      if (defaults) system += '\n' + preferenceNote(defaults);
+    } catch {
+      return { action: 'ask', text: '常用条件暂不可用，请直接说明日期、时段、场地顺序和块数。' };
+    }
+  }
   let fixed: BookingParams | undefined;
+  let inspected: BookingDraft | undefined;
   let snapshot: InventorySnapshot | undefined;
 
   const execute: AgentSession<AgentReply, ToolName>['execute'] = async ({ name, args }) => {
@@ -46,6 +74,10 @@ export async function agentReply(
       return { reply: { action: spec.action } };
     }
 
+    if (flow.mode === 'unclear') return { reply: { action: 'ask', text: questions.action } };
+    if (flow.card === 'unclear' && (name === 'prepareBooking' || (flow.mode === 'conditional' && flow.book)))
+      return { reply: { action: 'ask', text: questions.cardPrice } };
+
     const { action } = spec;
     let draft: BookingDraft;
     try {
@@ -54,29 +86,47 @@ export async function agentReply(
       if (error instanceof Error && error.message !== badReply) return { reply: { action: 'ask', text: error.message } };
       throw error;
     }
+    if (defaults && !fixed) {
+      // 模型把偏好填错时先确认，不能带着放宽的选场条件查库存或生成任务。
+      const { date, courts, courtsNeeded, window } = draft.params;
+      const expected = isWeekend(date) ? defaults.weekendWindow : defaults.weekdayWindow;
+      if (defaults.courts && defaults.courts.join() !== courts.join()) return { reply: { action: 'ask', text: questions.courts } };
+      if (defaults.courtsNeeded && defaults.courtsNeeded !== courtsNeeded) return { reply: { action: 'ask', text: questions.courtsNeeded } };
+      if (expected && expected.join() !== window.join()) return { reply: { action: 'ask', text: questions.window } };
+    }
     if (action === 'release' || action === 'watch') {
+      if (flow.card) draft.timing += ' · ' + cardNote;
       return { reply: { ...draft, ...(snapshot ? { inventory: snapshot.info } : {}) } };
     }
 
     fixed = draft.params;
+    inspected = draft;
     try {
-      snapshot ??= await inspectCourts(fixed, reads);
-      if (name === 'queryCardPrice' && snapshot.info.status === 'available') {
+      snapshot ??= await inspectCourts(fixed, reads, config.maxPrice);
+      // 有卡价条件时由程序补查报价，不依赖模型记得询价。
+      const quoting = name === 'queryCardPrice' || (flow.card && name !== 'previewBooking');
+      if (quoting && snapshot.info.status === 'available' && snapshot.info.cardPrice === undefined) {
         snapshot.info.cardPrice = await reads.quote(fixed.date, snapshot.cells);
       }
     } catch {
       throw new Error('未能确认完整场次或卡价，请先核对登录态、本人订单及场次矩阵。未提交任何操作。');
     }
     const info = snapshot.info;
-    if (name === 'previewBooking' || (name === 'prepareBooking' && info.status === 'available')) {
+    if (name === 'previewBooking' || (name === 'prepareBooking' && info.status === 'available' && cardAllowed(flow, info))) {
       return { reply: { ...draft, inventory: info } };
     }
     return { feedback: inventorySummary(info, fixed.courtsNeeded) };
   };
 
-  return runAgent(settings, raw, {
-    instructions: instructions(config, now ?? Date.now()),
-    tools: () => availableTools(snapshot?.info),
-    execute, badReply, unavailable,
-  }, { send }).catch(bookingError);
+  try {
+    return await runAgent(settings, raw, {
+      instructions: system,
+      tools: () => availableTools(snapshot?.info, flow),
+      execute, badReply, unavailable,
+    }, { send });
+  } catch (error) {
+    if (inspected && snapshot && modelFailed(error))
+      return { ...inspected, action: 'preview', timing: interrupted, inventory: snapshot.info };
+    return bookingError(error);
+  }
 }

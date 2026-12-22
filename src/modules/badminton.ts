@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { BusinessModule, Route } from '../modules.ts';
 import { createApi, type MatrixCourt } from '../api.ts';
-import { agentReply, loadAgentSettings } from '../agent/index.ts';
+import { agentReply, loadAgentSettings, type AgentReads } from '../agent/index.ts';
+import { loadPreferences } from '../agent/preferences.ts';
+import { sessionReply, type BookingSession } from '../agent/session.ts';
+import { SessionStore } from '../core/session.ts';
 import {
   loadConfig,
   loadCredentials,
@@ -258,20 +261,26 @@ function readOrderLog(): Json[] {
     .slice(0, 20);
 }
 
-async function reply(messages: unknown) {
+async function reply(sessions: SessionStore<BookingSession>, messages: unknown, sessionId?: string) {
   const config = loadConfig();
   let api: ReturnType<typeof createApi> | undefined;
   const readApi = () => api ??= client().api;
   const { stadiumId, release, maxPrice } = config;
-  return agentReply(loadAgentSettings(), { stadiumId, release, maxPrice }, messages, {
-    reads: {
-      matrix: date => fetchMatrix(readApi(), config, date),
-      quote: async (date, cells) => (await cardDiscount(readApi(), config, cells, date, () => {}))?.discountedPrice ?? null,
-    },
+  const agentConfig = { stadiumId, release, maxPrice };
+  const reads: AgentReads = {
+    matrix: date => fetchMatrix(readApi(), config, date),
+    quote: async (date, cells) => (await cardDiscount(readApi(), config, cells, date, () => {}))?.discountedPrice ?? null,
+  };
+  const decide = (reads: AgentReads, hasDraft = false) => agentReply(loadAgentSettings(), agentConfig, messages, {
+    reads, readPreferences: hasDraft ? undefined : loadPreferences,
   });
+  if (!sessionId) return decide(reads);
+  return sessions.run(sessionId, previous => sessionReply(previous, messages, agentConfig, { reads },
+    scoped => decide(scoped, Boolean(previous?.draft && previous.stadiumId === stadiumId))));
 }
 
 export function createBadmintonModule(): BusinessModule {
+  const sessions = new SessionStore<BookingSession>();
   const scheduler = new Scheduler({
     getApi: (observe, sample, onOrderSent) => ({ ...client(observe, sample, onOrderSent), config: loadConfig() }),
     replayDir: path.join(DATA_DIR, 'replays'),
@@ -567,7 +576,7 @@ export function createBadmintonModule(): BusinessModule {
     name: '订场助手',
     page: '/',
     assets: ['/index.html', '/style.css', '/app.js', '/tasks.js', '/agent.js', '/module-nav.js'],
-    reply,
+    reply: (messages, sessionId) => reply(sessions, messages, sessionId),
     routes,
     errorStatus: error => error instanceof LoginExpiredError ? 401 : 400,
   };

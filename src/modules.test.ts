@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { enabledModules } from './modules.ts';
 
@@ -26,9 +27,22 @@ test('不设模块配置时延续原行为，显式配置只启用白名单中�
   }
 });
 
+function setEnv(name: string, value?: string) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
 /** 用独立的临时项目启动真实 HTTP 入口。只开笔记时，物理移除整个订场模块及其依赖。 */
-async function testApp(t: TestContext, withBooking: boolean, existingData = false) {
+async function testApp(t: TestContext, withBooking: boolean, existingData = false, tracing = false) {
   const dir = workspace(t);
+  // 不受外部环境影响。开启追踪时还要去掉测试运行器的标记，文件只会写进上面的临时目录。
+  const { AGENT_TRACE, NODE_TEST_CONTEXT } = process.env;
+  setEnv('AGENT_TRACE', tracing ? '1' : undefined);
+  if (tracing) setEnv('NODE_TEST_CONTEXT');
+  t.after(() => {
+    setEnv('AGENT_TRACE', AGENT_TRACE);
+    setEnv('NODE_TEST_CONTEXT', NODE_TEST_CONTEXT);
+  });
   const src = path.join(dir, 'src');
   fs.mkdirSync(src);
   if (withBooking) {
@@ -146,3 +160,33 @@ test('停用订场后已有任务文件仅触发提示，不启动、不改写�
   assert.equal(fs.readFileSync(path.join(dir, 'data/tasks.json'), 'utf8'), '[{"status":"waiting","id":"offline-task"}]');
   assert.equal(fs.readFileSync(path.join(dir, 'data/credentials.json'), 'utf8'), 'invalid-fixture');
 });
+
+for (const existingData of [false, true]) {
+  test(`停用订场并开启追踪，${existingData ? '已有订场数据保持原样' : '没有订场数据'}时只新增脱敏的追踪文件`, async t => {
+    t.mock.method(console, 'warn', () => {});
+    const { request, dir } = await testApp(t, false, existingData, true);
+    const data = path.join(dir, 'data');
+    const before = existingData ? ['credentials.json', 'tasks.json'] : [];
+    const contents = () => before.map(f => fs.readFileSync(path.join(data, f), 'utf8'));
+    const original = contents();
+    const reply = await (await request('/api/agent', search)).json();
+    assert.match(reply.text, /X47/);
+
+    // 追踪在后台写入，等到请求收尾事件落盘。
+    const traces = path.join(data, 'agent-traces');
+    let text = '';
+    for (let i = 0; i < 200 && !text.includes('"type":"request"'); i++) {
+      await sleep(10);
+      if (fs.existsSync(traces)) text = fs.readdirSync(traces).map(f => fs.readFileSync(path.join(traces, f), 'utf8')).join('');
+    }
+    const events = text.trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.map(({ requestId, at, ms, ...step }) => step), [
+      { type: 'model', round: 1, outcome: 'ok', tool: 'searchNotes' },
+      { type: 'tool', round: 1, outcome: 'ok', tool: 'searchNotes' },
+      { type: 'request', rounds: 1, outcome: 'ok' },
+    ]);
+    assert.doesNotMatch(text, /X47|向量检索|复习|test-only-key|offline|mock\.invalid|call1|agent-modules-/);
+    assert.deepEqual(fs.readdirSync(data).sort(), ['agent-traces', ...before]);
+    assert.deepEqual(contents(), original);
+  });
+}

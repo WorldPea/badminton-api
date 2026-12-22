@@ -91,7 +91,7 @@ export function createKnowledgeModule(): BusinessModule {
       const messages = Array.isArray(raw) ? raw.map(m =>
         m?.role === 'assistant' && typeof m.content === 'string' && m.content.trim()
           ? { role: 'assistant', content: '上轮回复仅在本地展示。' } : m) : raw;
-      return runAgent(loadAgentSettings(), messages, session());
+      return runAgent(loadAgentSettings('knowledge'), messages, session());
     },
   };
 }

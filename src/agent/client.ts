@@ -16,7 +16,7 @@ export function agentSettings(raw: JsonObject): AgentSettings {
 
 export function loadAgentSettings(): AgentSettings {
   try {
-    return core.loadAgentSettings();
+    return core.loadAgentSettings('badminton');
   } catch {
     throw new Error(unavailable);
   }

@@ -1,5 +1,8 @@
 import { chooseTool, defaultBadReply } from './client.ts';
-import type { AgentMessage, AgentSession, AgentSettings } from './types.ts';
+import { localTrace, startTrace } from './trace.ts';
+import type {
+  AgentMessage, AgentSession, AgentSettings, ToolCall, TraceOutcome, TraceSink, TraceUsage,
+} from './types.ts';
 
 const errors = {
   sensitive: '请移除手机号、长号码或密钥后再发。',
@@ -32,24 +35,68 @@ export function history(raw: unknown) {
 
 export async function runAgent<Reply, Name extends string = string>(
   settings: AgentSettings, rawMessages: unknown, session: AgentSession<Reply, Name>,
-  { send = fetch }: { send?: typeof fetch } = {},
+  { send = fetch, trace = localTrace() }: { send?: typeof fetch; trace?: TraceSink } = {},
 ): Promise<Reply> {
-  const messages: AgentMessage<Name>[] = [
-    { role: 'system', content: session.instructions }, ...history(rawMessages),
-  ];
-  const deadline = AbortSignal.timeout(30_000);
-  const ids = new Set<string>();
-  const { badReply = defaultBadReply, unavailable } = session;
-  for (let round = 0; round < 3; round++) {
-    const call = await chooseTool(settings, messages, session.tools(), deadline, send, { badReply, unavailable });
-    if (deadline.aborted) throw new AgentLoopError('timeout');
-    if (ids.has(call.id)) throw new Error(badReply);
-    ids.add(call.id);
+  const start = startTrace(trace);
+  const endRequest = start();
+  let rounds = 0;
+  // 当前阶段一旦抛错应归入的分类。只看执行到哪一步，不读取异常内容。
+  let failure: TraceOutcome = 'invalid_input';
+  try {
+    const messages: AgentMessage<Name>[] = [
+      { role: 'system', content: session.instructions }, ...history(rawMessages),
+    ];
+    const deadline = AbortSignal.timeout(30_000);
+    const ids = new Set<string>();
+    const { badReply = defaultBadReply, unavailable } = session;
+    for (let round = 0; round < 3; round++) {
+      failure = 'error';
+      const tools = session.tools();
+      rounds = round + 1;
 
-    const result = await session.execute(call, deadline);
-    if (deadline.aborted) throw new AgentLoopError('timeout');
-    if ('reply' in result) return result.reply;
-    messages.push(call.message, { role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.feedback) });
+      failure = 'unavailable';
+      let usage: TraceUsage | undefined;
+      const endModel = start();
+      let call: ToolCall<Name>;
+      try {
+        call = await chooseTool(settings, messages, tools, deadline, send, { badReply, unavailable }, reported => {
+          failure = 'bad_reply';
+          usage = reported;
+        });
+        if (deadline.aborted) throw new AgentLoopError('timeout');
+        if (ids.has(call.id)) throw new Error(badReply);
+      } catch (error) {
+        if (deadline.aborted) failure = 'timeout';
+        endModel({ type: 'model', round: rounds, outcome: failure, usage });
+        throw error;
+      }
+      endModel({ type: 'model', round: rounds, outcome: 'ok', tool: call.name, usage });
+      ids.add(call.id);
+
+      failure = 'tool_error';
+      const { name } = call; // 业务代码会拿到 call，先留下校验过的名称。
+      const endTool = start();
+      let result: Awaited<ReturnType<typeof session.execute>>;
+      try {
+        result = await session.execute(call, deadline);
+        if (deadline.aborted) throw new AgentLoopError('timeout');
+      } catch (error) {
+        if (deadline.aborted) failure = 'timeout';
+        endTool({ type: 'tool', round: rounds, outcome: failure, tool: name });
+        throw error;
+      }
+      endTool({ type: 'tool', round: rounds, outcome: 'ok', tool: name });
+      if ('reply' in result) {
+        const { reply } = result;
+        endRequest({ type: 'request', rounds, outcome: 'ok' });
+        return reply;
+      }
+      messages.push(call.message, { role: 'tool', tool_call_id: call.id, content: JSON.stringify(result.feedback) });
+    }
+    failure = 'limit';
+    throw new AgentLoopError('limit');
+  } catch (error) {
+    endRequest({ type: 'request', rounds, outcome: failure });
+    throw error;
   }
-  throw new AgentLoopError('limit');
 }

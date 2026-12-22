@@ -8,9 +8,17 @@ flowchart TD
     HTTP --> Registry["已启用的业务 · modules.ts"]
     Registry -->|badminton| Booking["订场模块"]
     Registry -->|knowledge| Notes["笔记模块"]
-    Booking -->|对话消息| Agent["订场工具 · agent/index.ts"]
+    Registry -->|mcp| MCP["MCP 助手 · modules/mcp.ts"]
+    Booking -->|对话消息| Session["草稿与跨轮修改 · agent/session.ts"]
+    Session -->|需要模型判断| Agent["订场工具 · agent/index.ts"]
+    Session -->|只改已识别条件| Web
+    Agent --> Policy["工作流和工具权限 · workflow.ts / policy.ts"]
     Agent --> Core["通用模型通信与工具循环 · core"]
     Notes --> Core
+    MCP --> Core
+    MCP -->|发现工具、校验参数、只读调用| Remote["指定的 MCP 服务器"]
+    MCP -->|文本结果| Web
+    Core -.-> Trace["可选的脱敏追踪"]
     Core <-->|工具协议| Model["模型服务"]
     Notes -->|本地只读| Files["notes.local/"]
     Agent -->|注入的 matrix 和 quote| Reads["库存与报价 · domain.ts"]
@@ -36,6 +44,9 @@ flowchart TD
 | 要追踪的行为 | 起点 | 下一步 |
 |---|---|---|
 | 一句话生成捡漏草稿 | [页面 chat()](../public/agent.js) | [工具循环](../src/agent/loop.ts) 和 [工具策略](../src/agent/policy.ts) |
+| 只改间隔，保留其他条件 | [短期会话](session.md) | [订场草稿](../src/agent/session.ts) 和[偏好](preferences.md) |
+| 查询外部工具 | [MCP 助手](mcp.md) | [连接与调用](../src/mcp/client.ts) 和[参数检查](../src/mcp/schema.ts) |
+| 选择模型和定位故障 | [多模型配置](models.md) | [执行追踪](tracing.md) 和[离线评测](evals.md) |
 | 同一块场能否打满两小时 | [选场算法](../src/select.ts) | 看 [选场说明](booking.md) 中的缺格反例 |
 | 任务重启后是否继续 | [Scheduler 构造函数](../src/scheduler.ts) | 对照 [任务恢复规则](scheduler.md) |
 | 订单已创建但扣款未确认 | [placeOrder()、payByCard()](../src/domain.ts) | 按 [交易保护](transaction.md) 核对原单 |

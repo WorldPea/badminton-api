@@ -74,6 +74,23 @@ test('独立笔记页只请求模块和单条问题，纯文本展示结果，�
   assert.ok(requests.slice(1).every(r => r.method === 'POST'));
 });
 
+test('仅 MCP 页提示外部查询，工具结果按文本显示且不带入下一次提问', async () => {
+  const modules = [badminton, knowledge, { id: 'mcp', name: 'MCP 助手' }];
+  const { el, requests, replies, submit } = await page(modules, '?module=mcp');
+  assert.equal(el('mcp-guide').hidden, false);
+  assert.equal(el('knowledge-guide').hidden, true);
+  assert.equal((await page(modules, '?module=knowledge')).el('mcp-guide').hidden, true);
+  assert.match(read('assistant.html'), /查询条件会发给外部只读工具/);
+  const result = '<script>外部结果</script>';
+  replies.push({ action: 'text', text: result }, { action: 'text', text: '阴' });
+  await submit('查询天气');
+  assert.equal(el('assistant-log').children.at(-1).textContent, result);
+  await submit('另一座城市');
+  assert.deepEqual(requests.at(-1), {
+    path: '/api/agent?module=mcp', method: 'POST', body: { messages: [{ role: 'user', content: '另一座城市' }] },
+  });
+});
+
 test('双开时通用页默认跳过专用模块，保留回首页的入口，切换助手不携带历史', async () => {
   const other = { id: 'other', name: '其他助手' };
   const modules = [badminton, knowledge, other];

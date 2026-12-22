@@ -1,6 +1,6 @@
 import { canUseTool } from './policy.ts';
 import { questions } from './prompt.ts';
-import type { BookingAction, FunctionTool, Inventory, JsonObject, ToolDefinition, ToolName, ViewAction } from './types.ts';
+import type { BookingAction, FunctionTool, Inventory, JsonObject, ToolDefinition, ToolName, ViewAction, Workflow } from './types.ts';
 
 export { inspectCourts } from './inventory.ts';
 export type { AgentReads, Inventory } from './types.ts';
@@ -52,10 +52,10 @@ export const definitions: Record<ToolName, ToolDefinition> = {
 };
 
 /** 后续轮次不再声明选场字段，client.ts 会拒绝模型额外传入的字段。 */
-export function availableTools(found?: Inventory): FunctionTool[] {
+export function availableTools(found?: Inventory, flow?: Workflow): FunctionTool[] {
   const tools: FunctionTool[] = [];
   for (const name of Object.keys(definitions) as ToolName[]) {
-    if (!canUseTool(name, found)) continue;
+    if (!canUseTool(name, found, flow)) continue;
     const spec = definitions[name];
     const firstPlan = spec.kind === 'booking' && !found;
     const description = spec.description + (spec.kind === 'booking' && found ? '，沿用查询条件' : '');

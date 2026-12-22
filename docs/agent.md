@@ -37,7 +37,7 @@ sequenceDiagram
 {"status":"insufficient","availableCount":1,"requestedCount":2}
 ```
 
-如果第二轮选择捡漏，`makeDraft()` 沿用原来的两块要求、场地顺序和上限。单独要求挂捡漏或定时任务时，可以首轮直接生成草稿。用户发下一条消息会开始新的循环。
+如果第二轮选择捡漏，`makeDraft()` 沿用原来的两块要求、场地顺序和上限。单独要求挂捡漏或定时任务时，可以首轮直接生成草稿。下条消息如果只改间隔，服务端可以从短期会话中取出草稿直接修改，无需调用模型。需要模型时才开始新的工具循环。
 
 ## 代码地图
 
@@ -46,6 +46,11 @@ sequenceDiagram
 | [index.ts](../src/agent/index.ts) | 对外提供 `agentReply`、配置读取和草稿校验。原来的 [src/agent.ts](../src/agent.ts) 保留兼容导出。 |
 | [core/loop.ts](../src/core/loop.ts) | 校验对话历史、组织最多三轮调用、检查重复 ID，区分本地回复与回传给模型的结果。 |
 | [core/client.ts](../src/core/client.ts) | 读取模型配置，发送工具定义，接收并校验单个 `tool_call` 的名称、参数格式和字段名。 |
+| [core/models.ts](../src/core/models.ts) | 用注册表检查模块名并选择[服务端模型](models.md)。 |
+| [core/trace.ts](../src/core/trace.ts) | 可选的[执行追踪](tracing.md)，仅记录工具名、轮次、耗时、结果分类和用量等元数据。 |
+| [agent/session.ts](../src/agent/session.ts) | 使用 [SessionStore](../src/core/session.ts) 中的草稿[核对跨轮修改](session.md)，沿用未点名的条件。 |
+| [agent/preferences.ts](../src/agent/preferences.ts) | 仅明确要求时补充[常用条件](preferences.md)，处理排除与冲突。 |
+| [agent/workflow.ts](../src/agent/workflow.ts) | 从用户消息识别[只读要求、条件分支和卡价门槛](workflow.md)。 |
 | [agent/loop.ts](../src/agent/loop.ts) | 维护本次请求内的 `fixed` 和 `snapshot`，按订场条件决定工具集合，生成库存摘要或确认卡。 |
 | [agent/prompt.ts](../src/agent/prompt.ts) | 补充场馆凭据检查，生成场馆当地日历与规则，维护追问文本。 |
 | [tools.ts](../src/agent/tools.ts) | 在 `definitions` 注册参数、工具类别和页面动作。`availableTools()` 只向模型输出协议要求的字段。 |
@@ -62,22 +67,24 @@ sequenceDiagram
 
 ## 库存如何限制下一轮
 
-首轮提供全部 14 个工具。已有库存快照时，`ask` 和 `previewBooking` 始终保留，其余工具按下表开放。
+普通请求首轮提供 14 个工具。明确只查询时移除三个生成订场或任务草稿的工具。刚提出「够就订，不够就捡漏」时，只提供追问、查库存、询价和内部先查库存的 `prepareBooking`。只说了「不够就捡漏」时，连订场方案也不开放。
+
+已有库存快照时，`ask` 和 `previewBooking` 始终保留。下表列出库存允许的其他工具，实际还要满足[用户要求](workflow.md)。条件请求只开放用户提过的分支。
 
 | 查询结果 | 额外开放的工具 |
 |---|---|
-| 数量充足，未询卡价 | `prepareBooking`、`queryCardPrice` |
-| 数量充足，已取得合格卡价 | `prepareBooking` |
-| 未获得合格卡价，或超出原价预算 | 无 |
+| 数量充足，未询卡价 | `queryCardPrice`，没有卡价要求时还可选 `prepareBooking` |
+| 数量充足，报价满足要求 | `prepareBooking` |
+| 无合格报价、卡价超限，或超出用户或系统原价上限 | 无 |
 | 已全部开售但数量不足 | `prepareWatchTask` |
 | 数量不足且尚未全部开售 | `prepareReleaseTask` |
 
-缺少必要的场地或小时格、库存异常、存在本人订单等情况会中止查询。模型请求共用 30 秒超时信号，场馆调用由自己的客户端控制超时。协议错误、查询失败和模型超时都不会触发交易。
+缺少必要的场地或小时格、库存异常、存在本人订单等情况会中止查询。模型请求共用 30 秒超时信号，场馆调用由自己的客户端控制超时。查到完整库存后，如果后续模型不可用、超时或轮次用尽，助手只展示试算并注明原因。协议错误、查询失败和越权仍然报错。
 
 ## 维护时容易混淆的边界
 
-1. **提示词与硬校验**。先查再订、只修改用户点名的条件等要求由提示词指导。代码在查场后移除选场字段，并拒绝额外字段。这个限制仅在同一次请求内生效，不能保证模型在首轮或下一条消息中理解正确。
+1. **提示词与硬校验**。工作流在调用前限制工具，查场后移除选场字段并拒绝额外参数。带会话标识的后续请求还会核对旧草稿。程序不能识别所有自然语言表达，首轮模型填错但格式合法的条件仍需用户核对。
 2. **价格与身份**。浏览器草稿上限以元计，库存原价和卡价以分计。模型只接收本次判断所需的汇总值。具体单位见 [选场说明](booking.md)。用户消息中的常见敏感格式会被拦截，仍应避免输入个人信息。
 3. **展示与交易**。页面只根据校验后的动作渲染。建单、挂任务、扣卡、取消和退款都没有对应的模型写入工具。提交路径见 [交易保护](transaction.md)。
 
-新增工具时，先更新 `ToolName` 和 `definitions`，再检查 `canUseTool()`、对应的分派分支以及页面处理。用 [Agent 测试](../src/agent.test.ts) 验证可用工具、参数边界和结果脱敏。
+新增工具时，先更新 `ToolName` 和 `definitions`，再检查 `canUseTool()`、对应的分派分支以及页面处理。用 [Agent 测试](../src/agent.test.ts) 验证可用工具、参数边界和结果脱敏。涉及工作流时，在[离线评测](evals.md)里同时覆盖正常调用和模型误选工具的情况。

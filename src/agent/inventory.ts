@@ -1,8 +1,11 @@
 import { isBookable, select, tileCourt } from '../select.ts';
 import type { AgentReads, BookingParams, Inventory, InventorySnapshot } from './types.ts';
 
-/** 复用原选场顺序。先确认目标窗口完整，避免把数据缺失解释成可捡漏的库存不足。 */
-export async function inspectCourts(p: BookingParams, reads: AgentReads): Promise<InventorySnapshot> {
+/**
+ * 复用原选场顺序。先确认目标窗口完整，避免把数据缺失解释成可捡漏的库存不足。
+ * systemMax 是系统原价上限（分）。用户没给上限时也要遵守，否则会给出无法提交的方案。
+ */
+export async function inspectCourts(p: BookingParams, reads: AgentReads, systemMax: number): Promise<InventorySnapshot> {
   const records = await reads.matrix(p.date);
   const [start, end] = p.window;
   const available: string[] = [];
@@ -28,9 +31,10 @@ export async function inspectCourts(p: BookingParams, reads: AgentReads): Promis
     }
   }
   const selection = select(records, { windows: [p.window], courts: p.courts, courtsNeeded: p.courtsNeeded });
+  const maxPrice = Math.min(systemMax, p.maxPrice == null ? systemMax : Math.round(p.maxPrice * 100));
   const info: Inventory = {
     status: !selection ? (allOnSale ? 'insufficient' : 'notOnSale')
-      : p.maxPrice != null && selection.totalPrice > Math.round(p.maxPrice * 100) ? 'overBudget' : 'available',
+      : selection.totalPrice > maxPrice ? 'overBudget' : 'available',
     available, selected: selection?.plans.map(item => item.court) ?? [], totalPrice: selection?.totalPrice,
   };
   return { info, cells: selection?.plans.flatMap(item => item.cells) ?? [] };

@@ -38,6 +38,10 @@
   const log = $('assistant-log');
   document.title = $('assistant-title').textContent = current.name;
   heading.textContent = '有什么想问的？';
+  if (current.id === 'mcp') {
+    heading.textContent = '想用外部工具查什么？';
+    $('mcp-guide').hidden = false;
+  }
   if (current.id === 'knowledge') {
     heading.textContent = '想从笔记里找什么？';
     $('knowledge-guide').hidden = false;

@@ -35,3 +35,17 @@ export type AgentSession<Reply, Name extends string = string> = {
   badReply?: string;
   unavailable?: string;
 };
+
+export type TraceOutcome =
+  | 'ok' | 'invalid_input' | 'unavailable' | 'bad_reply' | 'timeout' | 'tool_error' | 'limit' | 'error';
+export type TraceUsage = { inputTokens?: number; outputTokens?: number };
+
+/** 只含固定分类、计数和白名单工具名。不要加入消息、参数、结果或异常信息。 */
+export type TraceStep =
+  | { type: 'model'; round: number; outcome: TraceOutcome; tool?: string; usage?: TraceUsage }
+  | { type: 'tool'; round: number; outcome: TraceOutcome; tool: string }
+  | { type: 'request'; rounds: number; outcome: TraceOutcome };
+export type TraceEvent = TraceStep & { requestId: string; at: string; ms: number };
+
+/** 同步调用且不等待返回的 Promise，抛错和拒绝都会被忽略。 */
+export type TraceSink = (event: TraceEvent) => unknown;

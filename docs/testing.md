@@ -5,6 +5,11 @@
 | 修改范围 | 先运行 |
 |---|---|
 | 通用工具循环与订场适配 | `node --test src/core.test.ts src/agent.test.ts` |
+| [条件分支](workflow.md)与[跨轮草稿](session.md) | `node --test src/workflow.test.ts src/session.test.ts src/agentSessionWeb.test.ts` |
+| [订场偏好](preferences.md) | `node --test src/preferences.test.ts src/preferencesIntegration.test.ts` |
+| [多模型](models.md)与[追踪](tracing.md) | `node --test src/models.test.ts src/trace.test.ts` |
+| [外部只读工具](mcp.md) | `node --test src/mcp.test.ts src/assistantWeb.test.ts` |
+| [离线场景评测](evals.md) | `npm run eval` |
 | 模块开关、笔记和通用聊天页 | `node --test src/modules.test.ts src/knowledge.test.ts src/assistantWeb.test.ts` |
 | 工具定义、权限、模型协议 | `node --test src/agent.test.ts` |
 | 助手、网页、HTTP 联动 | `node --test src/agent.test.ts src/web.test.ts src/server.test.ts` |

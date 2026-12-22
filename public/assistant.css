@@ -49,7 +49,7 @@ main { display: flex; flex-direction: column; overflow-y: auto; overscroll-behav
 #assistant-start { text-align: center; margin: auto; padding: 20px 0; }
 svg, code { color: var(--accent); }
 h2 { font-size: clamp(21px, 4vw, 27px); margin: 10px 0 0; }
-#knowledge-guide p { font-size: 14px; margin: 6px 0 20px; color: var(--muted); }
+#assistant-start p { font-size: 14px; margin: 6px 0 20px; color: var(--muted); }
 #assistant-example { padding: 9px 15px; border-radius: 20px; }
 #assistant-log p { white-space: pre-wrap; margin: 20px 6px; scroll-margin-top: 12px; }
 #assistant-log .user {
