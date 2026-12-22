@@ -1,5 +1,5 @@
-import { AgentLoopError, history as coreHistory } from '../core/loop.ts';
-import { addDays, formatMs } from '../shared/time.ts';
+import { AgentLoopError, history as coreHistory } from '../../../core/loop.ts';
+import { addDays, formatMs } from '../../../shared/time.ts';
 import type { AgentConfig } from './types.ts';
 
 export const badReply = '未能识别订场需求，请补充日期、整点时段、场地顺序和块数。';
@@ -15,6 +15,9 @@ export const questions = {
   watch: '想盯到哪天几点？也可以说按默认截止时间。',
   unsupported: '我能试算、订场、挂定时或捡漏任务，也能查当前任务。每次处理一个时段，多时段和修改已有任务请用主页面。',
 };
+
+/** 助手消息里出现完整日期和时段，说明已经给过方案，不再算首轮。追问文字不会同时包含这两种写法。 */
+export const draftText = /\d{4}-\d{2}-\d{2}[^]*\d{2}:00/;
 
 const errors = {
   sensitive: '请移除手机号、订单号或密钥后再发。预留手机号使用主页面填写的号码。',

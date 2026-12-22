@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { MatrixCourt } from './api.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { agentReply, agentSettings, makeDraft } from './agent.ts';
-import { availableTools, type Inventory } from './agent/tools.ts';
+import { availableTools, type Inventory } from './modules/badminton/agent/tools.ts';
 
 const now = Date.parse('2026-12-22T10:30:00+08:00');
 const base = { action: 'book', date: '2026-12-26', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2 };

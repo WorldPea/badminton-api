@@ -9,7 +9,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { connectMcp } from './mcp/client.ts';
 import { mcpConfig } from './mcp/config.ts';
-import { safeParameters, selectTools, validArgs } from './mcp/schema.ts';
+import { safeParameters, selectTools } from './mcp/schema.ts';
+import { ToolRegistry, ToolRejectedError } from './core/registry.ts';
 
 const token = 'fixture-bearer';
 const sessionId = 'fixture-session';
@@ -89,6 +90,7 @@ async function app(t: TestContext, handlers: Record<string, Handler> = {}, tools
   let call: unknown = { name: 'get_weather', arguments: '{"city":"北京"}' };
   const modelUrl = await listen(t, (req, res, body) => {
     seen.push({ step: 'model', headers: req.headers, body });
+    if (handlers.model) return handlers.model(res, body);
     sendJson(res, { choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [{ id: 'c1', type: 'function', function: call }] } }] });
   });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-'));
@@ -241,12 +243,19 @@ test('参数按类型、范围、长度、枚举和必填项校验，多余字�
     s: { type: 'string', minLength: 1, maxLength: 2 }, i: { type: 'integer', minimum: 1, maximum: 3 },
     n: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 1 }, b: { type: 'boolean' }, e: { type: 'integer', enum: [1, 2] },
   } })!;
+  const session = new ToolRegistry<void, boolean>('mcp', [
+    { name: 'check', level: 'read', description: '检查参数', parameters: schema, run: () => true },
+  ]).session();
+  const check = (args: Record<string, unknown>) => {
+    session.tools();
+    return session.execute({ name: 'check', args }, t.signal);
+  };
   for (const args of [{ s: 'ab' }, { s: '😀😀' }, { s: 'a', i: 1, n: 0.5, b: false, e: 2 }, { s: 'a', i: 3 }]) {
-    assert.equal(validArgs(schema, args), true, JSON.stringify(args));
+    assert.equal(await check(args), true, JSON.stringify(args));
   }
   for (const args of [{}, { i: 1 }, { s: '' }, { s: 'abc' }, { s: 1 }, { s: null }, { s: ['a'] }, { s: 'a', i: 0 }, { s: 'a', i: 4 }, { s: 'a', i: 1.5 },
     { s: 'a', i: '1' }, { s: 'a', n: 0 }, { s: 'a', n: 1 }, { s: 'a', n: Infinity }, { s: 'a', b: 'true' }, { s: 'a', e: 3 }, { s: 'a', x: 1 }, { s: 'a', toString: 1 }]) {
-    assert.equal(validArgs(schema, args), false, JSON.stringify(args));
+    await assert.rejects(check(args), e => e instanceof ToolRejectedError && e.reason === 'arguments', JSON.stringify(args));
   }
 
   const { ask, choose, steps } = await app(t);
@@ -390,6 +399,28 @@ test('工具清单限制页数和总数，格式异常时整体失败', async t 
     assert.equal(steps().filter(step => step === 'tools/list').length, count);
   }
 });
+
+for (const step of ['initialize', 'tools/list', 'model', 'tools/call']) {
+  test('用户停止时中断 MCP ' + step + '，不进入下一步并清理连接', { timeout: 5000 }, async t => {
+    const started = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const { mod, steps } = await app(t, {
+      [step]: res => {
+        res.once('close', () => closed.resolve());
+        started.resolve();
+      },
+    });
+    const ac = new AbortController();
+    const result = mod.reply([{ role: 'user', content: '北京天气' }], undefined, { signal: ac.signal });
+    await started.promise;
+    ac.abort();
+    await assert.rejects(result, { name: 'AbortError' });
+    await closed.promise;
+    const order = ['initialize', 'notifications/initialized', 'tools/list', 'model', 'tools/call'];
+    const cleanup = step === 'initialize' ? [] : step === 'model' ? ['DELETE'] : ['notifications/cancelled', 'DELETE'];
+    assert.deepEqual(steps(), [...order.slice(0, order.indexOf(step) + 1), ...cleanup]);
+  });
+}
 
 test('超时后停止等待并通知取消，不重发调用；握手超时不发送取消通知', { timeout: 5000 }, async t => {
   guardFetch(t);

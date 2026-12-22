@@ -39,9 +39,12 @@ async function api(path, options) {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
-  const body = await res.json().catch(() => ({}));
+  const body = await res.json().catch(() => {
+    // 收到响应头不代表已经拿到提交结果。断流时不能按成功或明确拒绝处理。
+    throw new Error(options?.method === 'POST' ? '服务回复不完整，请先核对处理结果，不要重复提交' : '服务回复不完整');
+  });
   if (!res.ok) {
-    const err = new Error(body.error || `HTTP ${res.status}`);
+    const err = new Error(body?.error || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
@@ -938,13 +941,18 @@ async function refundOrder(orderId) {
   const { order, items } = preview;
   showLiveStatus(order);
 
+  // 把确认框里展示的动作、场次和金额一起提交，服务端发现与实时状态不同就拒绝，需要重新核对。
   let question;
+  let confirmed;
   if (order.status === 'UNPAID') {
+    confirmed = { action: 'close' };
     question = `这张单还没支付，不用退款。\n要取消它并释放场次吗？\n\n订单 ${orderId}`;
   } else if (order.status === 'PAID') {
     const refundable = items.filter((i) => i.refundStatus === 'NONE');
     if (!refundable.length) return toast('没有可退的子订单（可能已在退款中或已退完）');
     const total = refundable.reduce((sum, i) => sum + i.refundMoney, 0);
+    const refundItems = refundable.map(i => ({ subOrderId: String(i.subOrderId), refundMoney: i.refundMoney }));
+    confirmed = { action: 'refund', subOrderIds: refundItems.map(i => i.subOrderId), refundMoney: total, refundItems };
     const lines = refundable.map(
       (i) => `  ${i.courtName ?? ''} ${i.startLocalDate ?? ''} ${i.startTime ?? ''}-${i.endTime ?? ''}  可退 ${money(i.refundMoney)}`,
     );
@@ -955,10 +963,14 @@ async function refundOrder(orderId) {
   if (!confirm(question)) return;
 
   try {
-    const data = await api('/api/cancel', { method: 'POST', body: JSON.stringify({ orderId }) });
+    const data = await api('/api/cancel', { method: 'POST', body: JSON.stringify({ orderId, ...confirmed }) });
+    const expected = confirmed.action === 'refund' ? 'refunded' : 'closed';
+    if (data?.action !== expected || typeof data.message !== 'string' || !data.message.trim()) {
+      throw new Error('未能核实处理结果');
+    }
     toast(data.message);
   } catch (error) {
-    return toast(error.message);
+    return toast(error.status ? error.message : '没有收到处理结果，请先刷新订单核对状态，不要重复提交');
   }
   const fresh = await queryOrder(orderId);
   if (fresh) showLiveStatus(fresh);

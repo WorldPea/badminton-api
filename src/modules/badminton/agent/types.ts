@@ -1,7 +1,8 @@
-import type { MatrixCourt } from '../api.ts';
-import type { AppConfig } from '../config.ts';
-import type * as Core from '../core/types.ts';
-import type { Cell } from '../select.ts';
+import type { MatrixCourt } from '../../../api.ts';
+import type { AppConfig } from '../../../config.ts';
+import type * as Core from '../../../core/types.ts';
+import type { Cell } from '../../../select.ts';
+import type { Topic } from './conversation.ts';
 import type { Preferences } from './preferences.ts';
 
 export type AgentSettings = Core.AgentSettings;
@@ -21,6 +22,11 @@ export type AgentOptions = {
   send?: typeof fetch;
   now?: number;
   readPreferences?: () => Preferences | undefined;
+  /** 会话已经判断过这条消息时传入。null 表示按业务处理，省略时按这条消息自行识别。 */
+  topic?: Topic | null;
+  signal?: AbortSignal;
+  /** 只用于普通对话：逐句接收已通过检查的文字。最终仍以返回值为准。 */
+  onDelta?: (text: string) => void;
 };
 
 export type ToolName =
@@ -35,16 +41,6 @@ export type AgentMessage = Core.AgentMessage<ToolName>;
 
 export type BookingAction = 'preview' | 'book' | 'release' | 'watch';
 export type ViewAction = 'tasks' | 'orders' | 'stadium' | 'login' | 'rules' | 'cancelTaskPreview' | 'refundPreview';
-
-export type ToolDefinition = {
-  description: string;
-  properties: JsonObject;
-  required: string[];
-} & (
-  | { kind: 'ask' }
-  | { kind: 'booking'; action: BookingAction }
-  | { kind: 'view'; action: ViewAction }
-);
 
 /** 与网页预约表单同口径。草稿不携带手机号、建单确认或扣卡授权。 */
 export type BookingParams = {
@@ -105,3 +101,17 @@ export type AgentReply =
   | { action: 'text'; text: string }
   | { action: ViewAction; date?: string }
   | (BookingDraft & { inventory?: Inventory });
+
+/** 决定本轮开放哪些工具的全部依据。 */
+export type BookingState = { flow: Workflow; inventory?: Inventory };
+
+/** reply 直接交给页面，feedback 是回传给模型的库存摘要。 */
+export type ToolOutcome = { reply: AgentReply } | { feedback: JsonObject };
+
+/** 一次请求中工具处理函数能用到的全部能力，不含任何写操作。 */
+export type BookingTurn = BookingState & {
+  /** 按参数查库存或生成待确认草稿。 */
+  propose: (name: ToolName, action: BookingAction, args: JsonObject) => Promise<ToolOutcome>;
+  /** 参数缺失或取值不合规时返回对应的追问，不读库存。 */
+  clarify: (name: ToolName, action: BookingAction, args: JsonObject) => ToolOutcome;
+};

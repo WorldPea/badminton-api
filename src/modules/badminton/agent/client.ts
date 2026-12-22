@@ -1,4 +1,4 @@
-import * as core from '../core/client.ts';
+import * as core from '../../../core/client.ts';
 import { badReply } from './prompt.ts';
 import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ToolCall } from './types.ts';
 

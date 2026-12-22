@@ -1,4 +1,5 @@
 import { chooseTool, chooseToolOrText, defaultBadReply, hasSensitive, maxContentLength } from './client.ts';
+import { runForModel } from './permission.ts';
 import { localTrace, startTrace } from './trace.ts';
 import type {
   AgentMessage, AgentSession, AgentSettings, ToolCall, TraceOutcome, TraceSink, TraceUsage,
@@ -31,24 +32,30 @@ export function history(raw: unknown) {
   });
 }
 
+/** signal 由用户停止或断开连接触发。中断后取消模型请求，不再执行工具，并抛出 signal.reason，不当成模型故障。 */
 export async function runAgent<Reply, Name extends string = string>(
   settings: AgentSettings, rawMessages: unknown, session: AgentSession<Reply, Name>,
-  { send = fetch, trace = localTrace() }: { send?: typeof fetch; trace?: TraceSink } = {},
+  { send = fetch, trace = localTrace(), signal }: { send?: typeof fetch; trace?: TraceSink; signal?: AbortSignal } = {},
 ): Promise<Reply> {
   const start = startTrace(trace);
   const endRequest = start();
   let rounds = 0;
   // 当前阶段一旦抛错应归入的分类。只看执行到哪一步，不读取异常内容。
   let failure: TraceOutcome = 'invalid_input';
+  /** 期限和中断优先于当前阶段的分类。 */
+  const outcome = () => signal?.aborted ? 'aborted' : deadline?.aborted ? 'timeout' : failure;
+  let deadline: AbortSignal | undefined;
   try {
     const messages: AgentMessage<Name>[] = [
       { role: 'system', content: session.instructions }, ...history(rawMessages),
     ];
-    const deadline = AbortSignal.timeout(30_000);
+    deadline = AbortSignal.timeout(30_000);
+    const cancel = signal ? AbortSignal.any([deadline, signal]) : deadline;
     const ids = new Set<string>();
     const { badReply = defaultBadReply, unavailable } = session;
     for (let round = 0; round < 3; round++) {
       failure = 'error';
+      signal?.throwIfAborted();
       const tools = session.tools();
       rounds = round + 1;
 
@@ -59,21 +66,22 @@ export async function runAgent<Reply, Name extends string = string>(
       const choose = round === 0 && session.onText ? chooseToolOrText : chooseTool;
       let choice: ToolCall<Name> | { text: string };
       try {
-        choice = await choose(settings, messages, tools, deadline, send, { badReply, unavailable }, reported => {
+        choice = await choose(settings, messages, tools, cancel, send, { badReply, unavailable }, reported => {
           failure = 'bad_reply';
           usage = reported;
-        });
+        }, session.onPartial);
+        signal?.throwIfAborted();
         if (deadline.aborted) throw new AgentLoopError('timeout');
         if (!('text' in choice) && ids.has(choice.id)) throw new Error(badReply);
       } catch (error) {
-        if (deadline.aborted) failure = 'timeout';
-        endModel({ type: 'model', round: rounds, outcome: failure, usage });
+        endModel({ type: 'model', round: rounds, outcome: failure = outcome(), usage });
         throw error;
       }
       if ('text' in choice) {
         endModel({ type: 'model', round: rounds, outcome: 'ok', usage });
         failure = 'error';
-        const reply = session.onText!(choice.text);
+        const { text } = choice;
+        const reply = await runForModel(() => session.onText!(text));
         endRequest({ type: 'request', rounds, outcome: 'ok' });
         return reply;
       }
@@ -86,16 +94,17 @@ export async function runAgent<Reply, Name extends string = string>(
       const endTool = start();
       let result: Awaited<ReturnType<typeof session.execute>>;
       try {
-        result = await session.execute(call, deadline);
+        result = await runForModel(() => session.execute(call, cancel));
+        signal?.throwIfAborted();
         if (deadline.aborted) throw new AgentLoopError('timeout');
       } catch (error) {
-        if (deadline.aborted) failure = 'timeout';
-        endTool({ type: 'tool', round: rounds, outcome: failure, tool: name });
+        endTool({ type: 'tool', round: rounds, outcome: failure = outcome(), tool: name });
         throw error;
       }
       endTool({ type: 'tool', round: rounds, outcome: 'ok', tool: name });
       if ('reply' in result) {
-        const { reply } = result;
+        // reply 本身也可能是可等待对象，必须在相同的权限范围内解析。
+        const reply = await runForModel(() => result.reply);
         endRequest({ type: 'request', rounds, outcome: 'ok' });
         return reply;
       }
@@ -104,7 +113,8 @@ export async function runAgent<Reply, Name extends string = string>(
     failure = 'limit';
     throw new AgentLoopError('limit');
   } catch (error) {
-    endRequest({ type: 'request', rounds, outcome: failure });
+    endRequest({ type: 'request', rounds, outcome: signal?.aborted ? 'aborted' : failure });
+    signal?.throwIfAborted();
     throw error;
   }
 }

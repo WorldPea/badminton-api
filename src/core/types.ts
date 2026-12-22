@@ -27,19 +27,28 @@ export type AgentMessage<Name extends string = string> =
   | ToolCall<Name>['message']
   | { role: 'tool'; tool_call_id: string; content: string };
 
-/** 每次请求创建一个会话。reply 直接交给调用方，只有 feedback 会回传模型。 */
+/**
+ * 每次请求创建一个会话。reply 直接交给调用方，只有 feedback 会回传模型。
+ * tools 和 execute 由 ToolRegistry.session() 提供，参数校验和本轮限制都在那里完成。
+ */
 export type AgentSession<Reply, Name extends string = string> = {
   instructions: string;
   tools: () => FunctionTool<Name>[];
   execute: (call: ToolCall<Name>, signal: AbortSignal) => Promise<{ reply: Reply } | { feedback: JsonObject }>;
   /** 提供后，首轮允许模型不选工具而直接答复，校验过的正文交给它转成 reply。省略时每轮都必须选工具。 */
   onText?: (text: string) => Reply;
+  /**
+   * 与 onText 一起提供时，首轮用流式请求模型，每收到一段就传入到目前为止的正文。
+   * 正文已通过长度、敏感信息、泄漏标记和密钥检查，但还没有写完，能否展示由业务判断。最终仍以 onText 的结果为准。
+   */
+  onPartial?: (text: string) => void;
   badReply?: string;
   unavailable?: string;
 };
 
+/** aborted 是用户停止或断开连接，不是故障。 */
 export type TraceOutcome =
-  | 'ok' | 'invalid_input' | 'unavailable' | 'bad_reply' | 'timeout' | 'tool_error' | 'limit' | 'error';
+  | 'ok' | 'invalid_input' | 'unavailable' | 'bad_reply' | 'timeout' | 'tool_error' | 'limit' | 'error' | 'aborted';
 export type TraceUsage = { inputTokens?: number; outputTokens?: number };
 
 /** 只含固定分类、计数和白名单工具名。不要加入消息、参数、结果或异常信息。 */

@@ -48,10 +48,84 @@ function tokenUsage(raw: any): TraceUsage | undefined {
 type Errors = { badReply: string; unavailable?: string };
 type OnResponse = (usage?: TraceUsage) => void;
 
-/** 发出一次模型请求，返回未经校验的首个候选。 */
+/** 流式响应的总长度上限。正文最多 800 字，其余主要是每段的外层字段和不使用的思考内容。 */
+const maxStreamLength = 4_000_000;
+
+/** 按 SSE 格式逐条取出 data。多字节字符和 CRLF 可能被拆在两段里，注释行和其他字段忽略。 */
+async function* eventData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let rest = '';
+  let total = 0;
+  let data: string[] = [];
+  const read = function* (text: string, last: boolean) {
+    total += text.length;
+    if (total > maxStreamLength) throw new Error();
+    rest += text;
+    // 末尾的 CR 可能是 CRLF 的前半，等下一段再判断。
+    const lines = rest.split(last ? /\r\n|\r|\n/ : /\r\n|\r(?!$)|\n/);
+    rest = last ? '' : lines.pop()!;
+    // 有些服务最后一条后面没有空行。
+    for (const line of last ? [...lines, ''] : lines) {
+      if (line.startsWith('data:')) data.push(line.slice(line[5] === ' ' ? 6 : 5));
+      else if (!line && data.length) {
+        yield data.join('\n');
+        data = [];
+      }
+    }
+  };
+  for await (const chunk of body) yield* read(decoder.decode(chunk, { stream: true }), false);
+  yield* read(decoder.decode(), true);
+}
+
+/** 把流式响应拼成与普通响应相同的候选，之后走同一套校验。没有正常结束时抛错，不使用已收到的部分。 */
+async function readStream(body: ReadableStream<Uint8Array>, onText: (text: string) => void) {
+  let text: string | undefined = '';
+  const calls = new Map<unknown, { id?: string; type: unknown; function: { name: string; arguments: unknown } }>();
+  const message: Record<string, unknown> = {};
+  let finish_reason: unknown;
+  let usage: unknown;
+  let done = false;
+  for await (const data of eventData(body)) {
+    if (data.trim() === '[DONE]') {
+      done = true;
+      break;
+    }
+    const chunk = JSON.parse(data);
+    if (!chunk || typeof chunk !== 'object' || chunk.error) throw new Error();
+    usage = chunk.usage ?? usage;
+    // 只有一个候选。用量可能单独一条，此时 choices 为空。
+    const choice = chunk.choices?.find((c: any) => !c?.index);
+    if (!choice) continue;
+    finish_reason = choice.finish_reason || finish_reason;
+    const { content, tool_calls, ...others } = choice.delta ?? {};
+    for (const key of ['role', 'refusal', 'function_call']) if (others[key]) message[key] = others[key];
+    if (content != null) text = typeof content === 'string' && text !== undefined ? text + content : undefined;
+    for (const { index, id, type, function: fn } of tool_calls ?? []) {
+      // 有些服务每段都重复 ID 和名称。ID 不同就是另一个调用，即使序号相同也不能拼在一起。
+      let key = index ?? (id || [...calls.keys()].at(-1));
+      const seen = calls.get(key)?.id;
+      if (id && seen && seen !== id) key = id;
+      if (!calls.has(key)) calls.set(key, { type: 'function', function: { name: '', arguments: '' } });
+      const call = calls.get(key)!;
+      if (id) call.id = id;
+      if (type) call.type = type;
+      if (fn?.name && fn.name !== call.function.name) call.function.name += fn.name;
+      if (fn?.arguments != null) call.function.arguments = typeof fn.arguments === 'string' ? call.function.arguments + fn.arguments : fn.arguments;
+    }
+    if (content && text && text.length <= maxContentLength && !calls.size && !message.refusal && !message.function_call &&
+        (!message.role || message.role === 'assistant')) onText(text);
+  }
+  if (!done && !finish_reason) throw new Error();
+  // 任意片段格式不对都不采信已收到的半截文字。
+  message.content = text;
+  if (calls.size) message.tool_calls = [...calls.values()];
+  return { choice: { finish_reason, message }, usage };
+}
+
+/** 发出一次模型请求，返回未经校验的首个候选。提供 onText 时用流式请求。 */
 async function requestChoice<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[], toolChoice: 'required' | 'auto',
-  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse,
+  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse, onText?: (text: string) => void,
 ): Promise<any> {
   const { url, model, apiKey } = settings;
   // DeepSeek 的思考模式不支持强制选工具。其他兼容服务不传专有参数。
@@ -62,12 +136,19 @@ async function requestChoice<Name extends string>(
     const res = await send(url, {
       method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
-      body: JSON.stringify({ model, messages, tools, tool_choice: toolChoice, stream: false, ...extra }),
+      body: JSON.stringify({ model, messages, tools, tool_choice: toolChoice, stream: Boolean(onText), ...extra }),
     });
     if (!res.ok) throw new Error();
-    const body = await res.json();
-    choice = body.choices?.[0];
-    usage = tokenUsage(body.usage);
+    // 有些服务会忽略 stream，直接返回完整的 JSON。
+    if (onText && res.body && /^text\/event-stream\b/i.test(res.headers.get('content-type') ?? '')) {
+      const streamed = await readStream(res.body, onText);
+      choice = streamed.choice;
+      usage = tokenUsage(streamed.usage);
+    } else {
+      const body = await res.json();
+      choice = body.choices?.[0];
+      usage = tokenUsage(body.usage);
+    }
   } catch {
     throw new Error(errors.unavailable ?? unavailable);
   }
@@ -127,15 +208,26 @@ function readCall<Name extends string>(choice: any, tools: FunctionTool<Name>[],
 const leakedMarkup = /<\/?(?:think|tool_call|function)|<[|｜]|\[TOOL_CALLS\]|"(?:arguments|parameters)"\s*:/i;
 
 /**
- * 只接受正常结束的纯文本。长度和敏感信息按对话历史的标准检查，通过的答复下一轮可以原样带回。
+ * 长度和敏感信息按对话历史的标准检查，通过的答复下一轮可以原样带回。
  * 兼容服务的密钥不一定有 sk- 前缀，因此另外比对当前配置的原值。
+ * 这些检查对写到一半的正文同样成立：已经不合格的，再往下写也不会变合格。
  */
+function acceptable(text: string, apiKey: string): boolean {
+  return Boolean(text) && text.length <= maxContentLength && !hasSensitive(text) && !leakedMarkup.test(text) &&
+    !(apiKey && text.includes(apiKey));
+}
+
+/** 末尾可能是密钥的开头，要等后文才能确定。 */
+function endsInsideKey(text: string, apiKey: string): boolean {
+  return [...apiKey].some((_, i) => i > 0 && text.endsWith(apiKey.slice(0, i)));
+}
+
+/** 只接受正常结束的纯文本。 */
 function readText({ finish_reason, message }: any, apiKey: string, badReply: string): string {
   const { role = 'assistant', content, refusal, function_call } = message;
   const text = typeof content === 'string' ? content.trim() : '';
   if ((finish_reason && finish_reason !== 'stop') || role !== 'assistant' || refusal || function_call ||
-      !text || text.length > maxContentLength || hasSensitive(text) || leakedMarkup.test(text) ||
-      (apiKey && text.includes(apiKey))) throw new Error(badReply);
+      !acceptable(text, apiKey)) throw new Error(badReply);
   return text;
 }
 
@@ -148,12 +240,18 @@ export async function chooseTool<Name extends string>(
   return readCall(choice, tools, errors.badReply);
 }
 
-/** 由模型决定选工具还是直接答复。只要带了工具调用就按调用校验，不合格时报错，不改用正文。 */
+/**
+ * 由模型决定选工具还是直接答复。只要带了工具调用就按调用校验，不合格时报错，不改用正文。
+ * onPartial 见 AgentSession，省略时请求体与原来完全相同。
+ */
 export async function chooseToolOrText<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[],
-  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse,
+  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse, onPartial?: (text: string) => void,
 ): Promise<ToolCall<Name> | { text: string }> {
-  const choice = await requestChoice(settings, messages, tools, 'auto', signal, send, errors, onResponse);
+  const choice = await requestChoice(settings, messages, tools, 'auto', signal, send, errors, onResponse, onPartial && (raw => {
+    const text = raw.trimStart();
+    if (acceptable(text, settings.apiKey) && !endsInsideKey(text, settings.apiKey)) onPartial(text);
+  }));
   const calls = choice?.message?.tool_calls;
   // 没有调用时，兼容服务可能省略该字段，也可能返回 null 或空数组。
   const noCalls = calls == null || (Array.isArray(calls) && !calls.length);

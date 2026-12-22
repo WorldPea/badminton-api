@@ -29,8 +29,13 @@ export class SessionStore<Value> {
     return this.#entries.size;
   }
 
-  /** task 抛错时保留原值，后面排队的请求照常执行。 */
-  run<Result>(id: string, task: (value: Value | undefined) => Promise<{ value: Value; result: Result }>): Promise<Result> {
+  /**
+   * task 抛错时保留原值，后面排队的请求照常执行。
+   * 写入前最后检查一次 signal，中间没有异步步骤：返回的 Promise 成功就是已经写入，失败就是没有写入。
+   */
+  run<Result>(
+    id: string, task: (value: Value | undefined) => Promise<{ value: Value; result: Result }>, signal?: AbortSignal,
+  ): Promise<Result> {
     this.#prune();
     const entry: Entry<Value> = this.#entries.get(id) ?? { usedAt: this.#now(), pending: 0, tail: Promise.resolve() };
     // Map 保持插入顺序，重新插入后最久未用的会话排在最前。
@@ -39,7 +44,9 @@ export class SessionStore<Value> {
     entry.pending++;
     const current = entry.tail.then(async () => {
       try {
+        signal?.throwIfAborted();
         const { value, result } = await task(entry.value);
+        signal?.throwIfAborted();
         entry.value = value;
         return result;
       } finally {

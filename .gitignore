@@ -1,10 +1,13 @@
 data/
+*.local.json
 agent.local.json
 modules.local.json
 mcp.local.json
 preferences.local.json
 notes.local/
+handoff/
 node_modules/
 *.har
 *.log
 .DS_Store
+dist/

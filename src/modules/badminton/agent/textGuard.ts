@@ -91,6 +91,31 @@ const related: Partial<Record<Topic, RegExp>> = {
   payment: /付|扣|卡|授权|确认|订单|建单/,
 };
 
+/**
+ * 句子边界。“付款成功”后面接“后”“吗”“的”时意思不同，一句话写完之前不能判断。
+ * 条件、否定、疑问和时间的豁免都不会跨过这几个符号，所以写到这里能通过，单独看也成立。
+ * 逗号和冒号后面还是同一句，不算边界。另外两个容易误用的符号也不算：
+ * 省略号在检查时会被去掉，“付款…成功”等于“付款成功”。
+ * 换行后面可能是同一句的列表，“请提供以下信息：”之后才出现“手机号”。
+ */
+const sentenceEnd = /[。！？!?；;]+/g;
+
+/** 逐句放出模型正在写的文字。传入到目前为止的全文，只把单独看也能通过 safeAnswer 的开头部分交给 emit，每段只交一次。 */
+export function releaseSentences(topic: Topic, emit: (text: string) => void): (text: string) => void {
+  let sent = 0;
+  let checked = 0;
+  return text => {
+    let safe = sent;
+    for (const match of text.slice(checked).matchAll(sentenceEnd)) {
+      const end = checked + match.index + match[0].length;
+      if (safeAnswer(text.slice(0, end), topic)) safe = end;
+    }
+    checked = text.length;
+    if (safe > sent) emit(text.slice(sent, safe));
+    sent = safe;
+  };
+}
+
 /** 模型文字可以展示时返回 true。只判断这段文字，不修改内容。 */
 export function safeAnswer(raw: string, topic: Topic): boolean {
   const plain = raw.replace(listMark, '').normalize('NFKC');

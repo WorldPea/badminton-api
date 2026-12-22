@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { loadPreferences, preferenceNote, resolvePreferences, usesPreferences, type Preferences } from './agent/preferences.ts';
+import { loadPreferences, preferenceNote, resolvePreferences, usesPreferences, type Preferences } from './modules/badminton/agent/preferences.ts';
 
 const habits: Preferences = {
   courts: ['B7', 'B6', 'A7'], courtsNeeded: 2,

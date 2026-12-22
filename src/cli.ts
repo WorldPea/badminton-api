@@ -13,7 +13,7 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS } from './domain.ts';
+import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS, submitRefund } from './domain.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -44,7 +44,8 @@ const USAGE = `badminton-api — 乐动力订场客户端
   npm run matrix -- --date 2026-12-19 [--json]
   npm run book -- --date 2026-12-19 [--confirm] [--fast] [--now] ...
   npm run order -- --id <orderId>
-  npm run cancel -- --id <orderId>    取消未支付订单，立刻释放场次
+  npm run cancel -- --id <orderId>    关闭未付单，已付单只展示退款预览
+  申请退款时为每笔可退子单追加 --refund <子单号>:<金额分>，需全部匹配
   npm run count                      「我的」页订单数
 
 book 的可选项
@@ -483,13 +484,21 @@ async function cmdOrder(args: Args): Promise<void> {
 
 async function cmdCancel(args: Args): Promise<void> {
   const { api } = clientOrFail();
-  const id = flagString(args, 'id') ?? args.positional[1];
-  if (!id) fail('缺少 --id');
+  const id = flagString(args, 'id');
+  if (!id?.trim()) fail('缺少 --id');
+  if ([...args.flags.keys()].some(key => key !== 'id' && key !== 'refund') || args.lists.get('id')?.length !== 1 || args.positional.length)
+    fail('请仅指定一个 --id，申请退款时另逐笔指定 --refund 子单号:金额分');
+  const confirmed = args.lists.get('refund')?.map(item => {
+    const match = /^([^:\s]+):(\d+)$/.exec(item);
+    if (!match || !Number.isSafeInteger(Number(match[2]))) fail('--refund 须为 子单号:金额分，每笔分别填写');
+    return { subOrderId: match[1], refundMoney: Number(match[2]) };
+  });
 
   await guard(async () => {
     const { order } = await api.orderById(id);
 
     if (order.status === 'UNPAID') {
+      if (confirmed) fail('订单尚未支付，未退款也未取消，请重新核对订单状态');
       const ok = await api.closeOrder(id);
       if (!ok) fail(`取消 ${id} 失败`);
       console.log(`✓ 已取消未支付订单 ${id}，场次已释放`);
@@ -503,12 +512,12 @@ async function cmdCancel(args: Args): Promise<void> {
     if (!preview.length) fail('没查到可退的子订单');
     console.log(
       table(
-        ['子订单', '场地', '时段', '可退', '状态'],
+        ['子订单', '场地', '时段', '可退（分）', '状态'],
         preview.map((p) => [
           p.subOrderId,
           p.courtName ?? '-',
           `${p.startTime ?? ''}-${p.endTime ?? ''}`,
-          money(p.refundMoney),
+          String(p.refundMoney),
           p.refundStatus,
         ]),
       ),
@@ -518,13 +527,11 @@ async function cmdCancel(args: Args): Promise<void> {
     if (!refundable.length) fail('没有可退的子订单（可能已在退款中或已退完）');
     const total = refundable.reduce((sum, p) => sum + p.refundMoney, 0);
 
-    const results = await api.startRefund({
-      orderId: id,
-      subOrderIds: refundable.map((p) => p.subOrderId),
-    });
+    if (!confirmed) fail(`订单已支付，可退合计 ${money(total)}，未申请退款。核对后为每笔可退子单追加 --refund 子单号:金额分`);
+    const results = await submitRefund(api, id, refundable, confirmed);
     for (const r of results) {
       console.log(
-        `✓ 退款已受理：${r.refundId}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}${r.failureMessage ? `｜${r.failureMessage}` : ''}`,
+        `✓ 退款已受理：${r.refundId}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}`,
       );
     }
     console.log(`  合计申请退款 ${money(total)}，原路退回`);

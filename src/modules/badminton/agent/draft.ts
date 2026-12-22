@@ -1,6 +1,6 @@
 import {
   addDays, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch, watchAnchorMs, watchCutoffBeforeStartMs,
-} from '../shared/time.ts';
+} from '../../../shared/time.ts';
 import { badReply, questions } from './prompt.ts';
 import type { AgentConfig, BookingDraft, BookingParams, JsonObject } from './types.ts';
 

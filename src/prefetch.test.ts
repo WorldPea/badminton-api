@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createApi, type MatrixCourt } from './api.ts';
 import { LoginExpiredError, MtopClient, MtopError } from './mtop.ts';
-import { mtopPool } from './transport.ts';
+import { mtopPool, type TransportRequest } from './transport.ts';
 import type { RequestObservation } from './requestObservation.ts';
 import type { Plan } from './select.ts';
 import { orderTransport, prefetchBudget, startPrefetch, usableInventory, type PrefetchRead } from './prefetch.ts';
@@ -22,14 +22,14 @@ test('真实建单客户端只在写完建单后交出独立只读请求，不�
   let sent: (() => void) | undefined;
   let writes = 0;
   const result = Promise.withResolvers<void>();
-  t.mock.method(mtopPool, 'request', async (_path, req) => {
+  t.mock.method(mtopPool, 'request', async (_path: string, req: TransportRequest) => {
     writes++;
     sent = req.onSent;
     await result.promise;
     return { status: 200, text: JSON.stringify({ ret:['SUCCESS'], data:{order:{orderId:'test'}} }), setCookies:[] };
   });
   let reads = 0;
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     reads++;
     assert.ok(new URL(url).pathname.includes('reserve.matrix.price'));
     assert.equal(init.method, 'GET');
@@ -37,7 +37,7 @@ test('真实建单客户端只在写完建单后交出独立只读请求，不�
   });
   const api = createApi(new MtopClient(auth, { transport:orderTransport(auth, reader => { read = reader; }) }));
   const pending = api.createOrder({ data: {}, sign: 'test' });
-  assert.equal(read, undefined);
+  assert.equal<PrefetchRead | undefined>(read, undefined);
   assert.ok(sent);
   sent();
   assert.ok(read);
@@ -57,7 +57,7 @@ test('真实建单客户端只在写完建单后交出独立只读请求，不�
 test('独立预取记录拒绝状态、主动取消、超时和网络错误，保留原异常且每次只记一条', async t => {
   const auth = { xCentreToken: 'private-token', altySsoToken: 'private-auth', c: 'private-c_1' };
   let reader: PrefetchRead | undefined;
-  t.mock.method(mtopPool, 'request', async (_path, req) => {
+  t.mock.method(mtopPool, 'request', async (_path: string, req: TransportRequest) => {
     req.onSent?.();
     return { status: 200, text: JSON.stringify({ ret: ['SUCCESS'], data: {} }), setCookies: [] };
   });
@@ -68,7 +68,7 @@ test('独立预取记录拒绝状态、主动取消、超时和网络错误，�
   const events: RequestObservation[] = [];
   const log = (e: RequestObservation) => { events.push(e); throw Error('private-observer'); };
   let reply: (signal: AbortSignal) => Response;
-  const fetches = t.mock.method(globalThis, 'fetch', async (_url, opts) => reply(opts.signal));
+  const fetches = t.mock.method(globalThis, 'fetch', async (_url: string, opts: { signal: AbortSignal }) => reply(opts.signal));
   for (const status of [401, 403, 429]) {
     reply = () => new Response('private-denial', { status });
     await assert.rejects(reader(params, new AbortController().signal, log), new RegExp('HTTP ' + status));

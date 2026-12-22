@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadAgentSettings, runAgent, type AgentSession } from '../core/index.ts';
+import { defineWorkflow, loadAgentSettings, runAgent, ToolRegistry, type ToolParameters } from '../core/index.ts';
 import type { BusinessModule } from '../modules.ts';
 
 type Reply = { action: 'text'; text: string };
@@ -57,41 +57,42 @@ async function searchNotes(term: string, signal: AbortSignal) {
   return hits.join('\n\n') || '没有找到匹配的笔记，请换个关键词试试。';
 }
 
-function session(): AgentSession<Reply, Tool> {
-  return {
-    instructions: '你是只读笔记助手。提取用户给出的一个检索关键词，调用 searchNotes。没有明确关键词或要求其他操作时调用 ask。不要传路径或输出正文。',
-    tools: () => [
-      { type: 'function', function: {
-        name: 'searchNotes', description: '按关键词搜索本地笔记的标题和正文。',
-        parameters: {
-          type: 'object', properties: { term: { type: 'string', maxLength: maxTermLength } },
-          required: ['term'], additionalProperties: false,
-        },
-      } },
-      { type: 'function', function: {
-        name: 'ask', description: '请用户提供搜索关键词。',
-        parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
-      } },
-    ],
-    async execute({ name, args }, signal) {
-      const term = typeof args.term === 'string' ? args.term.trim() : '';
-      const text = name === 'searchNotes' && term && term.length <= maxTermLength && !/[\\/\p{Cc}]/u.test(term)
-        ? await searchNotes(term, signal) : question;
-      return { reply: { action: 'text', text } };
+const instructions = '你是只读笔记助手。提取用户给出的一个检索关键词，调用 searchNotes。没有明确关键词或要求其他操作时调用 ask。不要传路径或输出正文。';
+
+const answer = (text: string): { reply: Reply } => ({ reply: { action: 'text', text } });
+const parameters = (properties: ToolParameters['properties'], required: string[] = []): ToolParameters =>
+  ({ type: 'object', properties, required, additionalProperties: false });
+
+const tools = new ToolRegistry<void, { reply: Reply }, Tool>('knowledge', [
+  {
+    name: 'searchNotes', level: 'read', description: '按关键词搜索本地笔记的标题和正文。',
+    parameters: parameters({ term: { type: 'string', maxLength: maxTermLength } }, ['term']),
+    async run({ args }, _context, signal) {
+      const term = String(args.term).trim();
+      return answer(term && term.length <= maxTermLength && !/[\\/\p{Cc}]/u.test(term) ? await searchNotes(term, signal) : question);
     },
-  };
-}
+    invalid: () => answer(question),
+  },
+  {
+    name: 'ask', level: 'read', description: '请用户提供搜索关键词。',
+    parameters: parameters({}), run: () => answer(question),
+  },
+]);
+
+/** 查一次就结束，只有一步。以后需要先搜索再展开时在这里增加步骤。 */
+const workflow = defineWorkflow<void, 'search', Tool>({ start: 'search', steps: { search: { tools: ['searchNotes', 'ask'] } } });
 
 export function createKnowledgeModule(): BusinessModule {
   return {
     id: 'knowledge',
     name: '笔记助手',
-    async reply(raw) {
+    async reply(raw, _sessionId, live) {
       // 即使其他客户端带回上轮助手回复，也不向模型发送笔记摘要。
       const messages = Array.isArray(raw) ? raw.map(m =>
         m?.role === 'assistant' && typeof m.content === 'string' && m.content.trim()
           ? { role: 'assistant', content: '上轮回复仅在本地展示。' } : m) : raw;
-      return runAgent(loadAgentSettings('knowledge'), messages, session());
+      return runAgent<Reply, Tool>(loadAgentSettings('knowledge'), messages,
+        { instructions, ...tools.session(undefined, () => workflow.tools()) }, { signal: live?.signal });
     },
   };
 }

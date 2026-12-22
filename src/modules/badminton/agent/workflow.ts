@@ -112,9 +112,11 @@ function signalsOf(clauses: string[]): Signals {
 }
 
 const cardWord = /卡价|卡后价|会员价|折后价?|储值卡报价/;
-const limitWord = '不超过|不[高大多]于|最[多高]|至多|上限|控制在|≤|<=|低于|小于|少于|不到|<|超[过出]|[高大]于|>';
+/** 扣卡和实付金额通常是付款上限。后面跟着“才订”时才是筛选条件，须先询价。 */
+const paidWord = /扣|[刷用]卡|实付|支付|付款|到手/;
+const limitWord = '不超过?|别超过?|不[高大多]于|最[多高]|至多|上限|控制在|≤|<=|低于|小于|少于|不到|<|超[过出]|[高大]于|>';
 const amount = '¥?(\\d+(?:\\.\\d{1,2})?)(?![\\d.折%])';
-const limitBefore = new RegExp(`(${limitWord})(?:为|是|在|:)?${amount}`);
+const limitBefore = new RegExp(`(${limitWord})(?:为|是|在|:|扣卡?|付)?${amount}`);
 const limitAfter = new RegExp(`${amount}(?:元|块钱?)?(?:以内|以下|之内|封顶)`);
 const anyLimit = new RegExp(limitWord + '|以内|以下|之内|封顶');
 
@@ -124,7 +126,8 @@ const toCents = (yuan: string) => Math.round(Number(yuan) * 100);
 function cardOf(clauses: string[]): CardCondition | null | undefined {
   let found: CardCondition | null | undefined;
   for (const clause of clauses) {
-    const word = cardWord.exec(clause);
+    const paid = paidWord.test(clause) && anyLimit.test(clause) && /[就才再]/.test(clause) && book.test(clause);
+    const word = cardWord.exec(clause) ?? (paid ? /^/.exec(clause) : null);
     if (!word) {
       if (/(?:能|可以?)[用刷](?:储值)?卡.{0,3}[就才再]/.test(clause) && book.test(clause)) found = {};
       continue;

@@ -149,6 +149,8 @@ npm run serve          # 默认 http://127.0.0.1:8790
 
 [MCP Client](docs/mcp.md) 默认关闭。要保留订场并接入外部查询，可在 `modules.local.json` 使用 `{"modules":{"badminton":true,"mcp":true}}`。如已启用笔记，请同时保留 `"knowledge":true`。管理员在 `mcp.local.json` 指定可信服务器、只读凭据和工具白名单，修改模块开关后重启服务。
 
+[只读 MCP 服务](docs/mcp-server.md)方向相反，让本机的 Claude Code、Codex 等助手查询场馆信息、预约规则和场地库存。它是独立进程，默认关闭，配置 `mcpServer.local.json` 后用 `npm run mcp-server` 启动，不提供任何交易功能。
+
 在「MCP 助手」中提问才会连接外部工具服务。模型选择一个获准的工具，服务端校验参数后发起查询，结果直接以纯文本展示给用户。只读声明由服务器提供，请在远端限制实际权限。订场和笔记的工具不会对外开放。
 
 ### 订场助手
@@ -178,17 +180,18 @@ npm run serve          # 默认 http://127.0.0.1:8790
 - 任务默认只探路。自动建单和储值卡扣款分别勾选，扣卡还需另填扣款上限。助手不允许卡价不合格时回退建原价单。提交结果未知时先查原任务和订单，勿重复提交。
 - 取消任务和退款只提供本地预览及定位，最终操作仍在主页面核对和确认。订单摘要区分建单时和上次同步的状态，支付结果未知时先查原单。
 - 页面保留对话，每次发送本条消息和最近最多五轮需求、方案或追问。需要继续判断时，后台将本次库存状态、可订及所需块数、整单原价和可选卡价摘要发给模型。场馆原始响应、账号、卡号、订单和任务记录不加入模型上下文。请勿在消息中输入个人信息或密钥。
-- [短期会话](docs/session.md)在内存中保留草稿条件，闲置 30 分钟失效。「只改间隔为 15 秒」会保留原方案的其他条件。查询任务后须重新勾选授权。新对话或提交方案后，下一条消息开始新会话。
+- 普通问答可以接着说「再详细一点」。网页逐句显示通过检查的文字，可以点「停止」。业务方案只在收到完整结果后显示。
+- [短期会话](docs/session.md)在内存中分开保存闲聊和草稿，闲置 30 分钟失效。首份方案与原话有分歧时会追问。「只改间隔为 15 秒」会保留原方案的其他条件。查询任务后须重新勾选授权。新对话或提交方案后，下一条消息开始新会话。
 - 可在 `preferences.local.json` 配置[常用场地、时段和块数](docs/preferences.md)。新方案明确说「按老规矩」时才补充，不能预设任何交易授权。
 
 #### 普通问答与 Function Calling 调用路径
 
-1. `public/agent.js` 把消息发到 `POST /api/agent`。订场模块从 `src/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
-2. `src/core/` 提供模型通信和限次循环。普通问答允许首轮用经过校验的文字回答。涉及实际查询、交易或任务时，模型每轮必须选择一个工具，每次请求最多三轮。`src/agent/tools.ts` 定义业务工具与页面动作，`src/agent/policy.ts` 根据[用户要求和库存](docs/workflow.md)限定可选工具。
+1. `public/agent.js` 把消息发到 `POST /api/agent`。订场模块从 `src/modules/badminton/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
+2. `src/core/` 提供模型通信和限次循环。普通问答允许首轮用经过校验的文字回答。涉及实际查询、交易或任务时，模型每轮必须选择一个工具，每次请求最多三轮。`src/modules/badminton/agent/tools.ts` 定义业务工具与页面动作，`src/modules/badminton/agent/policy.ts` 根据[用户要求和库存](docs/workflow.md)限定可选工具。
 3. `draft.ts` 校验选场条件。`inventory.ts` 检查场次完整性和整单原价上限并调用原选场算法。同一次决策复用首次查询的条件和快照，下一条消息按会话中的草稿核对修改，重新查验所需库存。
 4. 页面将普通问答作为纯文本显示，不写入订场历史。用户提交确认卡后才进入独立的建单或挂任务接口。即时订场会复查库存，已经挂好的任务由调度器独立执行。
 
-完整的工具清单和数据单位见 [Agent 开发指南](docs/agent.md)。运行 `npm run eval` 可执行[离线评测](docs/evals.md)。需要检查轮次、工具、耗时和 token 用量时可选择开启[执行追踪](docs/tracing.md)，默认关闭。
+完整的工具清单和数据单位见 [Agent 开发指南](docs/agent.md)。运行 `npm run eval` 可执行[离线评测](docs/evals.md)。需要检查轮次、工具、耗时和 token 用量时可选择开启[执行追踪](docs/tracing.md)，默认关闭。记录下来的内容可用 `npm run trace-view` 在本机页面查看。用真实模型评测见[真实评测](docs/evals-live.md)，默认只预览，不联网也不产生费用。
 
 ### 后台常驻（launchd）
 
@@ -259,7 +262,7 @@ launchctl bootout gui/$(id -u)/com.badminton-api.token-watch
 
 - 周末四时段模式适用于定时抢场与捡漏。默认订一块连续两小时，先 B 区再 A 区。区内按 14–16、10–12、12–14、16–18 排序，同一时段从 7 至 2 号选场。
 - 勾选「优先两块」时，先在所有窗口找同一时段的两块场，每块各连续两小时，按两块 B 区、B 和 A 各一块、两块 A 区的顺序选。所有窗口均无合格双场时，才按单场顺序选一块。只创建一张订单，成功或结果未知时停止，不再另订第二块。普通多块模式仍需凑足指定块数。
-- `POST /api/task` 用 `windows`、`zoneFirst: true` 和 `courtsNeeded: 1` 提交周末计划，原单时段仍用 `window`。立即下单与真实任务都需 `confirm: true`。网页接口的 `maxPrice` 限制原价，`maxCardPayment` 限制自动扣卡，均为元，落盘存整数分。只有 `cardPay: true` 才授权扣款，`allowFullPrice: true` 允许卡价不合格时按限额内原价建待付单。
+- `POST /api/task` 用 `windows`、`zoneFirst: true` 和 `courtsNeeded: 1` 提交周末计划，原单时段仍用 `window`。立即下单与真实任务都需 `confirm: true`。此时必须写明本次的日期、时段、场地、块数和 `maxPrice`，不会用默认配置补。网页接口的 `maxPrice` 限制原价，`maxCardPayment` 限制自动扣卡，均为元，落盘存整数分。只有 `cardPay: true` 才授权扣款，`allowFullPrice: true` 允许卡价不合格时按限额内原价建待付单。
 - 优先两块的周末任务用 `courtsNeeded: 2`、`zoneFirst: true` 和 `allowSingleFallback: true`。两个金额上限均按双场总额填写，单场上限减半并向下取整到分。例如双场原价 500 元、扣卡 440 元，则单场原价不超过 250 元、扣卡不超过 220 元。预检前可在同一请求中带上 `replaceId`，原位升级同账号、同日期和相同选场范围的单场极速定时任务，保留原有开售时间、任务 ID 和复盘。
 - 在开售前五分钟预检之前，可用 `replaceId` 将「优先两块」定时任务改成按 `choices` 列出的整单顺序选择。每一项仅包含 `courts` 和 `window`，可以是同场连续四小时、同一时段两块各两小时，或明确列出的单场两小时。每次只订一项，不能把不同项混拼。原时段、场地范围和付款授权不可扩大。同场四小时也按整单限额，两小时单场限额减半。未写入列表的单场不会自动补订。
 - 本地服务会拦截同账号、同日期的重复任务和即时下单。已成交订单在关单或全额退款后，先刷新订单状态再重订。独立命令行进程与小程序的操作不受服务互斥保护。请勿同时使用多个入口预约同一天。
@@ -348,7 +351,7 @@ node src/preopen.ts 2026-12-26 2026-12-27
 | `matrix --date` | 打印场次矩阵（`¥` 可订、`×` 已订、`·` 无此时段） |
 | `book --date [--confirm] [--fast]` | 选场并建单；默认干跑，`--fast` 跳过前置校验 |
 | `order --id` | 查订单状态与子订单 |
-| `cancel --id` | 取消未支付订单，或对已支付订单发起原路退款 |
+| `cancel --id` | 关闭未支付订单。已付单仅展示预览，申请退款须为每笔可退子单追加 `--refund <子单号>:<金额分>`，见[交易保护](docs/transaction.md) |
 | `count` | 「我的」页各状态订单数 |
 | `token-watch` | 每 5 分钟探活一次登录态，记录到 `data/token-life.log`，失效时通知 |
 | `serve` | 起本地网页服务，浏览器打开 `http://127.0.0.1:8790` |
@@ -364,6 +367,19 @@ node src/preopen.ts 2026-12-26 2026-12-27
   注意命令行参数会留在 shell 历史里，介意就改配置文件。
 - 这个字段是小程序的「预留手机号」，从抓包只看到它被原样放进订单，没看到服务端校验它
   和账号绑定手机是否一致；换号是否触发风控没有实测。
+
+## 打包分发
+
+`bash scripts/pack.sh` 会在 `dist/` 生成源码压缩包，给别人在 macOS 或 Windows 上用。包里有这几样：
+
+- 运行文件；
+- 两个系统的启动和导入登录态脚本（`packaging/`）；
+- 给对方的使用说明（`packaging/README.md`，进包后改名为 `README.md`）；
+- 本文件（进包后改名为 `MANUAL.md`，去掉截图）。
+
+`data/`、`*.local.json`、`notes.local/`、`handoff/`、`docs/` 和测试不进包。打包时会检查入口文件是否齐全，并检查包里有没有手机号、密钥、订单号和本机路径，发现就停。
+
+`bash scripts/pack.sh --full` 会额外带上 `data/`、`docs/` 和测试，文件名带 `-full`；`handoff/`、`*.local.json`、`notes.local/` 等本机私有和密钥文件仍然排除。`data/` 里有登录态、手机号、Server酱密钥和订单。为了不在对方电脑上用你的账号开抢，包里等待中的任务会标为已取消；只改包里那份，本机任务不动。这个包只发给信得过的人。想作废包里的登录态，在小程序里退出登录即可。
 
 ## 设计上的取舍
 
@@ -407,7 +423,7 @@ node src/preopen.ts 2026-12-26 2026-12-27
 |---|---|---|
 | 网页、命令行和服务端的调用关系 | `public/`、`src/server.ts`、`src/cli.ts` | [项目架构](docs/architecture.md) |
 | 通用工具循环、模块注册、增加新业务 | `src/core/`、`src/modules.ts`、`src/modules/` | [模块开发](docs/modules.md) |
-| 工具定义、模型通信和草稿校验 | `src/agent/index.ts`、`public/agent.js` | [订场助手](docs/agent.md) |
+| 工具定义、模型通信和草稿校验 | `src/modules/badminton/agent/index.ts`、`public/agent.js` | [订场助手](docs/agent.md) |
 | 库存、连续时段和选场顺序 | `src/select.ts`、`src/domain.ts` | [选场和金额单位](docs/booking.md) |
 | 定时、捡漏、预取和复盘 | `src/scheduler.ts`、`src/snipe.ts`、`src/replay.ts` | [任务调度](docs/scheduler.md) |
 | 建单、扣款和结果未知时的处理 | `src/domain.ts`、`src/api.ts` | [交易保护](docs/transaction.md) |

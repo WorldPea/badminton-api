@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { MatrixCourt } from './api.ts';
-import { agentReply, agentSettings } from './agent/index.ts';
-import { editMaxPrice, sessionReply, type BookingSession } from './agent/session.ts';
+import { agentReply, agentSettings } from './modules/badminton/agent/index.ts';
+import { editMaxPrice, sessionReply, type BookingSession } from './modules/badminton/agent/session.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { SessionStore, sessionId } from './core/session.ts';
 
@@ -91,6 +91,9 @@ const now = Date.parse('2026-12-22T10:30:00+08:00');
 const settings = agentSettings({ baseUrl: 'https://example.test/v1', model: 'demo', apiKey: 'fake-key' });
 const config = { ...DEFAULT_CONFIG, maxPrice: 50000 };
 const plan = { date: '2026-12-26', window: ['14:00', '16:00'], courts: ['B7', 'B6', 'B4'], courtsNeeded: 2, maxPrice: 400 };
+/** 与 plan 一致的完整原话。首轮会核对模型是否自行填写条件，只说“捡漏”不足以得到草稿。 */
+const slots = '周六 14-16 点，按 B7、B6、B4 要两块，';
+const full = slots + '原价不超过 400 元，';
 type Call = [name: string, args?: Record<string, unknown>];
 
 /** 模拟一页对话：保留历史文字和会话，每条消息指定模型依次给出的工具调用。 */
@@ -152,7 +155,7 @@ test('只改一个条件时直接在旧草稿上修改，不请求模型，其�
   ];
   for (const [text, patch] of cases) {
     const f = chat();
-    const first = await f.say('捡漏', ['prepareWatchTask', { ...plan, intervalSeconds: 12 }]);
+    const first = await f.say(full + '捡漏', ['prepareWatchTask', { ...plan, intervalSeconds: 12 }]);
     const reply = await f.say(text);
     assert.equal(reply.action, 'watch', text);
     assert.deepEqual(reply.params, { ...first.params, ...patch }, text);
@@ -162,7 +165,7 @@ test('只改一个条件时直接在旧草稿上修改，不请求模型，其�
 
 test('模型改错未提及的场地顺序、块数、限额、日期和动作时，全部以旧草稿为准', async () => {
   const f = chat();
-  const first = await f.say('捡漏', ['prepareWatchTask', plan]);
+  const first = await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const wrong = { date: '2026-12-27', window: ['20:00', '22:00'], courts: ['B4', 'A2'], courtsNeeded: 1, maxPrice: 500 };
   const reply = await f.say('麻烦每隔 15 秒刷新看看，谢谢', ['prepareReleaseTask', { ...wrong, daysBefore: 1 }]);
   assert.equal(reply.action, 'watch');
@@ -186,7 +189,7 @@ test('模型改错未提及的场地顺序、块数、限额、日期和动作�
 
 test('手改原价上限只更新这一项，之后改其他条件时沿用，无效金额不写入', async () => {
   const f = chat();
-  const first = await f.say('捡漏', ['prepareWatchTask', plan]);
+  const first = await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const before = f.session();
   for (const bad of [0, -1, 380.123, 500.01, '380', null, NaN]) assert.throws(() => editMaxPrice(before, bad, config), /原价上限需大于 0/);
   assert.deepEqual(f.session(), before);
@@ -199,21 +202,21 @@ test('手改原价上限只更新这一项，之后改其他条件时沿用，�
 test('用户点名的场地以外不得加入，只调先后时不得减少场地', async () => {
   for (const [text, courts] of [['加上 B5，放最前面', ['A2', 'B5', 'B7', 'B6', 'B4']], ['优先 B4', ['B4', 'B7']]] as const) {
     const f = chat();
-    await f.say('捡漏', ['prepareWatchTask', plan]);
+    await f.say(full + '捡漏', ['prepareWatchTask', plan]);
     const before = f.session();
     assert.deepEqual(await f.say(text, ['prepareWatchTask', { ...plan, courts }]),
       { action: 'ask', text: '可以选哪些场地？请按优先顺序列出，例如 B7、B6、B4。' });
     assert.deepEqual(f.session(), before);
   }
   const f = chat();
-  await f.say('捡漏', ['prepareWatchTask', plan]);
+  await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const reply = await f.say('优先 B4', ['prepareWatchTask', { ...plan, courts: ['B4', 'B7', 'B6'] }]);
   assert.deepEqual(reply.params.courts, ['B4', 'B7', 'B6']);
 });
 
 test('不适用或无效的修改会追问，不改变已有草稿', async () => {
   const f = chat();
-  await f.say('定时', ['prepareReleaseTask', plan]);
+  await f.say(full + '定时', ['prepareReleaseTask', plan]);
   const before = f.session();
   assert.match((await f.say('只改间隔为15秒')).text, /不是捡漏任务/);
   assert.match((await f.say('只改成四块')).text, /同时订几块/);
@@ -228,7 +231,7 @@ test('不适用或无效的修改会追问，不改变已有草稿', async () =>
 
 test('“刚才那两块”只认实际选中的场地，并重新检查库存', async () => {
   const f = chat();
-  const first = await f.say('查余场', ['previewBooking', plan]);
+  const first = await f.say(full + '查余场', ['previewBooking', plan]);
   assert.deepEqual(first.inventory.selected, ['B7', 'B4']);
   f.free.add('B6');
   const book = await f.say('就订刚才那两块');
@@ -247,7 +250,7 @@ test('“刚才那两块”只认实际选中的场地，并重新检查库存',
 
 test('模型对“刚才那两块”给出其他场地时仍锁定实际选择，块数不符则追问', async () => {
   const f = chat();
-  await f.say('查余场', ['previewBooking', plan]);
+  await f.say(full + '查余场', ['previewBooking', plan]);
   f.free.add('B6');
   const reply = await f.say('麻烦帮忙把刚才选的那两块场地订了', ['prepareBooking', plan]);
   assert.equal(reply.action, 'book');
@@ -257,7 +260,7 @@ test('模型对“刚才那两块”给出其他场地时仍锁定实际选择�
   assert.match((await f.say('就订那块')).text, /直接写出场号/);
 
   const other = chat();
-  await other.say('捡漏', ['prepareWatchTask', plan]);
+  await other.say(full + '捡漏', ['prepareWatchTask', plan]);
   assert.match((await other.say('就订刚才那两块')).text, /直接写出场号/);
   assert.equal(other.stats.model, 1);
 });
@@ -268,7 +271,7 @@ test('改了日期或排除了场地后，不再沿用之前选中的场地', as
     ['改成捡漏，去掉 B4', undefined],
   ] as [string, Call | undefined][]) {
     const f = chat();
-    await f.say('查余场', ['previewBooking', plan]);
+    await f.say(full + '查余场', ['previewBooking', plan]);
     f.free.clear();
     await f.say(text, ...(call ? [call] : []));
     assert.match((await f.say('就订刚才那两块')).text, /直接写出场号/);
@@ -278,7 +281,7 @@ test('改了日期或排除了场地后，不再沿用之前选中的场地', as
 test('按库存分支的请求改条件后重新核对，结果与动作不符时不沿用模型结论', async () => {
   const f = chat();
   const query: Call = ['queryAvailableCourts', { ...plan, courts: ['B6', 'B4'] }];
-  const first = await f.say('B6、B4 要两块，够就订，不够就捡漏', query, ['prepareWatchTask']);
+  const first = await f.say('周六 14-16 点，原价不超过 400 元，B6、B4 要两块，够就订，不够就捡漏', query, ['prepareWatchTask']);
   assert.equal(first.action, 'watch');
   assert.equal((await f.say('只改间隔为15秒')).params.intervalMs, 15000);
   // 模型误把块数留在两块，查出不足。按用户说的一块重新核对，应走订场分支。
@@ -292,19 +295,19 @@ test('按库存分支的请求改条件后重新核对，结果与动作不符�
 test('第一份草稿误用卡价或扣卡上限作为原价时先追问，明确的原价仍可采用', async () => {
   for (const text of ['卡价不超过 300 元', '扣卡上限 300 元', '原价不超过 400，卡价不超过 300 元']) {
     const f = chat();
-    const reply = await f.say('周六捡漏，' + text, ['prepareWatchTask', { ...plan, maxPrice: 300 }]);
+    const reply = await f.say(slots + '捡漏，' + text, ['prepareWatchTask', { ...plan, maxPrice: 300 }]);
     assert.equal(reply.action, 'ask', text);
     assert.match(reply.text, /原价上限，还是卡价/);
     assert.equal(f.session()?.draft, undefined);
   }
   const f = chat();
-  const reply = await f.say('周六捡漏，原价和卡价都不超过 400 元', ['prepareWatchTask', plan]);
+  const reply = await f.say(slots + '捡漏，原价和卡价都不超过 400 元', ['prepareWatchTask', plan]);
   assert.equal(reply.params.maxPrice, 400);
 });
 
 test('对话里提过卡价条件时，改场地后仍按条件重新询价', async () => {
   const f = chat();
-  const first = await f.say('B7、B4 要两块，整单卡价不超过 90 元就订', ['queryAvailableCourts', plan], ['prepareBooking']);
+  const first = await f.say(slots + '整单卡价不超过 90 元就订', ['queryAvailableCourts', plan], ['prepareBooking']);
   assert.equal(first.action, 'book');
   f.prices.card = 20000;
   const reply = await f.say('去掉 B6', ['queryAvailableCourts', plan], ['previewBooking']);
@@ -315,7 +318,7 @@ test('对话里提过卡价条件时，改场地后仍按条件重新询价', as
 /** 旧草稿为捡漏、两块、原价上限 400 元。wrong 模拟模型把卡价填进原价上限，并把块数改成一块。 */
 async function cardChat(text: string, amount: number) {
   const f = chat();
-  await f.say('捡漏', ['prepareWatchTask', plan]);
+  await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const wrong = { ...plan, courtsNeeded: 1, maxPrice: amount };
   return { ...f, wrong, reply: await f.say(text, ['prepareWatchTask', wrong]) };
 }
@@ -329,7 +332,7 @@ test('补充或修改卡价、折后价和扣卡条件时，原价上限和块�
     assert.deepEqual([reply.params.maxPrice, reply.params.courtsNeeded], [400, 2], text);
   }
   const f = chat();
-  await f.say('捡漏', ['prepareWatchTask', plan]);
+  await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   f.prices.card = 30000;
   const query: Call = ['queryAvailableCourts', { ...plan, courtsNeeded: 1, maxPrice: 380 }];
   const book = await f.say('卡价不超过 380 就订', query, ['prepareBooking']);
@@ -346,7 +349,7 @@ test('同一句话里的原价和卡价各归各的，写明的原价照常修�
     ['不看卡价，原价不超过 350', 350], ['原价从 400 降到 350 元', 350], ['不限价了', undefined],
   ] as const) {
     const f = chat();
-    await f.say('捡漏', ['prepareWatchTask', plan]);
+    await f.say(full + '捡漏', ['prepareWatchTask', plan]);
     const reply = await f.say(text, ['prepareWatchTask', { ...plan, courtsNeeded: 1, maxPrice: 300 }]);
     assert.deepEqual([reply.params.maxPrice, reply.params.courtsNeeded], [maxPrice, 2], text);
   }
@@ -360,7 +363,7 @@ test('分不清是原价还是卡价、块数是说明还是修改时追问，�
     ['300 元以内就刷卡', /原价上限，还是卡价/], ['原价不变，改成 300 元', /原价上限，还是卡价/], ['一块卡价不超过 190', /同时订几块/],
   ] as const) {
     const f = chat();
-    await f.say('捡漏', ['prepareWatchTask', plan]);
+    await f.say(full + '捡漏', ['prepareWatchTask', plan]);
     const before = f.session();
     assert.match((await f.say(text)).text, question, text);
     assert.deepEqual(f.session(), before);
@@ -373,7 +376,7 @@ test('分不清是原价还是卡价、块数是说明还是修改时追问，�
 
 test('回答卡价追问时给出的金额不会写进原价上限', async () => {
   const f = chat();
-  await f.say('查余场', ['previewBooking', plan]);
+  await f.say(full + '查余场', ['previewBooking', plan]);
   assert.match((await f.say('每块卡价不超过 200 就订', ['prepareBooking', plan])).text, /卡价条件按整单比较/);
   // 模型误按原价 380 元查询，得出超预算。实际总价 400 元未超原价上限，卡价 80 元也合格。
   const reply = await f.say('380 元', ['queryAvailableCourts', { ...plan, maxPrice: 380 }], ['previewBooking']);
@@ -383,10 +386,10 @@ test('回答卡价追问时给出的金额不会写进原价上限', async () =>
 });
 
 test('明说仅查询或先不订时只展示试算，不恢复旧的订场或任务方案', async () => {
-  for (const kind of ['prepareWatchTask', 'prepareReleaseTask', 'prepareBooking']) {
+  for (const [kind, opening] of [['prepareWatchTask', '捡漏'], ['prepareReleaseTask', '定时'], ['prepareBooking', '预约']]) {
     for (const text of ['先不订，改成一块', '仅查询，改成一块', '先别下单，只改成一块', '先别挂，只改成一块']) {
       const f = chat();
-      await f.say('开始', [kind, plan]);
+      await f.say(full + opening, [kind, plan]);
       const reply = await f.say(text, ['queryAvailableCourts', { ...plan, courtsNeeded: 1 }], ['previewBooking']);
       assert.equal(reply.action, 'preview', kind + text);
       assert.equal(reply.params.courtsNeeded, 1);
@@ -400,7 +403,7 @@ test('明说仅查询或先不订时只展示试算，不恢复旧的订场或�
 
 test('查询任务和追问不清除草稿，之后仍可只改一个条件', async () => {
   const f = chat();
-  const first = await f.say('捡漏', ['prepareWatchTask', plan]);
+  const first = await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const before = f.session();
   assert.deepEqual(await f.say('查看当前任务', ['listTasks']), { action: 'tasks' });
   assert.equal((await f.say('换个时间', ['ask', { field: 'window' }])).action, 'ask');
@@ -411,7 +414,7 @@ test('查询任务和追问不清除草稿，之后仍可只改一个条件', as
 
 test('会话失效后不凭旧对话拼草稿，条件说全后恢复正常', async () => {
   const f = chat();
-  await f.say('查余场', ['previewBooking', plan]);
+  await f.say(full + '查余场', ['previewBooking', plan]);
   for (const cleared of [undefined, { ...f.session()!, stadiumId: 1 }]) {
     f.reset(cleared);
     assert.match((await f.say('就订刚才那两块')).text, /已失效/);
@@ -426,7 +429,7 @@ test('会话失效后不凭旧对话拼草稿，条件说全后恢复正常', as
 
 test('会话只保存选场条件和选中场号，不含库存、报价或授权，模型也收不到选中的场地', async () => {
   const f = chat();
-  await f.say('查卡价', ['queryCardPrice', plan], ['previewBooking']);
+  await f.say(full + '查卡价', ['queryCardPrice', plan], ['previewBooking']);
   assert.deepEqual(f.session(), {
     stadiumId: config.stadiumId, draft: { action: 'preview', ...plan }, selected: ['B7', 'B4'],
   });
@@ -475,13 +478,14 @@ test('HTTP 入口按请求头隔离会话，旧客户端和笔记模块不受影
     return { status: response.status, data: await response.json() as any };
   };
 
-  assert.equal((await post('捡漏', idA)).data.params.intervalMs, 10000);
+  const opening = full.replace('周六', '2099-12-19') + '捡漏';
+  assert.equal((await post(opening, idA)).data.params.intervalMs, 10000);
   const calls = modelCalls;
   const edits = await Promise.all([post('只改间隔为15秒', idA), post('只改成一块', idA)]);
   assert.equal(modelCalls, calls);
   assert.deepEqual(edits.map(e => [e.data.params.intervalMs, e.data.params.courtsNeeded]), [[15000, 2], [15000, 1]]);
-  assert.equal((await post('只改间隔为15秒', idB)).data.params.intervalMs, 10000, '其他会话看不到这份草稿');
-  assert.equal((await post('只改间隔为15秒')).data.params.intervalMs, 10000, '旧客户端仍由模型处理');
+  assert.equal((await post(opening, idB)).data.params.intervalMs, 10000, '其他会话看不到这份草稿');
+  assert.equal((await post(opening)).data.params.intervalMs, 10000, '旧客户端仍由模型处理');
   assert.equal((await post('查测试', idA, '?module=knowledge')).data.action, 'text');
   assert.equal((await post('只改间隔为20秒', idA)).data.params.courtsNeeded, 1);
 

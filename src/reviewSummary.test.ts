@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import type { ReplayEvent } from './replay.ts';
 import { reviewSummary } from './reviewSummary.ts';
 
+type RequestEvent = Extract<ReplayEvent, { kind: 'request' | 'sending' }>;
+
 const T = Date.parse('2026-12-13T07:00:00+08:00');
 const plan: ReplayEvent = {
   at: T - 100000, phase: 'waiting', kind: 'plan', releaseAt: T, mode: 'release', date: '2026-12-19',
@@ -12,11 +14,11 @@ const plan: ReplayEvent = {
 const choice: ReplayEvent = {
   kind: 'choice', court: 'B3', window: ['10:00','12:00'], original: 25000, at: T, phase: 'snipe',
 };
-const sending: ReplayEvent = {
+const sending: RequestEvent = {
   kind: 'sending', at: T, phase: 'snipe', sent: T - 3, offsetMs: -44,
   api: 'trade.order.create', amount: 22000, card: true,
 };
-const reply: ReplayEvent = {
+const reply: RequestEvent = {
   ...sending, kind: 'request', at: T + 815, received: T + 815, elapsedMs: 818, arrived: T - 36,
   code: 'FAIL_BIZ_PIECE_INVENTORY_NONE',
 };
@@ -24,7 +26,7 @@ const cell = {
   court: 'B3', start: '10:00', end: '11:00', price: 12500, inventory: 1, open: true, locked: false, own: false,
 };
 const cells = [cell, { ...cell, start: '11:00', end: '12:00' }];
-function matrix(ms: number, snapshot = cells): ReplayEvent {
+function matrix(ms: number, snapshot = cells): RequestEvent {
   return {
     kind: 'request', api: 'reserve.matrix.price', at: T + ms, phase: 'poll', code: 'SUCCESS',
     sent: T + ms - 35, received: T + ms, offsetMs: 0, pageNo: 0, pageSize: 7, cells: snapshot,

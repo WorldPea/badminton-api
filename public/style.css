@@ -1777,7 +1777,7 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 #agent-start p { color: var(--muted); line-height: 1.7; margin: 8px 0 20px; }
 #agent-start button { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 13px; margin: 8px 0; border-radius: 8px; }
 #agent-start b { min-width: 4em; color: var(--ok-strong); }
-#agent-log > div { line-height: 1.65; margin: 0 0 16px; white-space: pre-wrap; }
+#agent-log > div, #agent-live { line-height: 1.65; margin: 0 0 16px; white-space: pre-wrap; }
 #agent-log .agent-user { background: var(--sel-fill); border: 1px solid var(--line-2); border-radius: 12px 12px 2px 12px; padding: 8px 12px; margin-left: auto; width: fit-content; max-width: 88%; }
 #agent-error, .agent-warn { color: var(--warn); }
 #agent-error:empty { display: none; }

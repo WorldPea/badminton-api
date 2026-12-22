@@ -42,7 +42,7 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     throw new Error(name);
   });
   let server!: http.Server;
-  const listen = http.Server.prototype.listen;
+  const listen: (this: http.Server, port: number, host: string) => http.Server = http.Server.prototype.listen;
   const intercept = ctx.mock.method(http.Server.prototype, 'listen', function (this: http.Server) {
     server = this;
     return listen.call(this, 0, '127.0.0.1');
@@ -67,7 +67,7 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
   const base = { date: '2099-12-19', window: ['14:00','16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
   await ctx.test('客户不能查看、修改或覆盖服务端模型配置，聊天只生成方案', async (t) => {
     const file = path.join(dir, 'agent.local.json');
-    const messages = [{ role: 'user', content: '定时抢场' }];
+    const messages = [{ role: 'user', content: '2099-12-19 14-16 点，B3 一块，定时抢场' }];
     assert.equal((await request('agent')).status, 404);
     for (const raw of [null, 'invalid json']) {
       if (raw) fs.writeFileSync(file, raw);
@@ -122,7 +122,7 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     assert.equal(calls, 1);
     assert.equal(reply.data.params.mode, 'release');
     assert.doesNotMatch(JSON.stringify(reply.data), /fake-key|confirm|cardPay|mobile/);
-    const composite = await request('agent', { messages:[{role:'user', content:'先查余场、卡价，有场就订'}] });
+    const composite = await request('agent', { messages:[{role:'user', content:'2099-12-19 14-16 点，B3 一块，先查余场、卡价，有场就订'}] });
     assert.equal(composite.status, 200, composite.data.error);
     assert.equal(calls, 4);
     assert.equal(composite.data.action, 'book');

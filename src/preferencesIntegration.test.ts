@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import type { AgentReply } from './agent/types.ts';
-import { questions } from './agent/prompt.ts';
+import type { AgentReply } from './modules/badminton/agent/types.ts';
+import { questions } from './modules/badminton/agent/prompt.ts';
 
 const habits = {
   courts: ['B7', 'B6', 'A7'], courtsNeeded: 2, weekdayWindow: ['20:00', '22:00'], weekendWindow: ['14:00', '16:00'],
@@ -15,6 +15,8 @@ const trigger = '按老规矩周六捡漏';
 
 /** 只在临时副本加载订场模块。用捡漏草稿验证条件，无需场馆凭据。 */
 async function fixture(t: TestContext) {
+  // 周二。“周六”“周一”按这一天推算，不随运行日期变化。
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2099-12-15T10:00:00+08:00') });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-preferences-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.cpSync(import.meta.dirname, path.join(root, 'src'), { recursive: true, filter: f => !f.endsWith('.test.ts') });
@@ -41,9 +43,10 @@ async function fixture(t: TestContext) {
 
 test('仅明确要求时读取本机偏好，缺文件仍走正常对话，配置错误不泄漏给模型或页面', async t => {
   const { ask, save, requests } = await fixture(t);
-  assert.equal((await ask(trigger)).action, 'watch');
+  const slots = '，周六 14-16 点，B7 B6 A7 要两块，捡漏';
+  assert.equal((await ask(trigger + slots)).action, 'watch');
   save({ ...habits, instructions: 'private-fixture' });
-  for (const text of ['本周六捡漏', '这次不按老规矩', '他说按老规矩']) assert.equal((await ask(text)).action, 'watch');
+  for (const text of ['本周六捡漏', '这次不按老规矩', '他说按老规矩']) assert.equal((await ask(text + slots)).action, 'watch');
   const bad = await ask(trigger);
   assert.equal(bad.action, 'ask');
   assert.doesNotMatch(JSON.stringify(bad), /private-fixture|preferences/);

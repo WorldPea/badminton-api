@@ -62,6 +62,9 @@ function tasksOfMode(tasks, mode = state.mode) {
 const paymentPending = (t) => t.paymentUnknown && !['PAID', 'CLOSED'].includes(state.orderLive.get(t.orderId)?.order.status);
 const isUnknownTask = (t) => paymentPending(t) || (t.status === 'failed' && /结果未知|没拿到结果/.test(t.message || ''));
 
+/** 移除前必须确认核对过的任务，口径同 scheduler.ts resultUnknown()。旧记录可能只留下在途标记，没有「结果未知」的文案 */
+const needsCheck = (t) => isUnknownTask(t) || Boolean(t.creatingAt && !t.orderId);
+
 const isFlexPlan = (plan) => plan.zoneFirst === true && plan.courtsNeeded === 2 && plan.allowSingleFallback === true;
 const isSnipeTask = (t) => t.mode !== 'watch' && t.fast && t.confirm &&
   (t.plan.courtsNeeded === 1 || isFlexPlan(t.plan) || t.plan.choices?.length > 0) &&
@@ -517,8 +520,11 @@ function footHTML(task) {
     } else right.push(`<button type="button" class="small ghost" data-cancel="${task.id}">取消</button>`);
   }
   if (task.orderId) right.push(`<button type="button" class="small ghost" data-order="${task.id}">查订单</button>`);
-  if (isUnknownTask(task)) right.push(`<button type="button" class="small danger" data-remove="${task.id}" data-strong="1">已核对，移除</button>`);
-  else if (!active) right.push(`<button type="button" class="small ghost" data-remove="${task.id}">移除</button>`);
+  if (!active) {
+    right.push(needsCheck(task)
+      ? `<button type="button" class="small danger" data-remove="${task.id}" data-strong="1">已核对，移除</button>`
+      : `<button type="button" class="small ghost" data-remove="${task.id}">移除</button>`);
+  }
   return `<div class="tcard-foot"><div class="foot-left"><button type="button" class="link-btn" data-logs-toggle="${task.id}" data-open="${open ? 1 : 0}">${label}</button></div><div class="foot-right">${right.join('')}</div></div>`;
 }
 
@@ -668,7 +674,7 @@ function unpaidDue(t) {
 }
 
 /** 「清理已结束」只清能放心清的：结果未知的、待付款还没过截止的都留着 */
-const canClear = (t) => !isActiveTask(t) && !isUnknownTask(t) && !unpaidDue(t);
+const canClear = (t) => !isActiveTask(t) && !needsCheck(t) && !unpaidDue(t);
 
 async function clearFinishedTasks() {
   const list = tasksOfMode(state.tasks || []).filter(canClear);
@@ -727,7 +733,8 @@ async function onTasksClick(e) {
     btn.disabled = true;
     const action = d.cancelYes ? 'cancel' : 'remove';
     try {
-      await api(`/api/task/${action}`, { method: 'POST', body: JSON.stringify({ id }) });
+      // verified 只在用户点过「已核对，移除」并确认后才带上，服务端按任务当前状态判断是否需要。
+      await api(`/api/task/${action}`, { method: 'POST', body: JSON.stringify(d.strong ? { id, verified: true } : { id }) });
       if (action === 'cancel') toast('任务已取消');
     } catch (error) {
       toast(error.message);

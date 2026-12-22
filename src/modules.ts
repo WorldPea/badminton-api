@@ -2,6 +2,17 @@ import fs from 'node:fs';
 import { setKnownModuleIds } from './core/models.ts';
 
 type Json = Record<string, unknown>;
+/** 展示给用户的处理阶段，只有固定名称，不含参数和内部信息。 */
+export type Stage = 'accepted' | 'model' | 'inventory' | 'quote';
+/** 一次请求的实时能力。模块可以全部忽略，此时页面只收到开始和最终结果。 */
+export type Live = {
+  /** 浏览器断开时触发。之后不应再发起查询，也不应写入会话。 */
+  signal: AbortSignal;
+  /** 以下两项只在浏览器接受流式回复时提供。 */
+  progress?: (stage: Stage) => void;
+  /** 只能传入已经通过安全检查的文字。最终仍以 reply() 的返回值为准。 */
+  delta?: (text: string) => void;
+};
 export type Route = (body: Json, url: URL) => Promise<unknown>;
 
 /** 只将 id、name 和可选的专用页面路径公开给浏览器。 */
@@ -12,14 +23,14 @@ export type BusinessModule = {
   /** 专用页面允许对浏览器公开的资源路径，省略时使用通用聊天页。 */
   assets?: readonly string[];
   /** sessionId 已校验格式，旧客户端不提供。模块可以忽略，需要时用自己的 SessionStore 隔离。 */
-  reply: (messages: unknown, sessionId?: string) => Promise<unknown>;
+  reply: (messages: unknown, sessionId?: string, live?: Live) => Promise<unknown>;
   routes?: Record<string, Route>;
   errorStatus?: (error: Error) => number;
 };
 
 // 配置只能选择已注册的模块。禁用的模块不执行 import，也不创建后台任务。
 const factories: Record<string, () => Promise<BusinessModule>> = {
-  badminton: async () => (await import('./modules/badminton.ts')).createBadmintonModule(),
+  badminton: async () => (await import('./modules/badminton/index.ts')).createBadmintonModule(),
   knowledge: async () => (await import('./modules/knowledge.ts')).createKnowledgeModule(),
   mcp: async () => (await import('./modules/mcp.ts')).createMcpModule(),
 };

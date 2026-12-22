@@ -13,6 +13,11 @@
   let history = [];
   let current = null;
   let busy = false;
+  // 正在处理的流式对话。建单和挂任务不会放在这里，所以提交过程中没有“停止”。
+  let pending = null;
+  const live = $('agent-live');
+  const stopButton = $('agent-stop');
+  const stages = { accepted: '正在解析需求…', model: '正在等待模型回复…', inventory: '正在查询场次…', quote: '正在查询卡价…' };
 
   function bottom() {
     $('agent-scroll').scrollTop = $('agent-scroll').scrollHeight;
@@ -48,10 +53,76 @@
     session = newSession();
   }
 
-  function ask(messages) {
+  /** 实时进度和文字只用于展示，返回的最终结果才算数。 */
+  function showEvent(event, data) {
+    const box = $('agent-scroll');
+    const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (event === 'delta') {
+      live.textContent += data.text;
+      live.hidden = false;
+    }
+    const text = event === 'delta' ? '正在生成回答…' : stages[data.stage];
+    if (text) $('agent-progress').textContent = text;
+    if (follow) bottom();
+  }
+
+  function streaming(on) {
+    stopButton.hidden = !on;
+    stopButton.disabled = false;
+    $('agent-send').hidden = on;
+    live.textContent = '';
+    live.hidden = true;
+  }
+
+  async function ask(messages) {
+    const headers = session ? { 'X-Agent-Session': session } : undefined;
     // api() 的默认请求头会被整体替换，需一并写上 Content-Type。
-    return post('/api/agent', { messages },
-      session ? { 'Content-Type': 'application/json', 'X-Agent-Session': session } : undefined);
+    if (!globalThis.streamAgent)
+      return post('/api/agent', { messages }, headers && { 'Content-Type': 'application/json', ...headers });
+    const request = pending = { controller: new AbortController(), started: false, stopping: undefined };
+    streaming(true);
+    try {
+      return await streamAgent('/api/agent', { messages, headers, signal: request.controller.signal, onEvent(event, data) {
+        request.started = true;
+        if (!request.stopping) showEvent(event, data);
+      } });
+    } catch (error) {
+      const stopped = await request.stopping;
+      if (stopped) throw Object.assign(new Error('已停止。'), { stopped, partial: live.textContent });
+      if (request.stopping && stopped === undefined)
+        throw Object.assign(new Error('已停止，但未能确认服务端是否处理完。'), { lost: true });
+      throw error;
+    } finally {
+      pending = null;
+      streaming(false);
+    }
+  }
+
+  // 有没有停住由服务端判断。确认会话没有写入才算停止，已经处理完时等着收结果。
+  // 问不到时先断开，再由 chat() 更换会话，页面和服务端不会各认一份草稿。
+  async function requestStop({ controller, started }) {
+    // 没有会话标识时，服务端不保存草稿。
+    let stopped = session ? undefined : true;
+    if (session && started) {
+      let timer;
+      try {
+        stopped = await Promise.race([
+          post('/api/agent/stop', { session }).then(reply => reply.stopped, () => undefined),
+          new Promise(resolve => { timer = setTimeout(resolve, 3000); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (stopped !== false) controller.abort();
+    return stopped;
+  }
+
+  function stop() {
+    if (!pending || pending.stopping) return;
+    stopButton.disabled = true;
+    $('agent-progress').textContent = '正在停止…';
+    pending.stopping = requestStop(pending);
   }
 
   // 查询打断后保留方案和填写的原价上限，建单、极速和扣卡须重新勾选。
@@ -257,6 +328,17 @@
         reply = await ask(messages);
         // 本地查询和普通回答都不改订场条件，保留上一份方案，也不写入 history。
         keep = reply.action !== 'ask' && !Object.hasOwn(names, reply.action);
+      } catch (error) {
+        if (error.stopped) {
+          keep = true;
+          if (error.partial) say(error.partial + '（未完成）');
+          if (previous) restore(previous);
+        }
+        if (error.lost) {
+          resetChat();
+          error.message += '本次对话已重置，再次提问时请说全条件。';
+        }
+        throw error;
       } finally {
         if (previous && !keep) say('上一份方案已撤下，未提交。', 'hint');
       }
@@ -280,7 +362,7 @@
         showDraft(reply);
       }
     } catch (error) {
-      say(error.message, 'agent-warn');
+      say(error.message, error.stopped ? 'hint' : 'agent-warn');
     } finally {
       progress();
       input.focus();
@@ -347,6 +429,7 @@
   $('agent-close').onclick = () => dialog.close();
   $('agent-auto').onchange = $('agent-pay').onchange = syncCard;
   $('agent-run').onclick = run;
+  stopButton.onclick = stop;
   card.onsubmit = e => e.preventDefault();
   $('agent-new').onclick = () => {
     discard();

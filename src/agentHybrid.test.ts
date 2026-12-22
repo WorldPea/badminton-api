@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { MatrixCourt } from './api.ts';
 import { DEFAULT_CONFIG } from './config.ts';
-import { agentReply, agentSettings, type AgentReads, type AgentReply } from './agent/index.ts';
-import { conversationTopic, localAnswer, type Topic } from './agent/conversation.ts';
-import { sessionReply, type BookingSession } from './agent/session.ts';
-import { safeAnswer } from './agent/textGuard.ts';
+import { agentReply, agentSettings, type AgentReads, type AgentReply } from './modules/badminton/agent/index.ts';
+import { conversationTopic, localAnswer, type Topic } from './modules/badminton/agent/conversation.ts';
+import { sessionReply, type BookingSession } from './modules/badminton/agent/session.ts';
+import { safeAnswer } from './modules/badminton/agent/textGuard.ts';
 
 const now = Date.parse('2026-12-22T10:30:00+08:00');
 const settings = agentSettings({ baseUrl: 'https://model.invalid/v1', model: 'demo', apiKey: 'test-key' });

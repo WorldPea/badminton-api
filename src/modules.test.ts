@@ -15,6 +15,18 @@ function workspace(t: TestContext) {
   return dir;
 }
 
+test('订场目录迁移后，三个旧入口仍指向同一套助手和模块工厂', async () => {
+  const agent = await import('./modules/badminton/agent/index.ts');
+  for (const entry of [await import('./agent.ts'), await import('./agent/index.ts')]) {
+    assert.equal(entry.agentReply, agent.agentReply);
+    assert.equal(entry.agentSettings, agent.agentSettings);
+    assert.equal(entry.loadAgentSettings, agent.loadAgentSettings);
+    assert.equal(entry.makeDraft, agent.makeDraft);
+  }
+  const legacy = await import('./modules/badminton.ts');
+  assert.equal(legacy.createBadmintonModule, (await import('./modules/badminton/index.ts')).createBadmintonModule);
+});
+
 test('不设模块配置时延续原行为，显式配置只启用白名单中打开的模块', t => {
   const file = pathToFileURL(path.join(workspace(t), 'modules.local.json'));
   assert.deepEqual(enabledModules(file), ['badminton']);

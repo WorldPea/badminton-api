@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { MatrixCourt } from './api.ts';
-import { agentReply, agentSettings } from './agent/index.ts';
-import { questions } from './agent/prompt.ts';
-import { readWorkflow } from './agent/workflow.ts';
+import { agentReply, agentSettings } from './modules/badminton/agent/index.ts';
+import { questions } from './modules/badminton/agent/prompt.ts';
+import { readWorkflow } from './modules/badminton/agent/workflow.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 
 /** 全部使用模拟模型和虚构场次，不读本机配置，不访问网络。 */

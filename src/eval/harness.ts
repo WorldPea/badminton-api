@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { MatrixCourt } from '../api.ts';
-import { agentReply, type AgentReads } from '../agent/index.ts';
-import type { BookingParams, Inventory } from '../agent/types.ts';
+import { agentReply, type AgentReads } from '../modules/badminton/agent/index.ts';
+import type { BookingParams, Inventory } from '../modules/badminton/agent/types.ts';
 
 /** 离线评测运行器。真实的 Agent 代码处理脚本化模型输出和合成库存，不读本机配置，不访问网络。 */
 

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>执行追踪 · 只读查看器</title>
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="title">
+        <h1>助手执行追踪</h1>
+        <p class="sub">本机只读查看 · 按 UTC 日期归档 · <code>ok</code> 只代表程序正常返回，不代表订场成功</p>
+      </div>
+      <div class="controls">
+        <label class="date-control" for="date-select">
+          <span>日期 (UTC)</span>
+          <select id="date-select" disabled></select>
+        </label>
+        <button type="button" id="refresh-btn" class="ghost">刷新</button>
+        <span class="theme-switch" role="group" aria-label="配色">
+          <button type="button" data-theme-set="night" aria-pressed="true">夜间</button>
+          <button type="button" data-theme-set="day" aria-pressed="false">白昼</button>
+        </span>
+      </div>
+    </header>
+
+    <div id="error-banner" class="banner banner-danger" role="alert" hidden>
+      <span id="error-text"></span>
+      <button type="button" id="retry-btn" class="small">重试</button>
+    </div>
+
+    <div id="notice-banner" class="banner banner-warn" role="status" hidden>
+      <span id="notice-text"></span>
+    </div>
+
+    <section id="empty-state" class="panel empty-state" aria-live="polite" hidden>
+      <h2 id="empty-title">暂无追踪记录</h2>
+      <p id="empty-desc" class="hint"></p>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section class="kpi-grid" aria-label="当日汇总">
+        <article class="panel kpi-card">
+          <div class="kpi-label">请求总数</div>
+          <div class="kpi-value" id="kpi-requests">—</div>
+          <div class="kpi-sub" id="kpi-requests-sub"></div>
+        </article>
+        <article class="panel kpi-card">
+          <div class="kpi-label">正常返回率 (ok)</div>
+          <div class="kpi-value" id="kpi-ok-rate">—</div>
+          <div class="kpi-sub" id="kpi-ok-sub">仅代表程序正常返回，不代表订场成功</div>
+        </article>
+        <article class="panel kpi-card">
+          <div class="kpi-label">Token 用量（输入 / 输出）</div>
+          <div class="kpi-value kpi-value-sm" id="kpi-tokens">未知 / 未知</div>
+          <div class="kpi-sub" id="kpi-tokens-sub"></div>
+        </article>
+        <article class="panel kpi-card">
+          <div class="kpi-label">调用步骤与文件质量</div>
+          <div class="kpi-value kpi-value-sm" id="kpi-steps">—</div>
+          <div class="kpi-sub" id="kpi-steps-sub"></div>
+        </article>
+      </section>
+
+      <section class="analytics-grid" aria-label="分布与工具统计">
+        <article class="panel">
+          <div class="panel-head">
+            <h2>按结果分布 (outcome)</h2>
+            <span class="hint"><code>ok</code> 不代表模型理解正确或已订场</span>
+          </div>
+          <div id="outcome-list" class="outcome-list"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <h2>按工具统计（执行次数与耗时）</h2>
+            <span class="hint">仅统计实际执行的 tool 事件</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="tool-table">
+              <thead>
+                <tr>
+                  <th scope="col">工具</th>
+                  <th scope="col" class="num">次数</th>
+                  <th scope="col" class="num">异常</th>
+                  <th scope="col" class="num">平均耗时</th>
+                  <th scope="col" class="num">P95 耗时</th>
+                </tr>
+              </thead>
+              <tbody id="tool-tbody"></tbody>
+            </table>
+          </div>
+          <p id="tool-empty" class="hint empty-inline" hidden>该日期暂无工具执行记录。</p>
+        </article>
+      </section>
+
+      <section class="workspace-grid" aria-label="请求列表与时间线">
+        <article class="panel">
+          <div class="panel-head">
+            <h2>请求列表</h2>
+            <span class="hint" id="filter-count" aria-live="polite"></span>
+          </div>
+
+          <div class="filters" role="search" aria-label="筛选请求">
+            <label for="filter-outcome">
+              <span>结果</span>
+              <select id="filter-outcome">
+                <option value="">全部结果</option>
+              </select>
+            </label>
+            <label for="filter-tool">
+              <span>工具</span>
+              <select id="filter-tool">
+                <option value="">全部工具</option>
+              </select>
+            </label>
+            <label for="filter-min-ms">
+              <span>最低耗时 (ms)</span>
+              <input id="filter-min-ms" type="number" min="0" step="50" inputmode="numeric" placeholder="不限" />
+            </label>
+            <button type="button" id="filter-reset" class="ghost small">重置</button>
+          </div>
+
+          <ul id="request-list" class="request-list" aria-label="按时间倒序的请求列表"></ul>
+          <div id="request-empty" class="empty-inline" hidden>
+            <p class="hint">没有符合当前筛选条件的请求。</p>
+            <button type="button" id="request-clear-filter" class="small ghost">清空筛选</button>
+          </div>
+        </article>
+
+        <aside class="panel detail-panel" id="detail-panel" aria-label="单个请求时间线" tabindex="-1">
+          <div class="panel-head">
+            <h2>请求时间线</h2>
+            <span class="hint" id="detail-hint">方向键切换请求，Enter 查看，Esc 返回列表</span>
+          </div>
+          <div id="detail-placeholder" class="empty-inline hint">
+            选择一条请求，查看各轮模型调用、工具执行、耗时、结果与 token 用量。
+          </div>
+          <div id="detail-body" hidden>
+            <div class="detail-meta" id="detail-meta"></div>
+            <p class="detail-note" id="detail-ok-note" hidden>
+              说明：<code>ok</code> 只代表程序正常返回，不代表模型理解正确，也不代表订场成功。
+            </p>
+            <div id="detail-timeline" class="timeline"></div>
+          </div>
+        </aside>
+      </section>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

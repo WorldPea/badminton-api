@@ -33,6 +33,8 @@
   const form = $('assistant-form');
   const input = $('assistant-input');
   const send = $('assistant-send');
+  const stop = $('assistant-stop');
+  const live = $('assistant-live');
   const clear = $('assistant-clear');
   const status = $('assistant-status');
   const log = $('assistant-log');
@@ -61,6 +63,25 @@
     line.scrollIntoView({ block: 'start' });
   }
 
+  /** 服务端明确返回的错误带 status，提示可以直接展示。 */
+  async function ask(messages, signal) {
+    const path = '/api/agent?module=' + encodeURIComponent(current.id);
+    if (globalThis.streamAgent) return streamAgent(path, { messages, signal, onEvent(event, data) {
+      if (event !== 'delta') return;
+      live.textContent += data.text;
+      live.hidden = false;
+      status.textContent = '正在生成回答…';
+    } });
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages }),
+    });
+    const reply = await response.json();
+    if (!response.ok) throw Object.assign(new Error(reply.error || '未收到有效回复，请稍后重试。'), { status: response.status || 400 });
+    return reply;
+  }
+
   clear.onclick = () => {
     log.replaceChildren();
     clear.hidden = true;
@@ -84,23 +105,28 @@
     input.value = '';
     say('user', content);
     status.textContent = '正在查询…';
+    // 每次只问一个问题，服务端不保存对话，停止时断开连接即可。
+    const controller = globalThis.streamAgent && new AbortController();
+    if (controller) {
+      stop.onclick = () => controller.abort();
+      stop.hidden = false;
+      send.hidden = true;
+    }
     try {
-      const response = await fetch('/api/agent?module=' + encodeURIComponent(current.id), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: [{ role: 'user', content }] }),
-      });
-      const reply = await response.json();
-      if (response.ok && reply.action === 'text' && typeof reply.text === 'string' && reply.text.trim()) {
-        say('assistant', reply.text);
-      } else {
-        say('error', !response.ok && typeof reply.error === 'string' ? reply.error : '未收到有效回复，请稍后重试。');
-      }
-    } catch {
-      say('error', '请求失败，请检查连接后重试。');
+      const reply = await ask([{ role: 'user', content }], controller?.signal);
+      if (reply.action === 'text' && typeof reply.text === 'string' && reply.text.trim()) say('assistant', reply.text);
+      else say('error', '未收到有效回复，请稍后重试。');
+    } catch (error) {
+      if (controller?.signal.aborted) {
+        if (live.textContent) say('assistant', live.textContent + '（未完成）');
+        say('stopped', '已停止。');
+      } else say('error', error.status || error.lost ? error.message : '请求失败，请检查连接后重试。');
     } finally {
-      send.disabled = clear.disabled = false;
-      status.textContent = '';
+      send.disabled = clear.disabled = send.hidden = false;
+      stop.hidden = live.hidden = true;
+      live.textContent = status.textContent = '';
+      // “停止”按钮隐藏后，焦点还给输入框。
+      if (controller?.signal.aborted) input.focus();
     }
   };
 })();

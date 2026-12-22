@@ -96,6 +96,8 @@ test('取消或移除后，到点也不跑', async () => {
   const cancelled = scheduler.create(input({ confirm: true }));
   const removed = scheduler.create(input({ confirm: true, date: '2026-12-11' }));
   scheduler.cancel(cancelled.id);
+  assert.throws(() => scheduler.remove(removed.id), /先取消/);
+  scheduler.cancel(removed.id);
   scheduler.remove(removed.id);
 
   // 等过开售时刻（任务按 releaseAt = 现在 + 2 秒挂）
@@ -132,7 +134,7 @@ test('等待期间重新导入的登录态，开抢时能用上', async () => {
 
 test('重启时：建单中的任务不重跑，错过窗口的任务标失败', () => {
   const file = tasksFile();
-  const base = { ...input(), createdAt: Date.now(), attempts: 0, logs: [] };
+  const base = { ...input(), timeoutMs: 1000, intervalMs: 5, createdAt: Date.now(), attempts: 0, logs: [] };
   const tasks: Task[] = [
     { ...base, id: 'creating', status: 'running', releaseAt: Date.now() - 10_000, creatingAt: Date.now() - 5000 },
     { ...base, id: 'missed', status: 'waiting', releaseAt: Date.now() - 3600_000 },
@@ -397,6 +399,7 @@ test('同日自动任务防重，只探路仍可建立，取消后可重新挂',
   try {
     assert.throws(() => s.create(input({ confirm: true, mode: 'watch', until: Date.now() + 5000 })), /已有/);
     const preview = s.create(input());
+    s.cancel(preview.id);
     s.remove(preview.id);
     s.cancel(first.id);
     const next = s.create(input({ confirm: true }));
@@ -523,6 +526,36 @@ test('删除面板记录不会解除已成交的同日保护，确认已关闭�
   recovered.observeOrder({ orderId: 'existing', status: 'CLOSED' } as any);
   const next = recovered.create(req);
   recovered.cancel(next.id);
+});
+
+test('结果未知的任务须确认核对过才能移除，查到付款结果后不再算未知', () => {
+  const file = tasksFile();
+  const { getApi, notify } = fakeDeps();
+  const saved = (id: string, date: string, extra: object) => ({ ...input({ date, confirm: true, accountKey: 'first' }), id, createdAt: 1,
+    status: 'success', attempts: 1, logs: [], ...extra });
+  fs.writeFileSync(file, JSON.stringify([
+    saved('sent', '2099-12-19', { status: 'failed', creatingAt: 1 }),
+    saved('paid', '2099-12-18', { orderId: 'o1', creatingAt: 1, paymentUnknown: true }),
+    saved('closed', '2099-12-17', { orderId: 'o2', creatingAt: 1, paymentUnknown: true }),
+  ]));
+  const s = new Scheduler({ getApi, notify, tasksPath: file });
+  const again = (date: string) => s.create(input({ date, confirm: true, accountKey: 'first', releaseAt: Date.now() + 3600_000 }));
+  for (const id of ['sent', 'paid', 'closed']) assert.throws(() => s.remove(id), /结果未知/, id);
+  assert.throws(() => again('2099-12-19'), /已有/, '被拒绝的移除不影响同日保护');
+
+  // 仍未付款时付款结果还是未知。
+  for (const status of ['UNPAID', 'PAID']) {
+    s.observeOrder({ orderId: 'o1', status });
+    if (status === 'UNPAID') assert.throws(() => s.remove('paid'), /结果未知/);
+  }
+  s.observeOrder({ orderId: 'o2', status: 'CLOSED' });
+  assert.equal(s.list().find(t => t.id === 'paid')!.paymentUnknown, true, '只在内存里判断，不改落盘的记录');
+  s.remove('paid');
+  s.remove('closed');
+  s.remove('sent', true);
+  assert.deepEqual(s.view(), []);
+  assert.throws(() => again('2099-12-18'), /已有/, '有订单的记录只是隐藏');
+  for (const date of ['2099-12-17', '2099-12-19']) s.cancel(again(date).id);
 });
 
 test('周六预约从整页备单到支付，超卡价只产生待付单，未知结果停止', async ctx => {

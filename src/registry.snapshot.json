@@ -1,0 +1,57 @@
+{
+  "booking": {
+    "首轮": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareBooking","description":"生成立即订场确认卡","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"queryCardPrice","description":"查询整单储值卡报价，不能付款","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareWatchTask","description":"生成捡漏任务确认卡","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"},"until":{"type":"string","description":"捡漏截止时间 YYYY-MM-DDTHH:mm"},"intervalSeconds":{"type":"integer","minimum":3,"maximum":60,"description":"轮询间隔秒数"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareReleaseTask","description":"生成定时开抢任务确认卡","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"},"daysBefore":{"type":"integer","minimum":0,"maximum":14,"description":"提前几天开抢"},"at":{"type":"string","description":"开抢时刻 HH:mm"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"queryAvailableCourts","description":"条件预约第一步，查询实时库存，再决定下一步","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"},"window":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2,"description":"起止整点，例如 [\"14:00\",\"16:00\"]，08:00 到 23:00"},"courts":{"type":"array","items":{"type":"string"},"minItems":1,"description":"按用户优先顺序列出全部允许场地。场号范围 A1-A10、B1-B7、V1-V3"},"courtsNeeded":{"type":"integer","minimum":1,"maximum":4,"description":"同时要几块场，每块连续覆盖整个时段"},"maxPrice":{"type":"number","description":"用户明确指定的整单原价上限，元"}},"required":["date","window","courts","courtsNeeded"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"getStadiumInfo","description":"查看当前场馆信息、地址及营业时间","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"getBookingRules","description":"查看本系统的预约限制、开售及捡漏规则","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"checkLoginStatus","description":"检查场馆登录状态","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"listTasks","description":"查看当前任务，可按打球日期筛选","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"}},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"listOrders","description":"查看当前账号最近的本地订单摘要，可按打球日期筛选","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"}},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareCancelTask","description":"按打球日期准备取消任务，仍需人工核对","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"}},"required":["date"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareRefund","description":"按打球日期预览订单可退金额，仍需人工核对","parameters":{"type":"object","properties":{"date":{"type":"string","description":"打球日期 YYYY-MM-DD"}},"required":["date"],"additionalProperties":false}}}
+    ],
+    "数量充足": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareBooking","description":"生成立即订场确认卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"queryCardPrice","description":"查询整单储值卡报价，不能付款，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+    ],
+    "已有卡价": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareBooking","description":"生成立即订场确认卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+    ],
+    "数量不足": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareWatchTask","description":"生成捡漏任务确认卡，沿用查询条件","parameters":{"type":"object","properties":{"until":{"type":"string","description":"捡漏截止时间 YYYY-MM-DDTHH:mm"},"intervalSeconds":{"type":"integer","minimum":3,"maximum":60,"description":"轮询间隔秒数"}},"required":[],"additionalProperties":false}}}
+    ],
+    "尚未开售": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"prepareReleaseTask","description":"生成定时开抢任务确认卡，沿用查询条件","parameters":{"type":"object","properties":{"daysBefore":{"type":"integer","minimum":0,"maximum":14,"description":"提前几天开抢"},"at":{"type":"string","description":"开抢时刻 HH:mm"}},"required":[],"additionalProperties":false}}}
+    ],
+    "超出上限": [
+      {"type":"function","function":{"name":"ask","description":"缺少条件或请求不支持的操作时追问","parameters":{"type":"object","properties":{"field":{"type":"string","enum":["action","date","window","courts","courtsNeeded","cardPrice","release","watch","unsupported"]}},"required":["field"],"additionalProperties":false}}},
+      {"type":"function","function":{"name":"previewBooking","description":"仅展示试算或查询结果，不生成建单或任务卡，沿用查询条件","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+    ]
+  },
+  "states": {"count":4352,"sha256":"547c2430b64e0f0635e43f8648081e832202d51f37ce419bfdcdef307c4485e6"},
+  "conversation": [
+    {"type":"function","function":{"name":"getCapabilities","description":"展示订场助手固定的功能清单，不查询场馆，也不处理订场","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+  ],
+  "knowledge": [
+    {"type":"function","function":{"name":"searchNotes","description":"按关键词搜索本地笔记的标题和正文。","parameters":{"type":"object","properties":{"term":{"type":"string","maxLength":80}},"required":["term"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"ask","description":"请用户提供搜索关键词。","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+  ],
+  "mcp": [
+    {"type":"function","function":{"name":"get_weather","description":"查询城市天气","parameters":{"type":"object","properties":{"city":{"type":"string","maxLength":500},"days":{"type":"integer","minimum":1,"maximum":7},"unit":{"type":"string","enum":["C","F"],"maxLength":500}},"required":["city"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"askUser","description":"需求不清、缺少条件或没有合适的查询时，请用户补充。","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}}
+  ]
+}

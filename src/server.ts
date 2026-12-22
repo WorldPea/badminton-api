@@ -31,6 +31,44 @@ function json(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+/** 只有明确要求 SSE 的请求才流式返回，通配符不算。 */
+function wantsEvents(req: http.IncomingMessage): boolean {
+  return (req.headers.accept ?? '').split(',').some(type => {
+    const [media, ...params] = type.split(';');
+    return media.trim().toLowerCase() === 'text/event-stream' && !params.some(p => /^\s*q\s*=\s*0(?:\.0*)?\s*$/i.test(p));
+  });
+}
+
+/** 出错时的状态码和提示，两种返回方式共用。 */
+function failure(error: unknown, mod?: BusinessModule): { status: number; message: string } {
+  const err = error instanceof Error ? error : new Error('请求失败');
+  const message = err instanceof SyntaxError || 'path' in err ? '本地数据读写失败' : err.message;
+  return { status: mod?.errorStatus?.(err) ?? 400, message };
+}
+
+/**
+ * 流式返回一次对话。progress 和 delta 只用于展示，result 与 JSON 接口的正文逐字节相同，是唯一可信的结果。
+ * 每次请求以一个 result 或 error 结尾。被停止时直接结束，浏览器断开后不再写入。
+ */
+async function streamReply(
+  res: http.ServerResponse, signal: AbortSignal, mod: BusinessModule, messages: unknown, id?: string,
+): Promise<void> {
+  const emit = (event: 'progress' | 'delta' | 'result' | 'error', data: unknown) => {
+    if (!signal.aborted) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
+  emit('progress', { stage: 'accepted' });
+  try {
+    emit('result', await mod.reply(messages, id, {
+      signal, progress: stage => emit('progress', { stage }), delta: text => emit('delta', { text }),
+    }));
+  } catch (error) {
+    const { status, message } = failure(error, mod);
+    if (!(error instanceof Error && error.name === 'AbortError')) emit('error', { error: message, status });
+  }
+  res.end();
+}
+
 function readBody(req: http.IncomingMessage): Promise<Json> {
   return new Promise((resolve, reject) => {
     let raw = '';
@@ -59,7 +97,7 @@ const MIME: Record<string, string> = {
 
 const files = new Set(enabled.flatMap(mod => mod.assets ?? []));
 if (firstGenericModule) {
-  for (const file of ['/assistant.html', '/assistant.css', '/assistant.js']) files.add(file);
+  for (const file of ['/assistant.html', '/assistant.css', '/assistant.js', '/stream.js']) files.add(file);
 }
 
 function serveStatic(res: http.ServerResponse, pathname: string): void {
@@ -105,9 +143,13 @@ const server = http.createServer(async (req, res) => {
       const ids = url.searchParams.getAll('module');
       mod = ids.length ? modules.get(ids[0]) : defaultModule;
       if (!mod || ids.length > 1) return json(res, 404, { error: '模块不可用' });
+      const gone = new AbortController();
+      res.once('close', () => { if (!res.writableFinished) gone.abort(); });
       const body = await readBody(req);
       if (!body || !Array.isArray(body.messages) || Object.keys(body).length !== 1) throw new Error('请只提交对话消息。');
-      return json(res, 200, await mod.reply(body.messages, sessionId(req.headers[sessionHeader])));
+      const id = sessionId(req.headers[sessionHeader]);
+      if (wantsEvents(req)) return await streamReply(res, gone.signal, mod, body.messages, id);
+      return json(res, 200, await mod.reply(body.messages, id, { signal: gone.signal }));
     }
 
     mod = enabled.find(item => item.routes?.[key]);
@@ -116,9 +158,7 @@ const server = http.createServer(async (req, res) => {
     const body = req.method === 'POST' ? await readBody(req) : {};
     json(res, 200, await handler(body, url));
   } catch (error) {
-    const err = error instanceof Error ? error : new Error('请求失败');
-    const status = mod?.errorStatus?.(err) ?? 400;
-    const message = err instanceof SyntaxError || 'path' in err ? '本地数据读写失败' : err.message;
+    const { status, message } = failure(error, mod);
     json(res, status, { error: message });
   }
 });

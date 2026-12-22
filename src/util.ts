@@ -55,17 +55,28 @@ export function isMobile(mobile: string): boolean {
   return /^1[3-9]\d{9}$/.test(mobile);
 }
 
-export function notify(title: string, text: string): void {
-  try {
-    const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    execFileSync('osascript', [
-      '-e',
-      `display notification "${esc(text)}" with title "${esc(title)}" sound name "Glass"`,
-    ], { stdio: 'ignore' });
-  } catch {
-    /* 通知失败不影响主流程 */
+type NotifyDeps = {
+  platform?: NodeJS.Platform;
+  execFileSync?: typeof execFileSync;
+  push?: (title: string, text: string) => void;
+};
+
+export function notify(title: string, text: string, deps: NotifyDeps = {}): void {
+  const platform = deps.platform ?? process.platform;
+  if (platform === 'darwin') {
+    const run = deps.execFileSync ?? execFileSync;
+    try {
+      const esc = (s: string) =>
+        s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+      run('osascript', [
+        '-e',
+        `display notification "${esc(text)}" with title "${esc(title)}" sound name "Glass"`,
+      ], { stdio: 'ignore', timeout: 5_000 });
+    } catch {
+      /* 通知失败不影响主流程 */
+    }
   }
-  pushWeChat(title, text);
+  (deps.push ?? pushWeChat)(title, text);
 }
 
 /** 配了 serverChanKey 就经 Server酱 推到微信（免费每天 5 条）；不等结果，失败只打日志 */
@@ -91,9 +102,29 @@ function pushWeChat(title: string, text: string): void {
     .catch((error: Error) => console.error(`微信推送失败：${error.message}`));
 }
 
-export function beep(): void {
+type BeepChild = {
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  unref(): unknown;
+};
+
+type BeepDeps = {
+  platform?: NodeJS.Platform;
+  spawn?: (
+    command: string,
+    args: readonly string[],
+    options: { detached: boolean; stdio: 'ignore' },
+  ) => BeepChild;
+};
+
+export function beep(deps: BeepDeps = {}): void {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'darwin') return;
+  const run = deps.spawn ?? spawn;
   try {
-    spawn('afplay', ['/System/Library/Sounds/Glass.aiff'], { detached: true, stdio: 'ignore' }).unref();
+    // 没有 afplay 时 spawn 不同步抛错，而是异步发 'error'，不接住会让进程崩溃
+    const child = run('afplay', ['/System/Library/Sounds/Glass.aiff'], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
   } catch {
     /* ignore */
   }

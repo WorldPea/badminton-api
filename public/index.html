@@ -248,6 +248,8 @@
           <button type="button" data-example="查后天 20–22 点，按 B7、B6、B4 顺序要两块场，原价合计不超过 500 元。够两块就订，不够就捡漏，每 10 秒查一次。"><b>先查再订</b>后天晚上，凑不够两块就捡漏</button>
         </section>
         <div id="agent-log" role="log" aria-label="对话记录"></div>
+        <!-- 正在生成的文字对读屏隐藏，完成后整段写入上面的记录，只朗读一次。 -->
+        <div id="agent-live" aria-hidden="true" hidden></div>
         <button type="button" id="agent-review" hidden></button>
         <form id="agent-card" hidden autocomplete="off">
           <div id="agent-summary"></div>
@@ -267,6 +269,7 @@
         <div class="agent-editor">
           <textarea id="agent-input" maxlength="800" rows="2" aria-label="订场消息" placeholder="输入需求、修改上一份方案，或问“你能做什么”…" autofocus></textarea>
           <button id="agent-send" class="primary" type="submit">发送</button>
+          <button id="agent-stop" type="button" hidden>停止</button>
         </div>
         <div class="hint">AI 会收到对话，按需收到余场数量和报价。请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。</div>
       </form>
@@ -274,6 +277,7 @@
     <div id="toast" class="toast"></div>
     <script src="/tasks.js"></script>
     <script src="/app.js"></script>
+    <script src="/stream.js"></script>
     <script src="/agent.js"></script>
     <script src="/module-nav.js"></script>
     <script>

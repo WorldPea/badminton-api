@@ -676,3 +676,138 @@ test('取消预览及场馆、登录、规则查询由本地页面完成，不�
   assert.equal(run('localPaths.join()'),'/api/state,/api/tasks');
   assert.doesNotMatch(JSON.stringify(requests),/private-|测试地址|A4/);
 });
+
+/** 替换页面的 api()，记录请求。reply 按路径返回数据，抛错模拟请求失败。 */
+function recorded(mode: string, reply: (path: string, body?: any) => unknown) {
+  const view = page(mode);
+  const calls: [string, any][] = [];
+  view.el('page').api = async (path: string, options?: { body: string }) => {
+    const body = options && JSON.parse(options.body);
+    calls.push([path, body]);
+    return reply(path, body);
+  };
+  view.run(`document.querySelector = () => null; api = (path, options) => $('page').api(path, options)`);
+  return { ...view, calls, posts: () => calls.filter(([, body]) => body) };
+}
+
+test('取消和退款提交确认框里展示的动作、场次和金额，收不到结果时不重发', async () => {
+  const item = (subOrderId: unknown, refundMoney: number, refundStatus = 'NONE') => ({ subOrderId, refundMoney, refundStatus });
+  let preview: any = { order: { orderId: 'o1', status: 'UNPAID' }, items: [] };
+  let failure: Error | undefined;
+  const { run, el, questions, posts } = recorded('now', (path, body) => {
+    if (path.startsWith('/api/refund/preview')) return preview;
+    if (path !== '/api/cancel') return { order: preview.order };
+    if (failure) throw failure;
+    return { action: body.action === 'close' ? 'closed' : 'refunded', message: '完成' };
+  });
+  await run("refundOrder('o1')");
+  assert.equal(el('toast').textContent, '完成');
+  assert.match(questions.at(-1)!, /还没支付.*\n要取消它/);
+  assert.deepEqual(posts(), [['/api/cancel', { orderId: 'o1', action: 'close' }]]);
+
+  preview = { order: { orderId: 'o1', status: 'PAID', payment: 44000 }, items: [item('s1', 22000), item(2, 11000), item('s0', 5000, 'FULLY')] };
+  await run("refundOrder('o1')");
+  assert.match(questions.at(-1)!, /申请退款 ¥330/);
+  const refund = ['/api/cancel', { orderId: 'o1', action: 'refund', subOrderIds: ['s1', '2'], refundMoney: 33000,
+    refundItems: [{ subOrderId: 's1', refundMoney: 22000 }, { subOrderId: '2', refundMoney: 11000 }] }];
+  assert.deepEqual(posts().slice(1), [refund]);
+  assert.equal(el('toast').textContent, '完成');
+
+  // 用户在确认框里取消时不提交。
+  run('const agreed = confirm; confirm = () => false');
+  await run("refundOrder('o1')");
+  assert.equal(posts().length, 2);
+  run('confirm = agreed');
+
+  failure = new TypeError('Failed to fetch');
+  await run("refundOrder('o1')");
+  assert.equal(posts().length, 3);
+  assert.match(el('toast').textContent, /核对.*不要重复提交/);
+  failure = Object.assign(new Error('可退场次或金额已变化，未申请退款，请重新核对'), { status: 400 });
+  await run("refundOrder('o1')");
+  assert.equal(posts().length, 4);
+  assert.match(el('toast').textContent, /已变化/);
+});
+
+test('退款返回 200 但正文断流或回执不符，提示核对且不重发', async () => {
+  for (const raw of ['{"action":"refu', '', '{}', 'null', '{"action":"closed","message":"已取消"}', '{"action":"refunded","message":"  "}']) {
+    const { run, el } = page('now');
+    const calls: string[] = [];
+    el('page').fetch = async (url: string) => {
+      calls.push(url);
+      if (url.startsWith('/api/refund/preview')) return Response.json({
+        order: { orderId: 'o1', status: 'PAID', payment: 22000 },
+        items: [{ subOrderId: 's1', refundMoney: 22000, refundStatus: 'NONE' }],
+      });
+      return new Response(raw, { status: 200 });
+    };
+    run("document.querySelector = () => null; fetch = $('page').fetch");
+    await run("refundOrder('o1')");
+    assert.match(String(el('toast').textContent), /核对.*不要重复提交/, raw);
+    assert.deepEqual(calls, ['/api/refund/preview?id=o1', '/api/cancel']);
+  }
+});
+
+test('任务取消遇到 200 断流也不能显示取消成功', async () => {
+  const { run, el } = page();
+  run("fetch = async () => ({ok:true, status:200, json:async () => { throw new TypeError('stream lost') }})");
+  await run("onTasksClick({ target: { closest: () => ({ dataset: {cancelYes:'mock'} }) } })");
+  assert.match(el('toast').textContent, /核对.*不要重复提交/);
+});
+
+test('移除按钮和清理已结束照常可用，只有点过“已核对”的才带上确认', async () => {
+  const { run, calls, questions } = recorded('schedule', () => ({ ok: true }));
+  const task = (id: string, extra: object) => ({ id, date: '2099-01-03', mode: 'release', status: 'failed', message: '没抢到', releaseAt: 1, createdAt: 1,
+    maxPrice: 1, plan: { windows: [['14:00', '16:00']], courts: ['B3'], courtsNeeded: 1 }, logs: [], ...extra });
+  const tasks = [
+    task('missed', {}), task('cancelled', { status: 'cancelled', message: '' }), task('unknown', { creatingAt: 1, message: '建单结果未知' }),
+    // 旧记录只留下在途标记，服务端同样按结果未知处理。
+    task('marked', { creatingAt: 1 }), task('paying', { status: 'success', orderId: 'demo', paymentUnknown: true }),
+    task('waiting', { status: 'waiting', message: '' }), task('creating', { status: 'running', creatingAt: 1, message: '' }),
+  ];
+  run(`state.tasks = ${JSON.stringify(tasks)}`);
+  const foot = (id: string) => run(`footHTML(state.tasks.find(t => t.id === '${id}'))`);
+  for (const id of ['missed', 'cancelled']) assert.match(foot(id), new RegExp(`data-remove="${id}">移除<`));
+  for (const id of ['unknown', 'marked', 'paying']) assert.match(foot(id), new RegExp(`data-remove="${id}" data-strong="1">已核对，移除<`));
+  for (const id of ['waiting', 'creating']) assert.doesNotMatch(foot(id), /data-remove/);
+
+  await run('clearFinishedTasks()');
+  assert.deepEqual(calls.splice(0), [['/api/task/remove', { id: 'missed' }], ['/api/task/remove', { id: 'cancelled' }]]);
+  const click = (dataset: object) => run(`onTasksClick({ target: { closest: () => ({ dataset: ${JSON.stringify(dataset)} }) } })`);
+  await click({ remove: 'missed' });
+  assert.equal(questions.length, 0);
+  run('window = { confirm }');
+  await click({ remove: 'unknown', strong: '1' });
+  assert.match(questions[0], /已经到小程序.*核对过/);
+  await click({ cancelYes: 'waiting' });
+  assert.deepEqual(calls.splice(0), [['/api/task/remove', { id: 'missed' }], ['/api/task/remove', { id: 'unknown', verified: true }], ['/api/task/cancel', { id: 'waiting' }]]);
+  run('window = { confirm: () => false }');
+  await click({ remove: 'unknown', strong: '1' });
+  assert.deepEqual(calls, []);
+});
+
+test('主页面和助手确认卡提交自动建单时，都写明日期、时段、场地、块数和原价上限', async () => {
+  const bodies: any[] = [];
+  const now = page('now');
+  await now.el('book').onclick();
+  bodies.push(now.requests[0]);
+  for (const [mode, button] of [['schedule', 'task'], ['watch', 'watch']]) for (const weekend of [false, true]) {
+    const { el, check, requests } = page(mode);
+    check('weekend-plan', weekend);
+    check(button + '-confirm');
+    await el(button + '-add').onclick();
+    bodies.push(requests[0]);
+  }
+  for (const action of ['book', 'release', 'watch']) {
+    const { check, requests, send, execute } = await agentPage();
+    await send(action);
+    if (action !== 'book') check('agent-auto');
+    await execute();
+    bodies.push(requests.at(-1)!.body);
+  }
+  assert.equal(bodies.length, 8);
+  for (const body of bodies) {
+    assert.equal(body.confirm, true);
+    for (const value of [body.date, body.windows ?? body.window, body.courts, body.courtsNeeded, body.maxPrice]) assert.ok(value, JSON.stringify(body));
+  }
+});

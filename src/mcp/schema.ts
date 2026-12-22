@@ -68,16 +68,3 @@ export function selectTools(allowed: AllowedTool[], remote: JsonObject[]): Funct
     return parameters ? [{ type: 'function' as const, function: { name, description, parameters } }] : [];
   });
 }
-
-export function validArgs({ properties, required }: Parameters, args: JsonObject): boolean {
-  return required.every(k => Object.hasOwn(args, k)) && Object.entries(args).every(([key, value]) => {
-    if (!Object.hasOwn(properties, key)) return false;
-    const rule = properties[key] as any;
-    if (!hasType(value, rule.type) || (rule.enum && !rule.enum.includes(value))) return false;
-    // JSON Schema 按码点计算字符串长度。
-    const length = typeof value === 'string' ? [...value].length : 0;
-    const n = Number(value);
-    return !(length < rule.minLength || length > rule.maxLength || n < rule.minimum || n > rule.maximum ||
-      n <= rule.exclusiveMinimum || n >= rule.exclusiveMaximum);
-  });
-}

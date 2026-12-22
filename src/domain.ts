@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo } from './api.ts';
+import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo, RefundPreview } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
 import { buildOrderPayload, reserveItemsOf, type OrderPayload } from './orderPayload.ts';
@@ -436,6 +436,43 @@ export function paymentNote(placed: PlacedOrder, deadline: string): string {
   if (placed.order.status !== 'UNPAID') return '请先在小程序核对原订单状态';
   if (c) return `储值卡支付失败（${c.error}），请在 ${deadline} 前到小程序手动支付`;
   return `请在 ${deadline} 前到小程序支付，超时自动取消`;
+}
+
+/** 只提交一次。退款回执可能乱序，必须和提交前最后核对的每笔子单、金额对应。 */
+export async function submitRefund(api: Api, orderId: string, items: RefundPreview[],
+  confirmed: Pick<RefundPreview, 'subOrderId' | 'refundMoney'>[]) {
+  const validId = (id: unknown) => typeof id === 'number' ? Number.isSafeInteger(id) && id > 0
+    : typeof id === 'string' && !!id.trim() && !/^(?:-\d+|0+)$/.test(id.trim());
+  const expected = new Map(items.map(item => [String(item.subOrderId), item.refundMoney]));
+  if (!items.length || expected.size !== items.length ||
+      items.some(item => !validId(item.subOrderId) || !Number.isSafeInteger(item.refundMoney) || item.refundMoney < 0)) {
+    throw new Error('退款场次或金额无效，未申请退款，请重新核对');
+  }
+
+  if (confirmed.length !== expected.size || new Set(confirmed.map(i => i.subOrderId)).size !== expected.size ||
+      confirmed.some(i => !expected.has(i.subOrderId) || expected.get(i.subOrderId) !== i.refundMoney)) {
+    throw new Error('可退场次或金额已变化，未申请退款，请重新核对');
+  }
+
+  const verify = '请先到小程序核对每笔退款状态，不要重复提交';
+  const unknown = '退款申请已发出，但没有确认全部受理。' + verify;
+  const results = await api.startRefund({ orderId, subOrderIds: items.map(item => item.subOrderId) }).catch(error => {
+    if (error instanceof LoginExpiredError) throw error;
+    throw new Error(unknown, { cause: error });
+  });
+  if (!Array.isArray(results)) throw new Error(unknown);
+  for (const receipt of results) {
+    if (!validId(receipt?.subOrderId)) throw new Error(unknown);
+    const id = String(receipt.subOrderId);
+    if (!expected.has(id)) throw new Error(unknown);
+    if (receipt.status === 'FAILED' || receipt.status === 'FAIL') throw new Error('有子单退款失败。' + verify);
+    if (!validId(receipt.refundId) || receipt.amount !== expected.get(id) ||
+        (receipt.status !== 'PROCESSING' && receipt.status !== 'SUCCESS') ||
+        (receipt.failureMessage != null && receipt.failureMessage !== '')) throw new Error(unknown);
+    expected.delete(id);
+  }
+  if (expected.size) throw new Error(unknown);
+  return results;
 }
 
 /** 捡漏低频阶段的间隔 */

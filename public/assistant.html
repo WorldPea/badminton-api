@@ -29,6 +29,8 @@
         </div>
       </section>
       <div id="assistant-log" role="log" aria-label="对话记录"></div>
+      <!-- 正在生成的文字对读屏隐藏，完成后整段写入上面的记录，只朗读一次。 -->
+      <p id="assistant-live" aria-hidden="true" hidden></p>
     </main>
 
     <form id="assistant-form" autocomplete="off" hidden>
@@ -36,9 +38,11 @@
       <div class="editor">
         <textarea id="assistant-input" disabled maxlength="800" rows="2" aria-label="消息" placeholder="输入问题…" enterkeyhint="send"></textarea>
         <button type="submit" id="assistant-send">发送</button>
+        <button type="button" id="assistant-stop" hidden>停止</button>
       </div>
       <div class="hint">每次只发送当前问题，不附带历史对话。<span>Shift + Enter 换行</span></div>
     </form>
+    <script src="/stream.js"></script>
     <script src="/assistant.js"></script>
   </body>
 </html>

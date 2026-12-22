@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { BookingParams } from '../agent/types.ts';
+import type { BookingParams } from '../modules/badminton/agent/types.ts';
 import { runAgent } from '../core/index.ts';
 import { settings, tool, type Expect, type Scenario, type Step, type Target, type Turn, type World } from './harness.ts';
 
