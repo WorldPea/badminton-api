@@ -1,33 +1,22 @@
-import type { AppConfig } from '../config.ts';
-import { addDays, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch, watchAnchorMs, watchCutoffBeforeStartMs } from '../util.ts';
+import {
+  addDays, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch, watchAnchorMs, watchCutoffBeforeStartMs,
+} from '../shared/time.ts';
+import { badReply, questions } from './prompt.ts';
+import type { AgentConfig, BookingDraft, BookingParams, JsonObject } from './types.ts';
 
-type Json = Record<string, unknown>;
-
-export const questions = {
-  action: '你想先试算、立即订场、定时开抢，还是挂捡漏任务？',
-  date: '想订哪一天的场？',
-  window: '从几点打到几点？请给一个连续的整点时段。',
-  courts: '可以选哪些场地？请按优先顺序列出，例如 B7、B6、B4。',
-  courtsNeeded: '这个时段需要同时订几块场？',
-  release: '希望提前几天、几点开抢？例如提前 2 天早上 7 点。',
-  watch: '想盯到哪天几点？也可以说按默认截止时间。',
-  unsupported: '我能试算、订场、挂定时或捡漏任务，也能查当前任务。每次处理一个时段，多时段和修改已有任务请用主页面。',
-};
+export { badReply, questions } from './prompt.ts';
+export type { BookingParams } from './types.ts';
 
 export function validDate(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     Number.isFinite(Date.parse(value)) && addDays(value, 0) === value;
 }
 
-export const badReply = '未能识别订场需求，请补充日期、整点时段、场地顺序和块数。';
-
-export type BookingParams = {
-  date: string; window: [string, string]; courts: string[]; courtsNeeded: number; maxPrice?: number;
-  mode?: 'release' | 'watch'; daysBefore?: number; at?: string; until?: string; intervalMs?: number;
-};
-
-// 仅返回白名单内的草稿字段。授权、手机号、路由和执行结果均不由模型提供。
-export function makeDraft(input: Json, config: AppConfig, now: number) {
+/**
+ * 校验模型参数并补全时刻。白名单按动作区分，模型不能提供授权、手机号或订单标识。
+ * 草稿金额以元计。读取系统原价上限时将分换算成元。
+ */
+export function makeDraft(input: JsonObject, config: AgentConfig, now: number): BookingDraft {
   const { action, date, window, courts, courtsNeeded, maxPrice } = input;
   const keys = ['action', 'date', 'window', 'courts', 'courtsNeeded', 'maxPrice'];
   if (action === 'watch') keys.push('until', 'intervalSeconds');

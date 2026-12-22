@@ -1,6 +1,20 @@
-import type { AppConfig } from '../config.ts';
-import { addDays, formatMs } from '../util.ts';
+import { addDays, formatMs } from '../shared/time.ts';
+import type { AgentConfig } from './types.ts';
 
+export const badReply = '未能识别订场需求，请补充日期、整点时段、场地顺序和块数。';
+
+export const questions = {
+  action: '你想先试算、立即订场、定时开抢，还是挂捡漏任务？',
+  date: '想订哪一天的场？',
+  window: '从几点打到几点？请给一个连续的整点时段。',
+  courts: '可以选哪些场地？请按优先顺序列出，例如 B7、B6、B4。',
+  courtsNeeded: '这个时段需要同时订几块场？',
+  release: '希望提前几天、几点开抢？例如提前 2 天早上 7 点。',
+  watch: '想盯到哪天几点？也可以说按默认截止时间。',
+  unsupported: '我能试算、订场、挂定时或捡漏任务，也能查当前任务。每次处理一个时段，多时段和修改已有任务请用主页面。',
+};
+
+/** 只把校验过的角色和正文传给模型，工具结果由本次服务端循环生成。 */
 export function history(raw: unknown) {
   if (!Array.isArray(raw) || !raw.length || raw.length > 11 || raw.length % 2 !== 1) throw new Error('对话格式有误，请新建对话。');
   return raw.map((message, i) => {
@@ -14,7 +28,7 @@ export function history(raw: unknown) {
   });
 }
 
-export function instructions(config: AppConfig, now: number) {
+export function instructions(config: AgentConfig, now: number) {
   const time = formatMs(now, config.release.tzOffset);
   const today = time.slice(0, 10);
   const day = new Date(today).getUTCDay();

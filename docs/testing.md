@@ -1,0 +1,26 @@
+# 离线测试指南
+
+在项目根目录运行下表中的命令。项目直接使用 Node 测试运行器，`npm test` 匹配 `src/*.test.ts`。新增测试仍放在这一层，确保全量命令能发现它们。
+
+| 修改范围 | 先运行 |
+|---|---|
+| 工具定义、权限、模型协议 | `node --test src/agent.test.ts` |
+| 助手、网页、HTTP 联动 | `node --test src/agent.test.ts src/web.test.ts src/server.test.ts` |
+| 选场和时间 | `node --test src/select.test.ts src/util.test.ts` |
+| 建单、支付及任务恢复 | `node --test src/domain.test.ts src/scheduler.test.ts src/snipe.test.ts` |
+| 库存预取及复盘 | `node --test src/prefetch.test.ts src/replay.test.ts src/reviewSummary.test.ts` |
+| 全量回归 | `npm test` |
+
+## 调试工具循环
+
+[agent.test.ts](../src/agent.test.ts) 用 `fixture()` 注入固定时间、模拟模型和虚构场次。可以从「同一条件够两块生成订场草稿，不足生成捡漏草稿」这个用例开始，分别查看首轮工具清单、第二轮的 `tool_call_id` 和最终返回对象。
+
+- 验证正常路径时，同时断言选场顺序、数量、价格单位、实际读取次数和允许的后续工具。
+- 验证异常路径时，覆盖不完整窗口、非法字段、并行调用、重复 ID 和未授权的交易请求。确认不会把订单标识、原始库存和场馆登录信息送入模型。
+- [web.test.ts](../src/web.test.ts) 在隔离的页面环境中检查确认、旧草稿失效和结果未知时的提示。[server.test.ts](../src/server.test.ts) 用临时目录和模拟场馆检查实际路由。
+
+## 对照重构前后
+
+对相同的时间、配置、用户消息、工具调用和模拟库存，比较每轮模型请求、助手返回值及错误提示。覆盖无卡价、部分库存和多轮改参等反例。重构前后的工具名称、参数、顺序、交易授权与原有数据格式都应保持一致。
+
+本地离线测试检验程序如何处理指定模型输出，无法证明真实模型总能理解用户意图。测试不需要真实密钥、登录态、订单或任务文件。不要用真实下单来验证重构。

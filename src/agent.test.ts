@@ -3,10 +3,38 @@ import assert from 'node:assert/strict';
 import type { MatrixCourt } from './api.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { agentReply, agentSettings, makeDraft } from './agent.ts';
+import { availableTools, type Inventory } from './agent/tools.ts';
 
 const now = Date.parse('2026-12-22T10:30:00+08:00');
 const base = { action: 'book', date: '2026-12-26', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2 };
 const draft = (patch = {}) => makeDraft({ ...base, ...patch }, DEFAULT_CONFIG, now);
+
+test('首轮工具顺序和后续各库存状态的参数边界保持一致', () => {
+  const names = (info?: Inventory) => availableTools(info).map(t => t.function.name);
+  assert.deepEqual(names(), [
+    'ask', 'previewBooking', 'prepareBooking', 'queryCardPrice', 'prepareWatchTask', 'prepareReleaseTask',
+    'queryAvailableCourts', 'getStadiumInfo', 'getBookingRules', 'checkLoginStatus', 'listTasks',
+    'listOrders', 'prepareCancelTask', 'prepareRefund',
+  ]);
+  const common = ['ask', 'previewBooking'];
+  const cases: [Inventory['status'], Inventory['cardPrice'], string[]][] = [
+    ['available', undefined, ['prepareBooking', 'queryCardPrice']],
+    ['available', 44000, ['prepareBooking']],
+    ['available', null, []],
+    ['insufficient', undefined, ['prepareWatchTask']],
+    ['notOnSale', undefined, ['prepareReleaseTask']],
+    ['overBudget', undefined, []],
+  ];
+  for (const [status, cardPrice, extra] of cases) {
+    const info = { status, cardPrice, available: [], selected: [] };
+    assert.deepEqual(names(info), [...common, ...extra]);
+    for (const { function: fn } of availableTools(info)) {
+      const expected = fn.name === 'ask' ? ['field'] : fn.name === 'prepareWatchTask' ? ['until', 'intervalSeconds']
+        : fn.name === 'prepareReleaseTask' ? ['daysBefore', 'at'] : [];
+      assert.deepEqual(Object.keys(fn.parameters.properties), expected);
+    }
+  }
+});
 
 test('草稿只接受选场字段，模型不能授权、换场馆、放宽选场或调用任意工具', () => {
   assert.deepEqual(draft().params, { date: base.date, window: base.window, courts: base.courts, courtsNeeded: 2 });
@@ -70,9 +98,10 @@ function fixture(calls: unknown[], count = 2) {
       role:'assistant', content:'已付款（不可信）', tool_calls:Array.isArray(next) ? next : [next],
     } }] });
   };
-  const run = (raw: unknown = messages, target = settings) => agentReply(target,
-    { ...DEFAULT_CONFIG, contactMobile:'13800000000', serverChanKey:'private-key', cardPay:true },
-    raw, { now, reads, send });
+  // 即使调用方传入完整配置，模型请求也不能带上账号和通知信息。
+  const config = { ...DEFAULT_CONFIG, contactMobile:'13800000000', serverChanKey:'private-key', cardPay:true };
+  const run = (raw: unknown = messages, target = settings) =>
+    agentReply(target, config, raw, { now, reads, send });
   return { requests, metrics, records, reads, run };
 }
 

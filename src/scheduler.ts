@@ -41,6 +41,7 @@ export type TaskStatus = 'waiting' | 'running' | 'success' | 'failed' | 'cancell
 type BookingLimits = {
   accountKey?: string;
   cardPay?: boolean;
+  /** 本次允许的储值卡最高扣款（分），只有同时授权建单和扣卡才生效。 */
   maxCardPayment?: number;
   allowFullPrice?: boolean;
 };
@@ -68,6 +69,7 @@ export type Task = BookingLimits & {
   fast?: boolean;
   /** 本任务首发的目标到网关时刻（相对开售毫秒，负数为提前）；缺省用 config.snipeMarginMs */
   snipeMarginMs?: number;
+  /** 任务落盘的整单原价上限（分），网页和助手草稿传入的金额为元。 */
   maxPrice: number;
   timeoutMs: number;
   deadlineAt?: number;
@@ -77,7 +79,10 @@ export type Task = BookingLimits & {
   startedAt?: number;
   /** 捡漏：登录态失效暂停中，等待重新导入（npm run token） */
   loginPaused?: boolean;
-  /** 建单请求发出的时刻；有这个值说明服务端可能已经建单，不能再跑 */
+  /**
+   * 发请求前持久化的在途标记（Unix 毫秒），不能用于推算网络发送时间。
+   * 重启时仍在执行且有标记、无订单号，须停下核对原单，避免重复建单。
+   */
   creatingAt?: number;
   finishedAt?: number;
   orderId?: string;
@@ -144,9 +149,9 @@ export type TaskInput = BookingLimits & {
 };
 
 export type SchedulerDeps = {
-  /** 每次调用都重新读登录态和配置 */
   replayDir?: string;
   sampleDelays?: [number, number];
+  /** 每次调用都重新读登录态和配置，允许等待期间重新导入同一账号的登录态。 */
   getApi: (observe?: (event: RequestObservation) => void, sample?: boolean, onOrderSent?: (read: PrefetchRead) => void) =>
     { api: Api; config: AppConfig; accountKey?: () => Promise<string>; readInventory?: PrefetchRead };
   recordOrder?: typeof appendOrderLog;

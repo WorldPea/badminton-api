@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
 import { createApi, type MatrixCourt } from './api.ts';
-import { agentReply, loadAgentSettings } from './agent.ts';
+import { agentReply, loadAgentSettings } from './agent/index.ts';
 import {
   loadConfig,
   loadCredentials,
@@ -276,7 +276,8 @@ const routes: Record<string, (body: Json, url: URL) => Promise<unknown>> = {
     const config = loadConfig();
     let api: ReturnType<typeof createApi> | undefined;
     const readApi = () => api ??= client().api;
-    return agentReply(loadAgentSettings(), config, body.messages, {
+    const { stadiumId, release, maxPrice } = config;
+    return agentReply(loadAgentSettings(), { stadiumId, release, maxPrice }, body.messages, {
       reads: {
         matrix: date => fetchMatrix(readApi(), config, date),
         quote: async (date, cells) => (await cardDiscount(readApi(), config, cells, date, () => {}))?.discountedPrice ?? null,

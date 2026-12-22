@@ -153,10 +153,12 @@ npm run serve          # 默认 http://127.0.0.1:8790
 
 #### Function Calling 调用路径
 
-1. `public/agent.js` 把消息发到 `POST /api/agent`。`src/server.ts` 只向助手提供查场、查卡价两个只读函数。
-2. `src/agent.ts` 控制每次对话请求的工具循环，`src/agent/client.ts` 调用模型，`prompt.ts` 提供日期和规则，`tools.ts` 按查询阶段列出允许的工具，`draft.ts` 校验参数。只处理工具调用，忽略模型正文。未知工具、多工具并行、重复调用 ID、越权字段均会被拒绝。
-3. 单步请求可直接返回。组合请求最多三轮（查询余场、查询卡价、生成方案），共享一次场次快照。后续轮次只允许沿用首次查询的日期、时段、场地顺序、块数和原价上限。多轮比单轮增加延迟和模型用量。
-4. 客户端根据后台返回的结果展示确认卡或本地数据。即时订场仅提交试算命中的场地，原有 `/api/book` 会再查库存。`/api/task` 挂任务后的执行不再调用模型。
+1. `public/agent.js` 把消息发到 `POST /api/agent`。服务端从 `src/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
+2. `loop.ts` 在一次请求内最多调用模型三轮，每轮选一个工具。`tools.ts` 定义工具与页面动作，`policy.ts` 根据查询结果限定下一轮可选工具。模型正文不会直接显示在页面。
+3. `draft.ts` 校验选场条件。`inventory.ts` 检查场次完整性并调用原选场算法。一次请求内复用首次查询的条件和快照，收到下一条用户消息时重新解析。
+4. 页面展示追问、查询结果或确认卡。用户提交后才进入独立的建单或挂任务接口。即时订场会复查库存，已经挂好的任务由调度器独立执行。
+
+完整的工具清单、数据单位和离线示例见 [Agent 开发指南](docs/agent.md)。
 
 ### 后台常驻（launchd）
 
@@ -369,18 +371,15 @@ node src/preopen.ts 2026-12-26 2026-12-27
 | `下单前置校验没通过` | 看 `notPassMsg`，通常是限购或账号状态 |
 | 建单报错 | 先用 `--now` 干跑确认选场；再把 `--verbose` 打开看接口返回 |
 
-## 目录
+## 源码与开发文档
 
-```
-src/mtop.ts      MTOP 客户端（签名、c 续期、双重编码）
-src/api.ts       业务接口封装
-src/select.ts    选场策略（窗口/场地优先级/连时段）
-src/orderSign.ts 下单 sign
-src/orderPayload.ts 订单请求体（字段顺序对齐抓包）
-src/token.ts     从 Proxyman HAR 取登录态
-src/cli.ts       命令行
-src/server.ts    本地服务（HTTP + 静态页）
-src/domain.ts    CLI 与网页共用的选场/建单流程
-public/          网页（index.html / app.js / style.css）
-data/            配置与凭证（已 gitignore）
-```
+| 需要了解的内容 | 代码入口 | 阅读指南 |
+|---|---|---|
+| 网页、命令行和服务端的调用关系 | `public/`、`src/server.ts`、`src/cli.ts` | [项目架构](docs/architecture.md) |
+| 工具定义、模型通信和草稿校验 | `src/agent/index.ts`、`public/agent.js` | [订场助手](docs/agent.md) |
+| 库存、连续时段和选场顺序 | `src/select.ts`、`src/domain.ts` | [选场和金额单位](docs/booking.md) |
+| 定时、捡漏、预取和复盘 | `src/scheduler.ts`、`src/snipe.ts`、`src/replay.ts` | [任务调度](docs/scheduler.md) |
+| 建单、扣款和结果未知时的处理 | `src/domain.ts`、`src/api.ts` | [交易保护](docs/transaction.md) |
+| 离线测试和重构验证 | `src/*.test.ts` | [测试指南](docs/testing.md) |
+
+以上链接指向源码仓库。运行数据在 `data/`，模型配置在 `agent.local.json`，两者均不纳入 Git。

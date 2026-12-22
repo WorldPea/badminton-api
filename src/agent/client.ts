@@ -1,11 +1,13 @@
 import fs from 'node:fs';
-import { badReply } from './draft.ts';
+import { badReply } from './prompt.ts';
+import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ToolCall } from './types.ts';
 
-type Json = Record<string, unknown>;
+export type { FunctionTool } from './types.ts';
+
 const file = new URL('../../agent.local.json', import.meta.url);
 const unavailable = '订场助手暂时不可用，请稍后再试或使用主页面订场。';
 
-export function agentSettings(raw: Json) {
+export function agentSettings(raw: JsonObject): AgentSettings {
   const { baseUrl, model, apiKey = '' } = raw;
   if (typeof baseUrl !== 'string' || !URL.canParse(baseUrl) || typeof model !== 'string' ||
       !model.trim() || typeof apiKey !== 'string' || /[\r\n]/.test(apiKey.trim())) throw new Error(unavailable);
@@ -27,15 +29,11 @@ export function loadAgentSettings() {
   }
 }
 
-export type FunctionTool = {
-  type: 'function';
-  function: { name: string; description: string; parameters: Json };
-};
-
+/** 只接受一个本轮开放的工具。这里检查字段名，参数值交给各业务分支校验。 */
 export async function chooseTool(
-  settings: ReturnType<typeof agentSettings>, messages: Json[], tools: FunctionTool[],
+  settings: AgentSettings, messages: AgentMessage[], tools: FunctionTool[],
   signal: AbortSignal, send: typeof fetch,
-) {
+): Promise<ToolCall> {
   const { url, model, apiKey } = settings;
   // DeepSeek 的思考模式不支持强制选工具。其他兼容服务不传专有参数。
   const extra = url.hostname === 'api.deepseek.com' ? { thinking: { type: 'disabled' } } : {};
@@ -60,13 +58,13 @@ export async function chooseTool(
       typeof fn?.arguments !== 'string' || fn.arguments.length > 4096) throw new Error(badReply);
   const tool = tools.find(t => t.function.name === fn.name);
   if (!tool) throw new Error(badReply);
-  let args: Json;
+  let args: JsonObject;
   try {
     args = JSON.parse(fn.arguments);
   } catch {
     throw new Error(badReply);
   }
-  const allowed = tool.function.parameters.properties as Json;
+  const allowed = tool.function.parameters.properties;
   if (!args || typeof args !== 'object' || Array.isArray(args) ||
       Object.keys(args).some(k => !Object.hasOwn(allowed, k))) throw new Error(badReply);
   return {
