@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "乐动力（阿里体育）场馆订场客户端：即时预约、定时抢场与捡漏，支持按次授权储值卡支付",
+  "description": "零依赖 Node 24 本地模块化 Agent 工作台基座，内置乐动力订场、本地笔记检索与只读 MCP 模块",
   "engines": {
     "node": ">=22.18"
   },
