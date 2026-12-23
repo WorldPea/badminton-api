@@ -6,6 +6,29 @@
 
 ## 处理顺序
 
+```mermaid
+stateDiagram-v2
+    state "request（起点：默认 14 工具，allow 按模式收窄）" as request
+    state "inspect（条件请求待查库存：禁止直接挂任务）" as inspect
+    state "available（数量够未超限：合格卡价才开放 prepareBooking）" as available
+    state "insufficient（已开售但不足：可开放 prepareWatchTask）" as insufficient
+    state "notOnSale（未全开售：可开放 prepareReleaseTask）" as notOnSale
+    state "overBudget（超原价上限：仅 ask / previewBooking）" as overBudget
+
+    [*] --> request: readWorkflow() 解析模式与分支
+    request --> inspect: conditional 且尚无库存
+    request --> available: 查库存命中且未超原价上限
+    request --> insufficient: 全部开售但数量不足
+    request --> notOnSale: 尚未全部开售
+    request --> overBudget: 超过原价上限
+
+    inspect --> available: queryAvailableCourts 命中
+    inspect --> insufficient: 全部开售但不足
+    inspect --> notOnSale: 尚未全开售
+    inspect --> overBudget: 超原价上限
+    available --> available: 未询卡价时先调 queryCardPrice
+```
+
 1. [readWorkflow()](../src/modules/badminton/agent/workflow.ts) 按时间顺序读取用户消息，得出本次请求的模式和卡价条件。
 2. [bookingWorkflow](../src/modules/badminton/agent/policy.ts) 按模式和库存得出当前步骤和本步开放的工具。选了未提供的工具会报错。
 3. [agentReply()](../src/modules/badminton/agent/loop.ts) 查库存，按需询价，返回追问、只读结果或待确认方案。

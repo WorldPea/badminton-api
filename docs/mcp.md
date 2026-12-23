@@ -61,6 +61,26 @@ MCP 助手让模型从一台可信 MCP 服务器的白名单里选一个只读�
 
 ## 一次提问的过程
 
+```mermaid
+sequenceDiagram
+    participant Page as 通用聊天页
+    participant Mod as modules/mcp.ts
+    participant Ext as 外部 MCP 服务器
+    participant LLM as 模型服务
+
+    Page->>Mod: 发送提问（本地先拦截含手机号/密钥特征的消息）
+    Mod->>Ext: initialize + notifications/initialized
+    Mod->>Ext: tools/list（分页拉取，最多 10 页 / 200 工具）
+    Mod->>Mod: 按 allowedTools + readOnlyHint + 简单参数 Schema 筛选
+    Mod->>LLM: 提问 + 白名单工具定义（模型只能选 1 个工具或 askUser）
+    LLM-->>Mod: 返回 tool_call(name, args)
+    Mod->>Mod: 本地二次校验参数（类型、范围、多余字段）
+    Mod->>Ext: tools/call（只读调用）
+    Ext-->>Mod: 返回文本内容（脱敏 token/会话 ID，截断至 4000 字）
+    Mod-->>Page: 纯文本结果直返浏览器（不再回传模型）
+    Mod-->>Ext: DELETE 结束会话（无论成败均尝试清理）
+```
+
 实现遵循 MCP 2025-11-25 的[传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)、[生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)和[工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)规范。
 
 1. 检查消息和本地配置，不合格就停止，不联网。

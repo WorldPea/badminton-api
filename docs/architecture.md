@@ -4,43 +4,86 @@
 
 ```mermaid
 flowchart TD
-    Web["订场页面或通用聊天页"] --> HTTP["HTTP 入口 · server.ts"]
-    HTTP --> Registry["已启用的业务 · modules.ts"]
-    Registry -->|badminton| Booking["订场模块"]
-    Registry -->|knowledge| Notes["笔记模块"]
-    Registry -->|mcp| MCP["MCP 助手 · modules/mcp.ts"]
-    Booking -->|多轮普通问答| Chat["独立聊天历史与逐句校验"]
-    Chat --> Core
-    Booking -->|对话消息| Session["草稿与跨轮修改 · agent/session.ts"]
-    Session -->|需要模型判断| Agent["订场助手 · agent/index.ts"]
-    Session -->|只改已识别条件| Web
-    Agent --> Policy["工作流和工具权限 · workflow.ts / policy.ts"]
-    Policy --> RegistryTools["工具注册与参数校验 · core/registry.ts"]
-    RegistryTools --> Core["通用模型通信与工具循环 · core"]
-    Core -.->|只记录脱敏事件| Viewer["追踪文件 · 独立查看器读取"]
-    ReadOnly["独立只读 MCP 服务"] -->|场馆和库存查询| API
-    Notes --> Core
-    MCP --> Core
-    MCP -->|发现工具、校验参数、只读调用| Remote["指定的 MCP 服务器"]
-    MCP -->|文本结果| Web
-    Core <-->|Chat Completions| Model["模型服务"]
-    Notes -->|本地只读| Files["notes.local/"]
-    Agent -->|注入的 matrix 和 quote| Reads["库存与报价 · domain.ts"]
-    Agent -->|普通回答、追问、视图或草稿| Web
-    Agent --> Select["纯选场算法 · select.ts"]
-    Booking -->|用户提交| Write["按次授权 · core/permission.ts"]
-    Write --> Scheduler["订场执行 · scheduler.ts"]
-    Scheduler --> Schedule["调度与恢复 · core/schedule"]
-    Scheduler --> Normal["即时与轮询 · domain.ts"]
-    Scheduler --> Fast["准点备单与建单 · snipe.ts"]
-    CLI["命令行 · cli.ts"] --> Normal
+    subgraph Entry["接入入口"]
+        Web["网页控制台 / 通用聊天页"]
+        CLI["命令行 · cli.ts"]
+        ExtAI["本机 AI 客户端（Claude Code / Codex）"]
+    end
+
+    subgraph Gateway["HTTP 与模块路由"]
+        HTTP["HTTP 入口 · server.ts"]
+        Registry["模块注册表 · modules.ts"]
+    end
+
+    subgraph Modules["可插拔业务模块（modules.local.json）"]
+        Booking["订场模块 · modules/badminton"]
+        Chat["普通问答 · conversation / textGuard"]
+        Session["草稿会话 · agent/session.ts"]
+        Agent["订场助手 · agent/index.ts"]
+        Notes["笔记模块 · modules/knowledge.ts"]
+        MCP["MCP 助手 · modules/mcp.ts"]
+    end
+
+    subgraph Core["通用核心基座（src/core/）"]
+        Workflow["工作流与工具注册 · workflow / registry"]
+        Loop["模型循环与多模型路由 · loop / client / models"]
+        Perm["一次性写授权 · permission.ts"]
+        Schedule["通用调度与恢复 · core/schedule"]
+        Trace["脱敏追踪 · core/trace.ts"]
+    end
+
+    subgraph Exec["订场执行与外部设施"]
+        Scheduler["订场调度器 · scheduler.ts"]
+        Select["选场算法 · select.ts"]
+        Normal["即时与轮询 · domain.ts"]
+        Fast["准点狙击与预取 · snipe / prefetch"]
+        API["场馆接口 · api.ts / mtop / transport"]
+        Replay["复盘 · replay / reviewSummary"]
+        Files["本地笔记 · notes.local/"]
+        Model["OpenAI / DeepSeek 模型服务"]
+        RemoteMCP["外部只读 MCP 服务器"]
+    end
+
+    subgraph Standalone["独立旁路进程"]
+        ReadOnlyMCP["只读 MCP 服务 · mcpServer/server.ts"]
+        Viewer["追踪查看器 · trace/viewer.ts"]
+    end
+
+    Web --> HTTP
+    HTTP --> Registry
+    Registry -->|badminton| Booking
+    Registry -->|knowledge| Notes
+    Registry -->|mcp| MCP
+
+    Booking -->|普通问答| Chat
+    Chat --> Loop
+    Booking -->|业务对话| Session
+    Session --> Agent
+    Agent --> Workflow
+    Workflow --> Loop
+    Notes --> Loop
+    Notes -->|本地只读| Files
+    MCP --> Loop
+    MCP -->|白名单只读调用| RemoteMCP
+    Loop <-->|Chat Completions / SSE| Model
+    Loop -.->|脱敏事件| Trace
+    Trace -.-> Viewer
+
+    Agent -->|只读查场与询价| API
+    Agent --> Select
+    Booking -->|用户显式提交| Perm
+    Perm --> Scheduler
+    Scheduler --> Schedule
+    Scheduler --> Normal
     Normal --> Select
+    Scheduler --> Fast
     Fast --> Select
-    Normal --> API["场馆接口 · api.ts"]
+    Scheduler -.-> Replay
+    CLI --> Normal
+    Normal --> API
     Fast --> API
-    Reads --> API
-    API --> Transport["mtop.ts / transport.ts"]
-    Scheduler -.-> Replay["复盘 · replay.ts / reviewSummary.ts"]
+    ExtAI --> ReadOnlyMCP
+    ReadOnlyMCP -->|只读查场| API
 ```
 
 服务启动时只加载配置中启用的业务。一次对话请求只使用一个模块的工具和上下文。订场确认卡由用户提交后才会产生独立交易请求，调度器运行时不依赖模型。模块配置和接入步骤见 [模块开发](modules.md)。

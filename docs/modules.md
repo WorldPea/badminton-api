@@ -2,6 +2,54 @@
 
 模块开关决定服务启动时加载哪些业务。模型只在当前业务提供的工具里选择，不能通过提示词激活其他模块。配置由本机维护，网页不能修改。
 
+## 模块隔离与 MCP 双向边界
+
+```mermaid
+flowchart LR
+    subgraph Browser["本机浏览器（127.0.0.1:8790）"]
+        UI["订场控制台 / 通用聊天页"]
+    end
+
+    subgraph Server["工作台服务（modules.local.json 控制加载）"]
+        Router["modules.ts 按模块隔离工具与路由"]
+        M1["badminton · 订场模块"]
+        M2["knowledge · 笔记模块"]
+        M3["mcp · 外部 MCP 助手（Client）"]
+        Core["src/core/ · 通用模型循环与授权"]
+    end
+
+    subgraph LocalRes["本机资源"]
+        Notes["notes.local/*.md（直读不发给模型）"]
+        Data["data/（配置、凭据、任务、复盘）"]
+    end
+
+    subgraph External["外部服务"]
+        LLM["模型服务（agent.local.json）"]
+        Venue["场馆 MTOP 接口"]
+        ExtMCP["外部只读 MCP 服务器（mcp.local.json）"]
+    end
+
+    subgraph StandaloneMCP["独立只读 MCP 服务（127.0.0.1:8792）"]
+        ExtClient["Claude Code / Codex 等本机助手"]
+        MCPServer["mcpServer/server.ts（mcpServer.local.json）"]
+    end
+
+    UI --> Router
+    Router --> M1
+    Router --> M2
+    Router --> M3
+    M1 --> Core
+    M2 --> Core
+    M3 --> Core
+    Core <--> LLM
+    M1 --> Data
+    M1 --> Venue
+    M2 -->|只读检索并直返浏览器| Notes
+    M3 -->|白名单只读 tools/call| ExtMCP
+    ExtClient -->|Bearer + 3 个只读工具| MCPServer
+    MCPServer -->|只读查场，不写 data/| Venue
+```
+
 ## 常用启动方式
 
 在项目根目录使用 `modules.local.json`。下表给出完整文件内容。修改开关后需要重启服务。

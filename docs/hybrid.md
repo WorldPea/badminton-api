@@ -2,6 +2,18 @@
 
 订场助手对问候、功能和原理问题直接用自然语言回答，其余消息仍须选工具。首轮怎样放开文字、协议错误怎样处理，见 [订场助手开发指南](agent.md)。这里只说明订场侧的判断。
 
+```mermaid
+flowchart TD
+    Msg["收到用户消息"] --> Split["conversation.ts 本地分流"]
+    Split -->|"问候 / 功能原理 / 紧接问答的追问"| Plain["普通问答通道（tool_choice: auto，仅开放 getCapabilities）"]
+    Split -->|"含日期、场号、数字或未识别说法"| Biz["业务工具通道（tool_choice: required）"]
+    Plain --> Stream["首轮流式生成（按句号/问号/叹号/分号切句）"]
+    Stream --> Guard["textGuard.ts · safeAnswer() 全文校验"]
+    Guard -->|"通过"| Send["逐句放出 delta，以最终 result 替换显示"]
+    Guard -->|"命中虚假成交 / 实时断言 / 索要隐私 / 误选业务工具"| Fallback["拦截并回退到该主题本地固定说明"]
+    Biz --> Flow["进入确定性工作流与工具循环（不流式输出模型正文）"]
+```
+
 ## 哪些消息算普通对话
 
 [conversation.ts](../src/modules/badminton/agent/conversation.ts) 在本地判断最新一条消息，**没认出来的一律按业务处理**。

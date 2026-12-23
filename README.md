@@ -1,23 +1,67 @@
 # badminton-api
 
-零第三方依赖、基于 Node 24 原生 TypeScript 的**本地单用户模块化 Agent 工作台基座**。项目最初是乐动力（阿里体育）羽毛球场馆订场客户端（因此仓库名沿用 `badminton-api`），现已演进为「通用核心基座 + 可插拔业务模块」架构：
+零第三方依赖、基于 Node 24 原生 TypeScript 的**本地单用户模块化 Agent 工作台基座**。项目最初是乐动力（阿里体育）羽毛球场馆订场客户端（仓库名沿用 `badminton-api`），现已演进为「通用核心基座 + 可插拔业务模块」架构：
 
-- **通用核心基座（`src/core/`）**：OpenAI Chat Completions 兼容通信（支持 DeepSeek、多模型按模块路由与 SSE 流式输出）、工具注册中心与参数校验（`ToolRegistry`）、状态机工作流引擎（`defineWorkflow`）、一次性显式写操作授权与调用边界隔离（`defineWrite`）、后台任务调度与恢复（`src/core/schedule/`）、脱敏执行追踪查看器（`npm run trace-view`）以及离线/真实模型评测（`npm run eval` / `npm run eval:live`）。
+- **通用核心基座（`src/core/`）**：OpenAI Chat Completions 兼容通信（支持 DeepSeek、多模型路由与 SSE 流式输出）、工具注册中心与参数校验（`ToolRegistry`）、状态机工作流引擎（`defineWorkflow`）、一次性显式写操作授权与调用边界隔离（`defineWrite`）、后台任务调度与恢复（`src/core/schedule/`）、脱敏执行追踪（`npm run trace-view`）与离线/真实评测（`npm run eval` / `npm run eval:live`）。
 - **可插拔业务模块（`src/modules/`，通过 `modules.local.json` 按需启用）**：
-  - **订场模块（`badminton`，默认启用）**：乐动力场馆订场的 CLI、本地网页控制台、AI 订场助手、定时抢场/准点狙击/捡漏/库存监控/自动复盘，以及独立的只读 MCP Server（`npm run mcp-server`）。试算不建单，真实建单默认由本人在小程序付款；只有明确授权本次扣卡并给出上限，才允许储值卡自动支付。
-  - **本地笔记模块（`knowledge`）**：检索本机 `notes.local/*.md`，匹配内容仅在本地读取并返回浏览器，不将笔记原文发给模型。
-  - **外部 MCP 助手（`mcp`）**：只读连接可信外部 MCP 服务器，支持工具发现、参数白名单校验与请求中断。
-- **运行环境**：Node 24（`>=22.18`）直接通过原生类型擦除执行 `.ts`，零构建、零运行时第三方依赖。
+  - **订场模块（`badminton`，默认启用）**：乐动力场馆订场 CLI、本地网页控制台、AI 订场助手、准点狙击 / 捡漏 / 库存监控 / 自动复盘，以及独立只读 MCP 服务（`npm run mcp-server`）。试算不建单，真实建单默认由本人在小程序付款；只有明确授权本次扣卡并给出上限，才允许储值卡自动支付。
+  - **本地笔记模块（`knowledge`）**：检索本机 `notes.local/*.md`，匹配内容仅在本地读取并返回浏览器，不将笔记正文发给模型。
+  - **外部 MCP 助手（`mcp`）**：只读连接可信外部 MCP 服务器，支持工具发现、白名单参数校验与请求中断。
+- **运行环境**：Node 24（`>=22.18`）直接通过类型擦除运行 `.ts`，零构建、零运行时第三方依赖。
 
-## 工作台总览
+## 工作台架构总览
+
+```mermaid
+flowchart TB
+    subgraph Client["接入入口"]
+        Web["本机浏览器（127.0.0.1:8790）"]
+        CLI["命令行（src/cli.ts）"]
+        LocalAI["Claude Code / Codex 等本机助手"]
+    end
+
+    subgraph Entry["服务与模块网关"]
+        Server["HTTP 入口 · src/server.ts"]
+        ModReg["模块注册表 · modules.local.json"]
+        MCPServer["独立只读 MCP 服务 · 127.0.0.1:8792"]
+    end
+
+    subgraph Modules["可插拔业务模块（src/modules/）"]
+        Badminton["badminton · 订场控制台与订场助手"]
+        Knowledge["knowledge · 本地笔记检索（notes.local/）"]
+        MCPClient["mcp · 外部只读 MCP 助手（mcp.local.json）"]
+    end
+
+    subgraph Core["通用核心基座（src/core/）"]
+        Loop["模型循环 / 多模型 / SSE（loop · client · models）"]
+        Rules["ToolRegistry · defineWorkflow · defineWrite"]
+        Sched["通用任务调度与恢复（core/schedule）"]
+        Obs["脱敏追踪与离线评测（trace · eval）"]
+    end
+
+    Web --> Server
+    Server --> ModReg
+    ModReg --> Badminton
+    ModReg --> Knowledge
+    ModReg --> MCPClient
+    Badminton --> Loop
+    Badminton --> Rules
+    Badminton --> Sched
+    Knowledge --> Loop
+    Knowledge --> Rules
+    MCPClient --> Loop
+    MCPClient --> Rules
+    CLI --> Badminton
+    LocalAI --> MCPServer
+    MCPServer -->|只读查场，无交易| Badminton
+    Loop -.-> Obs
+```
 
 | 能力层 | 入口 / 配置 | 说明 |
 |---|---|---|
 | 本地网页工作台 | `npm run serve`（`http://127.0.0.1:8790`） | 按 `modules.local.json` 加载已启用模块；默认开启订场控制台与订场助手 |
-| 模块开关 | `modules.local.json` | 单独或组合启用 `badminton`、`knowledge`、`mcp`；见[模块开发](docs/modules.md) |
-| 服务端模型配置 | `agent.local.json` | 统一或按模块配置 OpenAI 兼容模型与密钥（网页不可读写）；见[多模型配置](docs/models.md) |
-| 通用基座原语 | `src/core/index.ts`、`src/core/schedule/` | `ToolRegistry`、`defineWorkflow`、`defineWrite`、模型循环与任务恢复 |
-| 只读 MCP 服务 | `npm run mcp-server`（`mcpServer.local.json`） | 让本机 Claude Code、Codex 等客户端只读查询场馆、规则与库存；无交易能力 |
+| 模块开关 | `modules.local.json` | 单独或组合启用 `badminton`、`knowledge`、`mcp`；见 [模块开发](docs/modules.md) |
+| 服务端模型配置 | `agent.local.json` | 统一或按模块配置 OpenAI 兼容模型与密钥（网页不可读写）；见 [多模型配置](docs/models.md) |
+| 只读 MCP 服务 | `npm run mcp-server`（`mcpServer.local.json`） | 供本机 Claude Code、Codex 只读查询场馆、规则与库存；无交易能力 |
 | 评测与追踪 | `npm run eval` / `npm run trace-view` | 离线脚本化场景评测、真实模型预览评测与本机脱敏 Trace 查看器 |
 
 ```bash
@@ -27,46 +71,39 @@ npm test               # 运行离线单测
 npm run eval           # 运行离线 Agent 评测
 ```
 
-下方先介绍工作台模块与三个内置助手，再展开订场模块（`badminton`）的协议细节、命令行工具、定时抢场/捡漏与运维说明。
+---
 
 ## 工作台模块与内置助手
 
-> 要挂定时抢场 / 捡漏过夜，别用终端前台或 `nohup` 起，改用下文「后台常驻（launchd）」托管。
-
 ### 选择业务模块
 
-不创建 `modules.local.json` 时，服务保持原有订场首页和任务恢复逻辑。只想使用独立笔记助手时，在项目根目录创建如下文件，重启本地服务后生效。
+不创建 `modules.local.json` 时，服务保持默认订场首页和任务恢复逻辑。启用该文件后，**只有明确设为 `true` 的模块才会加载**；模块名错误、开关非布尔值或全关闭时服务拒绝启动。
 
 ```json
 {
   "modules": {
-    "badminton": false,
-    "knowledge": true
+    "badminton": true,
+    "knowledge": true,
+    "mcp": false
   }
 }
 ```
 
-启用开关文件后，只有明确设为 `true` 的模块会加载。把两项都设为 `true` 可以同时使用两种业务。模块名错误、开关不是布尔值或没有启用任何模块时，服务会报错退出。
-
-**停用订场前请先核对等待中和执行中的任务。** 停用后这个服务进程不再执行或恢复预约任务，已有记录会保留。此开关只影响本地网页服务，独立启动的命令行、登录态探测和库存监控进程不受影响。
-
-把用于检索的 Markdown 文件放进项目根目录的 `notes.local/`，例如创建 `学习.md`，写入「周三复习向量检索」，然后在笔记助手里输入「查找向量检索」。模型提取查询词，笔记在本机读取，匹配内容仅返回浏览器。输入的消息会发送给模型，请勿粘贴敏感内容。
+- **停用订场前请先核对等待中和执行中的任务**：停用后该服务进程不再执行或恢复预约任务（历史文件保留，不影响独立 CLI 与监控进程）。
+- **本地笔记（`knowledge`）**：将 UTF-8 Markdown 文件放在根目录 `notes.local/`，在笔记助手输入查询词即可。模型只提取关键词，正文仅在本机读取并返回浏览器，不发给模型；详细边界见 [模块开发](docs/modules.md)。
 
 ### MCP 助手
 
-[MCP Client](docs/mcp.md) 默认关闭。要保留订场并接入外部查询，可在 `modules.local.json` 使用 `{"modules":{"badminton":true,"mcp":true}}`。如已启用笔记，请同时保留 `"knowledge":true`。管理员在 `mcp.local.json` 指定可信服务器、只读凭据和工具白名单，修改模块开关后重启服务。
+工作台同时提供**两个相反方向**的只读 MCP 组件（边界对比图见 [模块开发](docs/modules.md)）：
 
-[只读 MCP 服务](docs/mcp-server.md)方向相反，让本机的 Claude Code、Codex 等助手查询场馆信息、预约规则和场地库存。它是独立进程，默认关闭，配置 `mcpServer.local.json` 后用 `npm run mcp-server` 启动，不提供任何交易功能。
-
-在「MCP 助手」中提问才会连接外部工具服务。模型选择一个获准的工具，服务端校验参数后发起查询，结果直接以纯文本展示给用户。只读声明由服务器提供，请在远端限制实际权限。订场和笔记的工具不会对外开放。
+- **网页内 MCP 助手（Client）**：在 `modules.local.json` 开启 `"mcp": true`，并在 `mcp.local.json` 配置可信远端地址、只读凭据与工具白名单。仅在提问时联网，结果直接以纯文本返回浏览器、不回传模型。详见 [MCP 助手](docs/mcp.md)。
+- **独立只读 MCP 服务（Server）**：通过 `mcpServer.local.json` + `npm run mcp-server` 独立监听 `127.0.0.1:8792`，供本机 Claude Code / Codex 查询场馆信息、预约规则与场地库存，无交易与写盘能力。详见 [只读 MCP 服务](docs/mcp-server.md)。
 
 ### 订场助手
 
-网页右上角的「订场助手」支持多轮对话、余场与卡价试算、立即订场、定时抢场和捡漏。还可以查场馆、预约规则、登录态、任务、近期订单和可退金额。「查看当前任务」快捷按钮直接读本地记录，不需要模型。
+网页右上角的「订场助手」支持多轮对话、普通问答（流式逐句安全校验）、余场与卡价试算，以及立即订场、定时抢场和捡漏草稿生成；「查看当前任务」快捷按钮直读本地记录，不经模型。
 
-第一次用可以先问「你能做什么」或「为什么要提前预检」。助手可以用自然语言介绍功能、解释流程。若同一句里还有具体订场或查询要求，例如「你好，帮我订场」，就按业务流程处理。余场、价格、任务和订单以工具查询结果为准，普通回答不代表已经提交或成交。
-
-客户打开聊天框即可发送订场需求。模型由服务端统一配置，网页没有查看或修改配置的接口。管理员在项目根目录创建 `agent.local.json`，保存后下一次对话请求生效。
+模型由服务端统一管理，网页没有查看或修改配置的接口。在项目根目录创建 `agent.local.json`（已入 `.gitignore`），保存后下一次请求生效：
 
 ```json
 {
@@ -76,104 +113,41 @@ npm run eval           # 运行离线 Agent 评测
 }
 ```
 
-- [DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/)的地址填 `https://api.deepseek.com`，模型名称填 `deepseek-flash`。这是当前 Flash 版本的 API 别名。
-- 其他 OpenAI 兼容服务须支持 Chat Completions 的 `tools`、`tool_choice: "required"` 和 `tool_calls`。服务端自动补全 `/chat/completions`，也接受完整接口地址。远程服务使用 HTTPS，本机的 `http://127.0.0.1:端口/v1` 可省略密钥。[DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)使用强制工具选择时需关闭思考模式，代码仅对该主机发送此选项。
-- `agent.local.json` 已加入 Git 忽略列表。请限制文件读取权限，不要分享或提交密钥。
-- 订场助手的普通问答还需支持 `tool_choice: "auto"`。三个助手可以共用一份配置，也可以[按模块分别指定模型](docs/models.md)。模型地址、名称和密钥均由服务端管理。
-
-例如「查这周六 14–16 点，按 B7、B6、B4 排序要两块，原价合计最多 500 元。够两块就订，不够就捡漏，每 10 秒查一次」。助手先查库存，够两块时展示立即订场确认卡，不足时按要求生成捡漏草稿。未全部开售、超预算、查询不完整或失败时不会按售罄处理。每份方案只处理一个连续整点时段，每块全程同场。周末多时段请用主页面。
-
-- 核对方案卡上的日期、场馆、时段、场地顺序、块数和金额再提交。立即订场会先试算，提交时只订试算命中的场地。未指定原价上限时，立即订场用试算总额预填，自动建单任务需要手填。
-- 任务默认只探路。自动建单和储值卡扣款分别勾选，扣卡还需另填扣款上限。助手不允许卡价不合格时回退建原价单。提交结果未知时先查原任务和订单，勿重复提交。
-- 取消任务和退款只提供本地预览及定位，最终操作仍在主页面核对和确认。订单摘要区分建单时和上次同步的状态，支付结果未知时先查原单。
-- 页面保留对话，每次发送本条消息和最近最多五轮需求、方案或追问。需要继续判断时，后台将本次库存状态、可订及所需块数、整单原价和可选卡价摘要发给模型。场馆原始响应、账号、卡号、订单和任务记录不加入模型上下文。请勿在消息中输入个人信息或密钥。
-- 普通问答可以接着说「再详细一点」。网页逐句显示通过检查的文字，可以点「停止」。业务方案只在收到完整结果后显示。
-- [短期会话](docs/session.md)在内存中分开保存闲聊和草稿，闲置 30 分钟失效。首份方案与原话有分歧时会追问。「只改间隔为 15 秒」会保留原方案的其他条件。查询任务后须重新勾选授权。新对话或提交方案后，下一条消息开始新会话。
-- 可在 `preferences.local.json` 配置[常用场地、时段和块数](docs/preferences.md)。新方案明确说「按老规矩」时才补充，不能预设任何交易授权。
-
-#### 普通问答与 Function Calling 调用路径
-
-1. `public/agent.js` 把消息发到 `POST /api/agent`。订场模块从 `src/modules/badminton/agent/index.ts` 调用助手，只提供必要的场馆配置和查场、查卡价两个只读函数。
-2. `src/core/` 提供模型通信和限次循环。普通问答允许首轮用经过校验的文字回答。涉及实际查询、交易或任务时，模型每轮必须选择一个工具，每次请求最多三轮。`src/modules/badminton/agent/tools.ts` 定义业务工具与页面动作，`src/modules/badminton/agent/policy.ts` 根据[用户要求和库存](docs/workflow.md)限定可选工具。
-3. `draft.ts` 校验选场条件。`inventory.ts` 检查场次完整性和整单原价上限并调用原选场算法。同一次决策复用首次查询的条件和快照，下一条消息按会话中的草稿核对修改，重新查验所需库存。
-4. 页面将普通问答作为纯文本显示，不写入订场历史。用户提交确认卡后才进入独立的建单或挂任务接口。即时订场会复查库存，已经挂好的任务由调度器独立执行。
-
-完整的工具清单和数据单位见 [Agent 开发指南](docs/agent.md)。运行 `npm run eval` 可执行[离线评测](docs/evals.md)。需要检查轮次、工具、耗时和 token 用量时可选择开启[执行追踪](docs/tracing.md)，默认关闭。记录下来的内容可用 `npm run trace-view` 在本机页面查看。用真实模型评测见[真实评测](docs/evals-live.md)，默认只预览，不联网也不产生费用。
+- **模型兼容**：[DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/)填 `https://api.deepseek.com` 与 `deepseek-flash`（强制工具调用时自动关闭思考模式）；其他 OpenAI 兼容服务须支持 `tools`、`tool_choice: "required"` 与 `tool_calls`（普通问答另需 `tool_choice: "auto"`）。远程地址须用 HTTPS，本机 `127.0.0.1` 可省略密钥；三个助手支持[按模块分模型配置](docs/models.md)。
+- **安全与调用路径**：
+  1. **普通问答与业务分流**：问候、功能和原理问题走普通问答通道，经 `textGuard.ts` 逐句校验后流式显示；涉及查场、订单或预约一律进入工具循环（每轮限选 1 个工具，最多 3 轮）。见 [普通对话与安全边界](docs/hybrid.md)。
+  2. **确定性工作流**：例如「查这周六 14–16 点，按 B7、B6、B4 要两块，原价最多 500 元，够就订不够就捡漏」，由程序按库存状态收窄可用工具，模型不能跳过条件或自造库存。见 [确定性工作流](docs/workflow.md) 与 [短期会话](docs/session.md)。
+  3. **显式人工授权**：模型处于受限边界内，只能查场与生成待确认草稿，不能建单、挂任务或扣卡；取消任务和退款仅提供预览定位，真正写入必须由用户在卡片上核对勾选提交。见 [交易保护](docs/transaction.md)。
+  4. **隐私与偏好**：场馆原始响应、账号、卡号和订单明细不进入模型上下文；常用场地/时段可在 `preferences.local.json` 配置，仅明确说「按老规矩」时生效。见 [个人偏好](docs/preferences.md)。
 
 ---
 
-## 订场模块（`badminton`）详解
+## 订场模块（`badminton`）上手指南
 
-- 目标场馆：乐动力小程序羽毛球场馆（具体 `stadiumId` 在 `data/config.json` 中配置）
-- 协议：阿里 MTOP 网关 `h5api.m.taobao.com`，签名与下单 `sign` 头均已按小程序源码复现
-
-### 为什么是 TypeScript
-
-不是为了跟现有技术栈一致，而是这条链路上有一处字节级敏感的细节：下单签名是
-
-```js
-SHA256(JSON.stringify({ reserveIds, contactMobile, timestamp, nonce }) + 'sports-gym-client')
-```
-
-`JSON.stringify` 的字段顺序、数字格式、字符串转义都会改变哈希。用 Node 跑，
-
-1. 和小程序同源（都是 JS），字段顺序天然一致，不用手写序列化；
-2. Node 24 直接执行 `.ts`，零构建、零依赖（`node:crypto` 给 md5/sha256，`fetch` 给请求）；
-3. 逆向出来的逻辑是 JS，抄进 Python 反而多一层移植风险。
-
-### 订场快速开始
-
-```bash
-cd badminton-api
-node src/cli.ts doctor        # 体检
-node src/cli.ts matrix --date 2026-12-10
-node src/cli.ts book --date 2026-12-19 --now        # 干跑，不下单
-```
-
-`npm run xxx` 和 `node src/cli.ts xxx` 等价。
+- **目标场馆**：乐动力小程序羽毛球场馆（具体 `stadiumId` 在 `data/config.json` 中配置）
+- **协议网关**：阿里 MTOP 网关 `h5api.m.taobao.com`，签名与下单 `sign` 头均已按小程序源码复现
 
 ### 1. 导入登录态
 
-接口需要 `x-centre-token`（登录态）和 `c`（MTOP 令牌）。脚本从 Proxyman 导出的 HAR 里取：
+接口需要 `x-centre-token`（登录态）和 `c`（MTOP 令牌），通过 Proxyman 导出的 HAR 提取并写入 `data/credentials.json`（权限 `0600`）：
 
 ```bash
-# 微信里打开乐动力小程序随便点一下（Proxyman 要对 h5api.m.taobao.com 开 SSL 解密）
+# 微信打开乐动力小程序点一下（Proxyman 需对 h5api.m.taobao.com 开启 SSL 解密）
 node src/cli.ts token
 
-# 系统代理没指向 Proxyman（比如停在 Clash 的 7890）时，用 --proxy 一条命令搞定：
-# 切到 9090 → 等你在小程序里切个页面 → 抓到请求 → 导入 → 自动还原成原来的代理
+# 系统代理停在其他代理（如 Clash 7890）时，用 --proxy 一键切换 9090 → 抓取 → 自动还原
 node src/cli.ts token --proxy
+
+# 也支持导入本地 HAR 文件
+node src/cli.ts token --from-har ~/Downloads/xxx.har
 ```
 
-`--proxy` 会在 `finally` 里还原 HTTP/HTTPS/SOCKS 三项并打印还原结果，Ctrl-C 也会先还原再退出；
-12 秒没抓到就报错退出（可用 `--timeout 180` 放宽）。注意：小程序已有的长连接不会走新代理，
-切完页面才有效。
-
-也支持自己导出的 HAR：`node src/cli.ts token --from-har ~/Downloads/xxx.har`。
-
-登录态写到 `data/credentials.json`（0600）。
-
-- `c`（MTOP 令牌）：`Set-Cookie` 标称 `Max-Age=5400`（1.5 小时），但实测超出标称时间
-  43 分钟后服务端仍接受，说明它不是硬过期。真失效时网关会返回 `FAIL_SYS_TOKEN_*`
-  并在响应体里给新 `c`。只读请求可重签一次。建单、扣卡、退款、关单不会因令牌续期自动重发。
-- `x-centre-token`（登录态）：44 字符 base64，解码是 32 字节不透明二进制，报文里没有
-  任何过期信息。2026-12-08 的一次观测：12:18 导入的 token 到 13:52 仍可用，13:57 起
-  返回 `FAIL_BIZ_SESSION_EXPIRED`，**但同一分钟小程序页面栈跳回了登录页（13:57:27）、
-  15 秒后又静默登录回首页（13:57:42）**，所以分不清是自然到期还是人为退出登录。
-  目前只能说：**寿命至少 1 小时 34 分，上限没测出来**。
-
-  页面只显示「登录态已用 N 分钟」，超过 90 分钟变黄提醒，不做硬倒计时。
-
-因此**每次抢场前重新抓一次 token** 仍然是最稳的做法：抢 07:00 的场，06:45 左右抓一次；
-已挂的任务开抢时会自动用上新登录态，不用重挂。另：在小程序里点「退出登录」会立刻作废 token，脚本这边马上失效——重新打开小程序会
-静默登录，再抓一次即可。
-
-所以做法是：抢场前跑一次 `doctor`，报「登录态失效」就 `node src/cli.ts token` 重抓，
-Proxyman 开着的情况下 30 秒能搞定。
+- `c`（MTOP 令牌）：失效时网关会在响应中下发新 `c`，只读请求自动重签一次；建单、扣卡、退款、关单等写操作绝不自动重发。
+- `x-centre-token`（登录态）：不透明令牌，实测可稳定存活 4 小时以上（此前 1.5 小时误判系小程序更新静默重登顶掉旧 token），详见 [静默登录研究](docs/research/silent-login.md)。小程序内主动退出或新登录都会使旧 token 失效，开抢前建议用 `node src/cli.ts doctor` 核对，失效时重抓即可（已挂任务开抢前会自动读取新凭据，无需重挂）。
 
 ### 2. 填配置
 
-`data/config.json`（首次运行自动生成）：
+首次运行会自动生成 `data/config.json`：
 
 ```json
 {
@@ -188,51 +162,47 @@ Proxyman 开着的情况下 30 秒能搞定。
 }
 ```
 
-- `windows`：按顺序尝试，第一个能凑够的窗口胜出
-- `courtsNeeded`：每个窗口要几块场，凑不够就不订
-- `release.daysBefore`：普通账户 2 天（T+2）、VIP 会员 6 天（T+6），按你的账号改
-- `maxPrice`：金额上限（分），超了直接放弃
-- `restoreProxy`（可选）：如 `"127.0.0.1:7890"`。`token --proxy` 开始时系统代理已经是 Proxyman 的话，抓完把 HTTP/HTTPS/SOCKS 改成这个地址（比如改回 Clash），不填就保持原样
-- `cardPay`（可选）开启储值卡功能。网页还需为本次任务勾选扣卡授权并设置金额，命令行还需显式传入 `--confirm --card-max 220`（单位元）。CLI 无合格卡价时不自动改用原价。网页仅在另行勾选允许回退时才可按原价建待付单。
-- `serverChanKey`（可选）：[Server酱](https://sct.ftqq.com/) 的 SendKey。配了就把抢到/没抢到/建单结果未知/登录态失效等通知同时推到微信（免费每天 5 条）
+- `windows` / `courts` / `courtsNeeded`：按窗口顺序优先凑足指定块数，同场连续不拼场。
+- `release.daysBefore`：普通账户 2 天（T+2）、VIP 会员 6 天（T+6）。
+- `maxPrice`：原价上限（单位：分），超限直接放弃。
+- `restoreProxy`（可选）：如 `"127.0.0.1:7890"`，`token --proxy` 抓完后恢复到的日常代理。
+- `cardPay`（可选）：开启储值卡总开关；真正扣卡仍需网页本次勾选并填扣款上限，或 CLI 显式传 `--confirm --card-max <元>`。
+- `serverChanKey`（可选）：[Server酱](https://sct.ftqq.com/) SendKey，推送抢场结果与登录态失效通知到微信。
 
-### 3. 抢场
-
-```bash
-# 12-19 的场，12-17 07:00 开售，提前挂上（会等到点再发请求）
-node src/cli.ts book --date 2026-12-19 --confirm
-
-# 极速模式：跳过 3 项前置校验直接建单，开售前后 5 秒按 150ms 突发轮询
-node src/cli.ts book --date 2026-12-19 --confirm --fast
-
-# 只想看看会选哪些格、多少钱
-node src/cli.ts book --date 2026-12-19 --now
-
-# 临时改策略
-node src/cli.ts book --date 2026-12-19 --window 20:00-22:00 --courts B7 --courts-needed 1 --confirm
-```
-
-不加 `--confirm` 永远是干跑。加了之后默认流程是：
-开抢前 5 秒连接预热 → 并发执行三项前置校验（场次库存 / 下单条件 / 可用优惠） → 建单，**不会**调用任何支付接口。
-加上 `--fast` 会跳过三项前置只读校验直打建单（账户有券时不提前拦截，适合 07:00 热门场）。
-
-建单后按实际状态处理。明确待付的订单请在截止前到小程序「我的 → 场馆订单」付款。若支付结果未知，请先核对原订单，勿重复付款。
-
-## 订场网页控制台与后台常驻
+### 3. 命令行与网页控制台
 
 ```bash
-npm run serve          # 默认 http://127.0.0.1:8790
+node src/cli.ts doctor                             # 体检：配置、登录态、场馆与 7 天余场
+node src/cli.ts matrix --date 2026-12-10           # 打印场次矩阵
+node src/cli.ts book --date 2026-12-19 --now       # 干跑试算，不建单
+node src/cli.ts book --date 2026-12-19 --confirm   # 定时等待开售并建单（加 --fast 开启极速模式）
 ```
 
-### 后台常驻（launchd）
+启动本地网页控制台（默认只监听 `127.0.0.1:8790` 并校验 POST `Origin`）：
 
-launchd 是 macOS 自带的后台服务管理器。交给它托管后，服务不属于任何终端窗口、Orca 或 AI 会话：
-关窗口、断开远程、锁屏都不影响，进程意外退出 10 秒内自动拉起，重新登录电脑后也会自动启动。
-（从终端或 AI 会话里起的进程，会话重连/重启时可能被一并清掉，曾因此差点错过 07:00 开抢。）
+```bash
+npm run serve
+```
 
-在 `~/Library/LaunchAgents/` 放两份配置，`node` 写绝对路径（`which node` 查，换 node 版本要跟着改）：
+![控制台](docs/screenshot.png)
 
-`com.badminton-api.server.plist`（订场服务，退出自动重启）：
+| 运行模式 | 说明 | 核心规则与安全边界 |
+|---|---|---|
+| **即时订场 / 试算** | 点选场次矩阵格或填右侧表单 | 试算只读；真实建单复查库存与同日互斥，默认待小程序自付 |
+| **定时抢场 / 准点狙击** | 服务端托管到点开抢，关页面不影响 | T−5m 预检登录态；极速模式按服务器时间准点备单直打，遇超时/结果未知绝不重试 |
+| **捡漏** | 立即低频抖动轮询退订场次直至截止 | 默认按退款阶梯自动算截止线；登录态失效时暂停等待恢复不直接结束 |
+| **最近订单** | 打开自动同步实时状态、建单来源与倒计时 | 未付单可关单，已付单先查可退金额并二次确认后原路退款 |
+| **开售前库存监控** | `node src/preopen.ts <日期...>` 独立采集 | 纯只读，每 15 分钟记录全馆 10–18 点逐小时库存到 `data/preopen/`，避开开售窗口 |
+| **自动复盘** | 后台任务自动写入 `data/replays/` | 输出脱敏 `.jsonl` 事件明细与中文 `.md` 报告，不写令牌、手机号、卡号与原始订单号 |
+
+> 挂定时抢场 / 捡漏过夜请使用 macOS `launchd` 托管，不要放在普通终端或 AI 会话窗口里运行。完整调度与恢复机制见 [任务调度（含泳道图）](docs/scheduler.md)。
+
+<details>
+<summary>展开：后台常驻托管（macOS launchd 完整配置与命令）</summary>
+
+在 `~/Library/LaunchAgents/` 放两份 plist 配置（`node` 须填 `which node` 的绝对路径）：
+
+`com.badminton-api.server.plist`（订场服务，退出 10 秒内自动拉起）：
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -249,215 +219,132 @@ launchd 是 macOS 自带的后台服务管理器。交给它托管后，服务�
 </dict></plist>
 ```
 
-`com.badminton-api.token-watch.plist`（登录态探活）：同上，`Label` 换成 `com.badminton-api.token-watch`，
-`ProgramArguments` 换成 `node src/tokenWatch.ts --interval 300 --max-hours 168`，日志写 `/tmp/badminton-token-watch.log`，
-并**去掉 `KeepAlive`**——探活发现登录态失效会主动退出并通知，自动重启会反复弹通知。
+`com.badminton-api.token-watch.plist`（登录态探活）：`Label` 改为 `com.badminton-api.token-watch`，`ProgramArguments` 改为 `node src/tokenWatch.ts --interval 300 --max-hours 168`，**去掉 `KeepAlive`**（失效后主动通知并退出，避免重复弹窗）。
 
 ```bash
-# 启用（先停掉手动起的服务，否则会抢 8790 端口）
+# 启用（先停掉手动起的服务）
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.badminton-api.server.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.badminton-api.token-watch.plist
 
-# 看状态：第一列有进程号就是在跑，第二列是上次退出码
+# 查看状态与日志
 launchctl list | grep badminton
 tail -f /tmp/badminton-server.log
 
-# 改完代码重启服务（任务会从 data/tasks.json 自动恢复）
+# 改完代码重启（任务自动从 data/tasks.json 恢复）
 launchctl kickstart -k gui/$(id -u)/com.badminton-api.server
 
-# 停用（之后可删掉 plist 文件彻底还原）
+# 停用
 launchctl bootout gui/$(id -u)/com.badminton-api.server
 launchctl bootout gui/$(id -u)/com.badminton-api.token-watch
 ```
 
-桌面上没有窗口或 Dock 图标；确认在跑可以打开 `http://127.0.0.1:8790`，或在「活动监视器」搜 `node`。
-首次添加时 macOS 可能提示「已添加后台项目」，在「系统设置 → 通用 → 登录项与扩展」里能看到，别关掉它的后台权限。
-托管只管进程存活：合盖或睡眠时照样不会跑，过夜要接电源、别合盖。
+注意：合盖或系统休眠时任务不会运行，过夜请保持接电且不休眠。
 
-![控制台](docs/screenshot.png)
+</details>
 
-- 顶部：场馆、登录态年龄、最近一次探活；「夜间 / 白昼 / 热力」切换配色（记在浏览器本地，热力按价格给可订格分档着色）
-- 日期条：7 天的可订格数与最低价，点开看场次矩阵（¥ 可订、已订、未开售）；点击任意可订格会自动把时段和场地置顶填入右侧「抢场」表单
-- 抢场：窗口、场地优先级、块数、预留手机号；「试算」只读，「下单」会按本次确认的付款方式建单
-- 定时抢场：挂任务到服务端，到点自己跑，页面关掉也不影响；实时预览开售日期与星期，支持勾选「极速模式」，带倒计时和逐条日志
-- 捡漏：第三个 Tab，创建后立即低频轮询别人退掉的场，到截止时刻自动停；带截止时刻、轮询间隔、已轮询次数，登录态失效时任务列表会显示「等待登录态」
-- 最近订单：打开即自动同步实时状态（待支付 / 已支付 / 已关闭 / 已退款）、建单时间与来源（网页 / 定时任务 / 捡漏任务 / 命令行）；未支付单显示「取消」，已支付单显示「退款」（先查可退金额并二次确认后原路退回），已关闭或已退完订单按钮自动置灰
-- 待付款订单显示剩余支付时间。支付结果未知时先核对订单。
+<details>
+<summary>展开：准点狙击、周末多时段、捡漏与矩阵分页细则</summary>
 
-服务只监听 `127.0.0.1`，POST 会校验 `Origin`，不对外网开放。要手机上同局域网看，
-自己改 `HOST` 之前想清楚：这个端口能下单、能退款。
+- **准点狙击（`src/snipe.ts`）**：单场、周末优先两块或指定组合的极速任务（距离开售 >2 分钟）自动走准点路径，全程走复用 HTTP/2 长连接（`src/transport.ts`）并按服务器时间校时（`mtop.common.gettimestamp` 12+4 次采样），完整泳道时序见 [任务调度](docs/scheduler.md#准点狙击时序泳道图)。
+  - **为什么串行不并发**：同账号同一时刻仅允许 1 笔在途建单，并发第二笔会返回 `FAIL_BIZ_ACTION_TOO_FREQUENT`；过早发出的拒单也会占住 150–200ms 名额；建单成功后有 5 秒以上冷却（`FAIL_BIZ_ORDER_CREATE_RATE_LIMIT`）。
+  - **开售后 15 秒预取（`src/prefetch.ts`）**：建单请求体写完后用独立连接异步预取最新库存（间隔 ≥600ms、最多 25 次），遇明确无库存/锁失败时直接消费合格快照重选补发，避免等下一轮轮询。
+- **周末多时段与指定组合**：支持周末四时段（14–16、10–12、12–14、16–18，B 区优先于 A 区）、勾选「优先两块（可回退单场，单场限额自动减半）」、以及开售前 5 分钟前通过 `replaceId` 升级为 `choices` 整单组合列表；服务进程内按账号+日期做互斥保护。
+- **捡漏截止与分页**：默认按退款阶梯（≥24h 全退、≥12h 70%、≥6h 50%）计算截止线；轮询首轮拉整页建索引，后续仅按目标场地合并为 1–2 个分页并发拉取（缺场地时自动退回整页重建索引）。
 
-### 定时抢场怎么跑
+</details>
 
-页面「定时抢场」里填目标日期、窗口、场地、提前几天和开售时刻，勾「到点自动建单」（抢热门场可额外勾「极速模式」）再点「挂任务」。
+<details>
+<summary>展开：为什么用 TypeScript 与 MTOP 签名原理备忘</summary>
 
-- 周末四时段模式适用于定时抢场与捡漏。默认订一块连续两小时，先 B 区再 A 区。区内按 14–16、10–12、12–14、16–18 排序，同一时段从 7 至 2 号选场。
-- 勾选「优先两块」时，先在所有窗口找同一时段的两块场，每块各连续两小时，按两块 B 区、B 和 A 各一块、两块 A 区的顺序选。所有窗口均无合格双场时，才按单场顺序选一块。只创建一张订单，成功或结果未知时停止，不再另订第二块。普通多块模式仍需凑足指定块数。
-- `POST /api/task` 用 `windows`、`zoneFirst: true` 和 `courtsNeeded: 1` 提交周末计划，原单时段仍用 `window`。立即下单与真实任务都需 `confirm: true`。此时必须写明本次的日期、时段、场地、块数和 `maxPrice`，不会用默认配置补。网页接口的 `maxPrice` 限制原价，`maxCardPayment` 限制自动扣卡，均为元，落盘存整数分。只有 `cardPay: true` 才授权扣款，`allowFullPrice: true` 允许卡价不合格时按限额内原价建待付单。
-- 优先两块的周末任务用 `courtsNeeded: 2`、`zoneFirst: true` 和 `allowSingleFallback: true`。两个金额上限均按双场总额填写，单场上限减半并向下取整到分。例如双场原价 500 元、扣卡 440 元，则单场原价不超过 250 元、扣卡不超过 220 元。预检前可在同一请求中带上 `replaceId`，原位升级同账号、同日期和相同选场范围的单场极速定时任务，保留原有开售时间、任务 ID 和复盘。
-- 在开售前五分钟预检之前，可用 `replaceId` 将「优先两块」定时任务改成按 `choices` 列出的整单顺序选择。每一项仅包含 `courts` 和 `window`，可以是同场连续四小时、同一时段两块各两小时，或明确列出的单场两小时。每次只订一项，不能把不同项混拼。原时段、场地范围和付款授权不可扩大。同场四小时也按整单限额，两小时单场限额减半。未写入列表的单场不会自动补订。
-- 本地服务会拦截同账号、同日期的重复任务和即时下单。已成交订单在关单或全额退款后，先刷新订单状态再重订。独立命令行进程与小程序的操作不受服务互斥保护。请勿同时使用多个入口预约同一天。
-- 任务在**服务端**执行（`src/scheduler.ts`），不依赖浏览器：到点前静默等待，开售前 5 秒先做一次轻量连接预热并刷新令牌 `c`，开售前 1.5 秒起按 300ms 轮询场次矩阵，凑够块数后并发完成三项前置校验并建单，最后把订单号写进日志。
-- **极速模式（可选）**：选择单场或周末优先两块、离开售还有 2 分钟以上时走「准点狙击」（见下节）；没打中或不满足条件时退回轮询：跳过三项前置只读校验直接建单，并在开售前后 5 秒内将轮询收紧至 150ms（窗口结束后自动回落 300ms）；仅在服务端明确返回场被抢走业务错时安全重选，系统超时或网络异常仍绝不重试。
-- 真实任务在创建时绑定登录账号。可重新导入同账号登录态，发现账号改变时停止。旧版未绑定账号的自动任务不能在重启后继续下单。
-- 开售前 5 分钟预检一次登录态，失效就弹 macOS 通知并每 30 秒重试，留时间重新抓 token。
-- 开抢后查询超时、限流会退避重试；校验时场被别人抢走会重新选场；**建单请求一旦发出，遇到系统/网络不确定错误绝不重试**（可能已经建单），任务停在「失败」并通知你去小程序核对。
-- 任务落盘在 `data/tasks.json`，服务重启后会按开售时刻重新挂上；重启时已错过开抢窗口的、或者正卡在
-  建单那一步且没有订单号的任务会停止并提示核对。已保存订单号时保留原单，不重建、不重付。
-- 等待中、轮询中的任务点「取消」立刻生效；建单请求发出后就不能取消了。
-- 不勾「到点自动建单」就是只探路：到点照样抢，命中后只记录不下单，适合先验证开售时间和命中率。
-- 金额上限、块数凑不够、登录态过期都会让任务停在「失败」并写清原因，不会硬着头皮下单。
+- **为什么选择 TypeScript + Node 24**：下单 `sign` 头是 `SHA256(JSON.stringify({ reserveIds, contactMobile, timestamp, nonce }) + 'sports-gym-client')`，字段顺序与 JSON 序列化字节敏感；直接用 Node 24 原生执行 `.ts` 既与小程序 JS 行为天然一致，又零构建、零外部依赖。
+- **MTOP 通用签名**：请求 `https://h5api.m.taobao.com/h5/{api 全小写}/{v}/2.0/?...`，`sign = md5(token & t & appKey & data)`（`token` 取 `c` 中 `_` 之前的部分），`data` 顶层对象/数组需双重 JSON 编码。
+- **可订判定**：`reserve.matrix.price` 中 `inventory=1` 且 `inSell=AVALIABLE_FOR_SALE` 才可订，`20:00-22:00` 为 2 小时合并格。
 
-### 准点狙击（单场、周末优先两块或指定组合）
+</details>
 
-热门场开售约 1 秒内被抢光，而且有人用多个账号跑脚本，比的是**建单请求先到服务端**。轮询「看到可订再建单」至少慢一个矩阵往返，所以极速任务改成开售前备好单、按服务器时间准点直接建单（`src/snipe.ts`）：
+---
 
-| 时刻 | 做什么 |
-|---|---|
-| 开售前 5 分钟 | 预检登录态 |
-| 开售前 90 秒 | 读整页矩阵列候选：按任务顺序筛选**库存为 1** 的候选。优先两块时每个窗口只准备顺位最高的一对，按组合询价（开售前 `inSell` 都是未开售，不看它；库存 0 的格子开售后也订不到，自动跳过）；每个候选单独计算储值卡折扣，最多同时询价 3 组，进入校时阶段后不再等待迟到报价 |
-| 开售前 60 秒 / 15 秒 | 用 `mtop.common.gettimestamp` 校时：60 秒采 12 次，随即开始用 h2 PING 保活连接；15 秒再采 4 次复核，和前 12 次合在一起取往返最短的 3 个样本的偏差中位数（2026-12-11 复核单独 4 次直接覆盖，把偏差拉偏了 18ms）。实际发送前再检查取消和截止并落盘「建单中」 |
-| 开售前 10 秒 | 已绑定账号的普通单时段单场极速任务，用独立连接异步复核一次整页库存。按原顺序保留有库存、未锁定且场次标识和价格未变的备单，沿用原卡价和限额。若全部失效则转实时查询，发现本人已有重叠订单则停止。查询失败、数据不完整或开售前 5 秒仍未完成，沿用原备单。首发不等待复核，不追加询价。复核与开售后预取分开记录 |
-| 首发 | 按校时结果将预计网关到达时刻减去实测最短往返耗时的一半来安排发出时间。`data/config.json` 的 `snipeMarginMs` 为负时目标是提前到达。任务上的 `snipeMarginMs`（网页“首发提前量”）优先，留空沿用全局 |
-| 开售后前 15 秒 | 已绑定账号的极速定时任务（普通单场、优先两块、指定组合）在 HTTP/2 建单请求体写完与开售两者中较晚的时刻后再等 100 ms，用独立连接预取库存。准点阶段明确未开售时立即重试原组合，预取继续。转入轮询后，每次等待建单回复时也能预取。全程最多预取 25 次，两次查询发出时间至少间隔 600 ms。上一轮尚未返回时不并发查询。单次预取最多等待 1,500 ms，且不超过 15 秒窗口。超时只扣本轮额度，丢弃超时结果，仍在等待建单且有时间和额度时继续。主动取消也计数，限流、登录失效或其他查询错误则停用本任务的预取 |
-| 重新选场 | 始终串行建单。普通单场有多份备单时连续两次明确无库存才回查，只有一份备单、优先两块或指定组合时一次无库存即回查。明确锁失败立即回查。开售后前 15 秒内因上述拒单重选时，优先使用本笔建单发出后查询、覆盖全部目标且已开售的库存。查询发出后 1,000 ms 内可用，超过 1,000 ms 时要求距收到结果不超过 600 ms，且距发出不超过 1,800 ms。每份快照只使用一次，若仍首选刚被拒的组合或没有合格快照，立即查实时库存，不等预取或轮询间隔。15 秒后按正常轮询间隔重选。建单超时、无法判断的响应或成功缺少订单号时停止并提示核对。准点阶段最多 10 次，开售 5 秒后不再新发准点请求 |
-| 没打中 | 转入轮询，按最新库存重新选场。本次任务内，账号、场馆、项目、日期和整单每格的场地、时间、标识、原价均一致且卡价符合限额时，复用开售前的储值卡报价。缺少匹配报价时重新询价。复用的卡价被明确拒绝后，停用本次备单报价，重新查库存和卡价。建单结果不明时停止 |
-
-为什么不并发、不提前连发——2026-12-09 实测的网关规则：
-
-- 同一账号同一时刻只能有一张建单在处理，并发的第二张返回 `FAIL_BIZ_ACTION_TOO_FREQUENT`（多块场想同时抢只能多个账号）。
-- 这道名额检查在业务校验之前：开售前到达、注定被拒的建单也会占住名额直到被拒（约 150–200ms），所以提前连发反而会挡住开售后的那一发。
-- 被拒的建单返回后可以立刻再发；建单**成功**后有 5 秒以上冷却（`FAIL_BIZ_ORDER_CREATE_RATE_LIMIT`）。
-- 对还超过 6 天的场建单返回 `FAIL_BIZ_RESERVE_MAX_DAY_OFFSET`（约 200ms）。
-- 开售不一定准点：2026-12-10 实测矩阵翻成可订落在 T−193ms～T+48ms 之间（查一次矩阵服务端要处理约 200ms，只能夹到这么宽）；同一时刻建单在高峰期约 0.7 秒才返回。响应顶层的 `traceId` 第 9–21 位是网关收到请求的毫秒时间戳，可用来精确记每一发的到达时刻。
-
-本机时钟不可信（2026-12-09 曾快 10.2 秒，让当天的高频轮询整段落在开售前），狙击全程只认服务器时间；校时后等待误差 < 0.1ms。所有网关请求默认走一条复用的 HTTP/2 长连接（`src/transport.ts`）：已建好的连接上一次请求约 15–40ms，原来 Node fetch（HTTP/1.1、空闲 4 秒断开）是 40–200ms；h2 连不上时自动退回 fetch。
-
-### 开售前库存监控
-
-独立后台程序只查询指定周末日期的场次矩阵，记录全馆 20 块场地 10–18 点的逐小时库存。它不会建单、支付、修改预约任务或写回登录凭证。每次查询重新读取登录态，遇到登录失效、网络错误或数据不完整会记录缺测，下一轮继续。
-
-每个目标日期通常间隔 15 分钟采样。按当前提前 6 天、07:00 开售的配置，每天 06:54 留一份快照，06:55–07:03 避开开售。到达各自的开售时间或观测到开放后停止跟踪该日，全部结束后进程正常退出。休眠期间无法采集，唤醒或重启后从原文件继续，不追补缺失区间。
-
-本机已通过独立的 `com.badminton-api.preopen` 用户级 LaunchAgent 托管。若要在其他机器运行，启动命令示例如下；同一组目标日期只运行一个实例。
-
-```bash
-node src/preopen.ts 2026-12-26 2026-12-27
-```
-
-在 `data/preopen/` 下查看以目标日期命名的 `.md` 报告和 `.jsonl` 快照。报告按常选的 B2–B7、A2–A7 统计完整两小时候选，另列出全馆的库存减少、恢复与锁定变化。`inventory` 的 8 位数字依次对应 10–11 点至 17–18 点；`rows` 另用 L、M、X 表示锁定、本人订单、已过期。同一轮发现多块场变化，只能说明变化出现在同一观测区间，无法确定占用原因。
-
-### 预约复盘
-
-后台定时和捡漏任务自动记录到 `data/replays/`。按目标打球日期和任务 ID 查找同名前缀的两个文件。移除页面上的任务不会删除复盘。
-
-- `.md` 是中文报告。创建或恢复任务后先显示等待状态，结束时写入结果、候选、首发偏差、各次建单与支付、目标时段的库存变化和各接口耗时，补采后更新。
-- `.jsonl` 是按事件追加的明细，金额为分，时间为毫秒。请求的 `sent`、`received` 使用本机时间，有 `offsetMs` 时加上偏差后再与 `releaseAt` 比较。`arrived` 是回包中可提取的网关时间，缺失时保留未知。`sameAs` 引用同一分页最近一次保存完整格子的 `received`。快照只保留目标场地和窗口内的格子，不写请求体、令牌、手机号、原始追踪码、订单号和卡号。
-
-复盘记录任务已有的业务和校时请求，单独列出库存预取的逐轮时刻、耗时与结果，流程中标明是否采用。真实定时任务提前结束时，交易流程退出后约 1 秒补一次只读库存，再间隔 9 秒补一次。已有轮询持续覆盖开售后 12 秒以上、遇到其他抢场任务、账号变化、任务取消或补采失败时不再补采。试算与捡漏不额外查询。补采数据只进入报告，不会改变选场、重新触发建单或支付。
-
-报告中首次可订、最后可订、首见无货均按收到完整时段快照的时间统计。没有同期快照时无法反推售罄时刻或其他人的下单顺序。结果是任务结束时的状态，之后的人工付款、取消或退款请以平台订单为准。
-
-### 捡漏怎么跑
-
-热门场开售即秒光，但总有人退单。页面「捡漏」Tab 填目标日期、窗口、场地优先级、块数、手机号，再填「截止时间」（可选日期，比如捡周六的场盯到周五晚上；默认按退款阶梯算：退款按每个 1 小时格各自的开场走（≥24 小时全退、≥12 小时退 70%、≥6 小时退 50%、再晚不退，线上不能只退一单里的部分格）；工作日停在时段开场前 24 小时再提前 10 分钟，留时间决定退不退；周六日都是 1 小时格，盯到时段最后 1 小时的全额退款线、不留缓冲（比如 10–12 盯到前一天 11:00，这时抢到第一小时只能退 70%）；单时段若已过默认截止则盯到开场。四时段模式自动排除已过线窗口，不延长其他窗口。页面会提示截止离退款线是否够缓冲。多个时段的捡漏任务各时段分别按这条线截止。离最早时段的退款线 12 小时以前每 60 秒轮询一次，之后按设定间隔）和「间隔（秒）」（默认 10，最小 3），勾「命中自动建单」后点「挂捡漏任务」。不勾就是只探路。
-
-- 创建后**立即**开始低频轮询（默认 10 秒，实际等待在 0.7~1.3 倍间隔内随机抖动，避免固定节奏），一直捡到截止时刻；截止后没捡到就标「失败：截止前没捡到」。不做开售前预检/预热，也没有极速模式。
-- 每轮选场前自动剔除**已经开始**的窗口（不订已开打的场）；全部窗口都开始了就标「失败：目标时段都已开始」。
-- 目标场地的目标时段上如果已有**你自己的订单**（`curUserOrder`），自动建单任务会停止并提示核对，避免把部分重叠当成完整成交。注意：轮询已改成分页只读目标场地，所以只能发现**目标场地上**的本人订单；你在别的场地订了同时段，这里看不到。
-- 登录态失效时任务**不结束**：保持运行、弹一次通知「捡漏暂停」，每 30 秒自动验证一次登录态；重新 `npm run token` 后自动继续，截止时刻不变。截止前没恢复就标「失败：截止前登录态未恢复」。暂停期间随时可取消。
-- 重启恢复：捡漏任务按 `until` 判断是否错过（不是开售时刻+超时），停机期间过了截止就标失败，没到就接着捡，截止时间不会因重启后移。
-- 命中建单、超金额上限、建单结果未知等结局与定时抢场一致；订单日志来源记为「捡漏任务」。
-
-### 矩阵分页读取
-
-`reserve.matrix.price` 不支持按场地/时段筛选，但分页按场地切、顺序固定（A1…A10,B1…B7,V1…V3，`pageNo` 从 0 开始）。整页 20 块场约 114KB；抢场/捡漏轮询现在首轮取整页建「场地名 → 序号」索引，之后只取覆盖目标场地的 1~2 个分页（目标序号分成连续段，超过 2 段就反复合并间隔最小的相邻两段；2 段并发请求），响应明显变小。分页结果缺目标场地时本轮自动退回整页并重建索引。局限：分页模式下只看得到目标场地的数据，本人订单检测也只覆盖目标场地；网页矩阵展示和「立即抢场」仍用整页。
-
-## 命令
+## 常用命令速查
 
 | 命令 | 作用 |
 |---|---|
-| `doctor` | 配置、登录态、场馆、最近 7 天可订情况 |
-| `token` | 从 Proxyman / HAR 刷新登录态 |
-| `matrix --date` | 打印场次矩阵（`¥` 可订、`×` 已订、`·` 无此时段） |
-| `book --date [--confirm] [--fast]` | 选场并建单；默认干跑，`--fast` 跳过前置校验 |
-| `order --id` | 查订单状态与子订单 |
-| `cancel --id` | 关闭未支付订单。已付单仅展示预览，申请退款须为每笔可退子单追加 `--refund <子单号>:<金额分>`，见[交易保护](docs/transaction.md) |
-| `count` | 「我的」页各状态订单数 |
-| `token-watch` | 每 5 分钟探活一次登录态，记录到 `data/token-life.log`，失效时通知 |
-| `serve` | 起本地网页服务，浏览器打开 `http://127.0.0.1:8790` |
+| `npm run serve` | 启动本地工作台网页服务（`http://127.0.0.1:8790`） |
+| `npm run doctor` | 体检：配置、登录态、场馆与最近 7 天余场 |
+| `npm run token` | 从 Proxyman / HAR 刷新登录态（支持 `--proxy` / `--from-har`） |
+| `npm run matrix -- --date YYYY-MM-DD` | 打印场次矩阵（`¥` 可订、`×` 已订、`·` 无此时段） |
+| `npm run book -- --date YYYY-MM-DD [--confirm] [--fast]` | 选场并建单；不加 `--confirm` 永远干跑，`--mobile 13900001111` 可临时覆盖手机号 |
+| `npm run order -- --id <订单号>` | 查询订单与子单状态 |
+| `npm run cancel -- --id <订单号>` | 关闭未付单；已付单先预览，退款须逐笔追加 `--refund <子单号>:<金额分>`，见 [交易保护](docs/transaction.md) |
+| `npm run count` | 查看各状态订单数 |
+| `npm run token-watch` | 每 5 分钟探活登录态并写入 `data/token-life.log`，失效通知 |
+| `npm run mcp-server` | 启动独立的本机只读 MCP 服务（`127.0.0.1:8792`） |
+| `npm run trace-view` | 启动本机脱敏执行追踪查看器（`127.0.0.1:8791`） |
+| `npm run eval` / `npm run eval:live` | 运行离线 Agent 评测 / 真实模型评测（默认只预览不联网） |
 
-`book` 还支持 `--fast`（极速模式，跳过三项前置只读校验并在开售 5 秒内 150ms 突发轮询）、`--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、
-`--mobile`（本次下单的预留手机号，覆盖配置），以及
-`--print-payload`：把要发出去的订单请求体和 `sign` 打出来（手机号打码），不发送。
-
-### 换预留手机号
-
-- **长期换**：改 `data/config.json` 里的 `contactMobile`，之后所有下单都用它。
-- **只换这一次**：`node src/cli.ts book --date ... --mobile 13900001111`，配置文件不动。
-  注意命令行参数会留在 shell 历史里，介意就改配置文件。
-- 这个字段是小程序的「预留手机号」，从抓包只看到它被原样放进订单，没看到服务端校验它
-  和账号绑定手机是否一致；换号是否触发风控没有实测。
+> `book` 另支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、`--card-max`、`--print-payload`（打码打印下单请求体与 `sign`，不发送）。
 
 ## 打包分发
 
-`bash scripts/pack.sh` 会在 `dist/` 生成源码压缩包，给别人在 macOS 或 Windows 上用。包里有这几样：
+`bash scripts/pack.sh` 会在 `dist/` 生成跨平台（macOS / Windows）源码压缩包，内含运行文件、启动/导登录脚本（`packaging/`）、上手说明（`packaging/README.md` → `README.md`）与本手册（`MANUAL.md`，自动移除截图行）。
 
-- 运行文件；
-- 两个系统的启动和导入登录态脚本（`packaging/`）；
-- 给对方的使用说明（`packaging/README.md`，进包后改名为 `README.md`）；
-- 本文件（进包后改名为 `MANUAL.md`，去掉截图）。
+- 默认包严格排除 `data/`、`*.local.json`、`notes.local/`、`handoff/`、`docs/` 与测试，并内置防泄露硬检查（拦截手机号、密钥、订单号、本机路径）。
+- `bash scripts/pack.sh --full` 额外包含 `data/`、`docs/` 与测试（`handoff/` 与 `*.local.json` 仍排除），并自动将包内副本中等待中的任务标为已取消，**仅限发给绝对信任的人**。
 
-`data/`、`*.local.json`、`notes.local/`、`handoff/`、`docs/` 和测试不进包。打包时会检查入口文件是否齐全，并检查包里有没有手机号、密钥、订单号和本机路径，发现就停。
+## 设计取舍与风险提示
 
-`bash scripts/pack.sh --full` 会额外带上 `data/`、`docs/` 和测试，文件名带 `-full`；`handoff/`、`*.local.json`、`notes.local/` 等本机私有和密钥文件仍然排除。`data/` 里有登录态、手机号、Server酱密钥和订单。为了不在对方电脑上用你的账号开抢，包里等待中的任务会标为已取消；只改包里那份，本机任务不动。这个包只发给信得过的人。想作废包里的登录态，在小程序里退出登录即可。
+- **设计取舍**：建单与扣卡独立确认、原价与卡价分别限额；默认干跑（`--confirm` 为无参开关）；同日同账号串行建单，支付只发一次，结果不明时先查原单绝不重发。
+- **使用风险**：非公开 API 违反平台服务条款，存在风控或封号风险；若平台加强设备指纹或服务端滑块票据校验，协议可能失效。`data/credentials.json`（`0600`）等同账号控制权，切勿提交或外传。
 
-## 设计上的取舍
-
-- 建单和扣款分别确认，原价、卡价分别限额。支付只发一次，结果不确定时先查单。
-- 同一服务串行建单。同一天只挂一个真实任务，定时任务结束后核对无单，再决定是否开启捡漏。
-- 默认干跑。命令行的 `--confirm` 是无参数开关，传 `--confirm=false` 会被拒绝。
-
-## 风险（自己权衡）
-
-- 这不是公开 API。用第三方客户端下单违反平台服务条款，账号可能进风控甚至被封。
-- 小程序里那个「请滑动确认下单」是纯本地 UI，服务端只校验业务参数和那个 `sign` 头，
-  所以脚本能绕过去；但平台一旦加强校验（比如加上设备指纹或服务端滑块票据），这套就失效。
-- 抓到的 token 等于账号控制权，`data/credentials.json` 是 0600，别提交、别外传。
-
-## 原理备忘
-
-- 请求：`GET/POST https://h5api.m.taobao.com/h5/{api 全小写}/{v}/2.0/?...`
-  - `sign = md5(token & t & appKey & data)`，`token` 取 `c` 里 `_` 之前的部分
-  - 业务参数 `data` 的顶层数组/对象要再 `JSON.stringify` 一次（抓包里的双重编码）
-  - 令牌失效时只读请求可换新令牌后重签，写操作不自动重放
-- 下单额外要求请求头 `sign`：见 `src/orderSign.ts`，口诀是
-  `sha256({reserveIds,contactMobile,timestamp,nonce} + "sports-gym-client")`，
-  其中 `timestamp`/`nonce` 同时要放进 `data`。
-- 场次矩阵 `reserve.matrix.price` 是选场的唯一数据源：`inventory=1` 且
-  `inSell=AVALIABLE_FOR_SALE` 才算可订；`20:00-22:00` 这种是 2 小时合并格。
-  分页参数只有 `pageNo`/`pageSize`，按场地顺序切块（见上文「矩阵分页读取」）。
-
-## 排障
+## 排障速查
 
 | 现象 | 处理 |
 |---|---|
-| `登录态失效` | `node src/cli.ts token` 重新导 |
-| `HAR 里没有 h5api 请求` | Proxyman 没对 `h5api.m.taobao.com` 开 SSL 解密，或小程序没发出请求 |
-| `还没凑够 N 块场` | 该窗口确实被订完了，看 `matrix` 的输出确认 |
-| `下单前置校验没通过` | 看 `notPassMsg`，通常是限购或账号状态 |
-| 建单报错 | 先用 `--now` 干跑确认选场；再把 `--verbose` 打开看接口返回 |
+| `登录态失效` | 执行 `node src/cli.ts token` 或 `token --proxy` 重新抓取 |
+| `HAR 里没有 h5api 请求` | 确认 Proxyman 已对 `h5api.m.taobao.com` 开启 SSL 解密并在小程序里切页触发请求 |
+| `还没凑够 N 块场` | 目标窗口确实无足够连场，用 `matrix` 确认实时余场 |
+| `下单前置校验没通过` | 查看 `notPassMsg`，常见原因为限购或账号状态异常 |
+| 建单报错 | 先用 `--now` 干跑核对选场，再加 `--verbose` 查看接口原始报错 |
 
-## 源码与开发文档
+---
 
-| 需要了解的内容 | 代码入口 | 阅读指南 |
+## 文档导航地图
+
+### 通用基座与模块扩展
+
+| 主题 | 文档 | 代码入口 |
 |---|---|---|
-| 网页、命令行和服务端的调用关系 | `public/`、`src/server.ts`、`src/cli.ts` | [项目架构](docs/architecture.md) |
-| 通用工具循环、模块注册、增加新业务 | `src/core/`、`src/modules.ts`、`src/modules/` | [模块开发](docs/modules.md) |
-| 工具定义、模型通信和草稿校验 | `src/modules/badminton/agent/index.ts`、`public/agent.js` | [订场助手](docs/agent.md) |
-| 库存、连续时段和选场顺序 | `src/select.ts`、`src/domain.ts` | [选场和金额单位](docs/booking.md) |
-| 定时、捡漏、预取和复盘 | `src/scheduler.ts`、`src/snipe.ts`、`src/replay.ts` | [任务调度](docs/scheduler.md) |
-| 建单、扣款和结果未知时的处理 | `src/domain.ts`、`src/api.ts` | [交易保护](docs/transaction.md) |
-| 离线测试和重构验证 | `src/*.test.ts` | [测试指南](docs/testing.md) |
+| 系统总体分层与调用链路（含分层架构图） | [项目架构](docs/architecture.md) | `src/server.ts`、`src/core/` |
+| 模块开关、隔离边界与通用基座 API（含双向 MCP 边界图） | [模块开发](docs/modules.md) | `src/modules.ts`、`src/core/index.ts` |
+| 统一模型与按模块多模型配置 | [多模型配置](docs/models.md) | `src/core/models.ts` |
+| 网页内外部只读 MCP 客户端（含调用时序图） | [MCP 助手](docs/mcp.md) | `src/mcp/`、`src/modules/mcp.ts` |
+| 供本机 Claude Code / Codex 查询的只读 MCP 服务端 | [只读 MCP 服务](docs/mcp-server.md) | `src/mcpServer/` |
 
-以上链接指向源码仓库。`data/`、`notes.local/`、`agent.local.json`、`modules.local.json`、`preferences.local.json` 和 `mcp.local.json` 均不纳入 Git。
+### Agent 对话与安全机制
+
+| 主题 | 文档 | 代码入口 |
+|---|---|---|
+| 订场助手两轮 Function Calling 指南（含调用时序图） | [订场助手](docs/agent.md) | `src/modules/badminton/agent/` |
+| 确定性工作流与工具收敛规则（含状态机图） | [确定性工作流](docs/workflow.md) | `src/core/workflow.ts`、`policy.ts` |
+| 普通问答分流、SSE 逐句放出与文字安全守卫（含流程图） | [普通对话与安全边界](docs/hybrid.md) | `conversation.ts`、`textGuard.ts` |
+| 短期会话与跨轮草稿增量修改 | [短期会话](docs/session.md) | `src/core/session.ts`、`agent/session.ts` |
+| 常用场地/时段偏好配置 | [个人偏好](docs/preferences.md) | `preferences.ts` |
+
+### 订场、调度与交易保护
+
+| 主题 | 文档 | 代码入口 |
+|---|---|---|
+| 选场算法、连续时段与金额单位 | [选场和金额单位](docs/booking.md) | `src/select.ts`、`src/domain.ts` |
+| 后台调度、任务恢复与准点狙击（含狙击泳道图） | [任务调度](docs/scheduler.md) | `src/core/schedule/`、`scheduler.ts`、`snipe.ts` |
+| 一次性显式授权、限额与结果未知保护（含授权泳道图） | [交易保护](docs/transaction.md) | `src/core/permission.ts`、`domain.ts` |
+| 小程序登录态寿命与静默登录机制研究 | [静默登录研究](docs/research/silent-login.md) | `src/token.ts`、`src/tokenWatch.ts` |
+
+### 测试、追踪与评测
+
+| 主题 | 文档 | 代码入口 |
+|---|---|---|
+| 离线单测与重构验证 | [测试指南](docs/testing.md) | `src/*.test.ts` |
+| 脱敏执行追踪与本地查看器 | [执行追踪](docs/tracing.md) | `src/core/trace.ts`、`src/trace/` |
+| 离线脚本化场景评测 | [离线评测](docs/evals.md) | `src/eval/` |
+| 真实模型预览与联调评测 | [真实评测](docs/evals-live.md) | `src/eval/live/` |
+
+> 本地私有配置与数据（`data/`、`notes.local/`、`handoff/`、`*.local.json`）均已加入 `.gitignore`，不纳入版本控制。

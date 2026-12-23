@@ -2,6 +2,38 @@
 
 ## 谁可以提交
 
+```mermaid
+sequenceDiagram
+    participant LLM as 模型与受限工具
+    participant Page as 网页确认卡
+    participant Gate as bookingOptions + defineWrite
+    participant Sched as Scheduler
+    participant API as 场馆接口
+
+    rect rgba(59, 130, 246, 0.12)
+        Note over LLM,Gate: 模型受限范围（runForModel / AsyncLocalStorage）
+        LLM->>LLM: 仅可调用 read / confirm 级工具查场、询价、生成草稿
+        LLM--xGate: 若误调用 authorize() / execute() → assertHuman() 直接抛错拦截
+        LLM-->>Page: 返回待人工确认草稿（不建单、不挂任务、不扣卡）
+    end
+
+    rect rgba(16, 185, 129, 0.12)
+        Note over Page,API: 用户显式确认与一次性授权
+        Page->>Gate: 用户核对勾选后提交（日期/时段/场地/maxPrice/cardPay/maxCardPayment）
+        Gate->>Gate: 校验必填项与限额关系，authorize() 签发一次性 Permit
+        Gate->>Sched: execute(permit) 先作废授权再进入调度（报错不可复用）
+        Sched->>Sched: markCreating() 同步落盘在途标记（写盘失败则中止不发请求）
+        Sched->>API: createOrder()
+        alt 平台明确拒单
+            API-->>Sched: 明确业务错误 → 仅按已授权候选重选或结束
+        else 成功返回 orderId
+            API-->>Sched: 返回 orderId → 仅授权扣卡且卡价合格才调 payByCard()
+        else 超时 / 响应不明 / 缺 orderId
+            API-->>Sched: 立即停止、绝不重试，提示去小程序核对原单
+        end
+    end
+```
+
 助手只能准备方案。[页面 run()](../public/agent.js) 从当前卡片读取授权，经 [confirmBooking()](../public/app.js) 校验后提交。服务端在 [bookingOptions()](../src/modules/badminton/index.ts) 复核金额、扣卡条件和账号，换成一次性授权后才能执行。
 
 | 用户选择 | 执行边界 |

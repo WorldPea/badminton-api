@@ -30,6 +30,53 @@
 
 ## 时间与复盘
 
+### 准点狙击时序（泳道图）
+
+```mermaid
+sequenceDiagram
+    participant User as 用户 / 网页
+    participant Sched as Scheduler + TaskSchedule
+    participant Clock as ServerClock
+    participant Snipe as runSnipe / Prefetch
+    participant API as 场馆 MTOP 网关 (H2)
+    participant Replay as Replay 复盘
+
+    User->>Sched: 提交已授权任务 create()
+    Sched->>Sched: 保存 tasks.json（waiting）并启动等待
+
+    Note over Sched,API: 开售前 5 分钟（T−5m）
+    Sched->>API: 预检登录态（失效则通知并每 30s 重试）
+
+    Note over Snipe,API: 开售前 90 秒（T−90s）
+    Snipe->>API: 查整页矩阵列出库存为 1 的候选
+    Snipe->>API: 并发询储值卡价（最多 3 组）
+
+    Note over Clock,API: 开售前 60 秒 & 15 秒（T−60s / T−15s）
+    Clock->>API: mtop.common.gettimestamp 校时（12 + 4 次）并 H2 PING 保活
+
+    Note over Snipe,API: 开售前 10 秒（T−10s，单场任务）
+    Snipe-->>API: 独立连接异步复核库存（不阻塞首发）
+
+    Note over Sched,API: 到达开售时刻（T0，按服务器时间 + snipeMarginMs）
+    Sched->>Sched: 同步落盘 creatingAt（在途标记）
+    Snipe->>API: 串行首发 createOrder()
+
+    par T0 ~ T+15s 独立连接库存预取
+        Snipe-->>API: 间隔 ≥600ms 预取最新库存（最多 25 次）
+    and 串行处理建单响应
+        alt 明确无库存 / 锁失败
+            Snipe->>API: 优先用最新合格快照重选并补发（不并发）
+        else 建单成功返回 orderId
+            Snipe->>API: 仅在授权扣卡且卡价合格时调 payByCard()
+        else 超时 / 回包不明 / 缺 orderId
+            Snipe->>Sched: 立即停止，绝不重试，标记结果未知待核对
+        end
+    end
+
+    Sched->>API: 提前结束时 T+1s / T+10s 补采两次只读库存
+    Sched->>Replay: 写入脱敏 .jsonl 与中文 .md 复盘报告
+```
+
 - [日期函数](../src/shared/time.ts) 按场馆时区计算开售与截止时刻。普通任务的等待使用本机时间，准点路径使用 [ServerClock](../src/clock.ts) 校时。两种等待方法的实现不同。
 - [准点备单](../src/snipe.ts) 保留候选顺序，建单串行执行。[库存预取](../src/prefetch.ts) 只负责读取快照，不能触发建单。复盘时应区分预取发出、查询成功和后续实际采用。
 - [Replay](../src/replay.ts) 写入脱敏事件，[reviewSummary()](../src/reviewSummary.ts) 生成报告。重复库存按页码、页大小及 `sameAs` 指向的接收时刻查回原快照。
