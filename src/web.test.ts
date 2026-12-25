@@ -251,6 +251,22 @@ test('定时与捡漏的双场勾选仅在周末计划下生效，确认框区�
   }
 });
 
+test('非周末日期（如元旦周五）也可在网页提交白天优先双场定时任务', async () => {
+  const { el, check, requests } = page('schedule');
+  el('task-date').value = '2099-01-02';
+  check('weekend-plan');
+  check('weekend-pair');
+  check('task-confirm');
+  check('card-pay');
+  el('card-max').value = '440';
+  await el('task-add').onclick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].date, '2099-01-02');
+  assert.equal(requests[0].zoneFirst, true);
+  assert.equal(requests[0].courtsNeeded, 2);
+  assert.equal(requests[0].allowSingleFallback, true);
+});
+
 test('勾选双场不会自动提高扣卡金额，退出双场后需重新授权', async () => {
   const { el, check, questions, requests } = page();
   check('weekend-plan');

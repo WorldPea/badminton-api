@@ -269,6 +269,33 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
       await request('task/cancel', { id: task.id });
     }
   });
+  await ctx.test('法定节假日或工作日白天也可挂优先两块并走准点狙击，仍限制时段和白名单', async () => {
+    const holiday = {
+      ...weekend, date: '2099-12-18', windows: [['10:00', '12:00']],
+      courts: ['B7', 'B6', 'B5', 'B4', 'B3', 'B2', 'A7', 'A6', 'A5', 'A4', 'A3', 'A2'],
+      courtsNeeded: 2, allowSingleFallback: true, maxPrice: 500, maxCardPayment: 440, allowFullPrice: false,
+    };
+    for (const invalid of [{ windows: [['20:00', '22:00']] }, { courts: ['B7', 'B1'] }, { courts: ['B7', 'A1'] }]) {
+      assert.equal((await request('task', { ...holiday, ...invalid })).status, 400, JSON.stringify(invalid));
+    }
+    const res = await request('task', holiday);
+    assert.equal(res.status, 200, res.data.error);
+    const id = res.data.task.id;
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8')).find((t: any) => t.id === id);
+      assert.equal(saved.date, '2099-12-18');
+      assert.deepEqual(saved.plan.windows, [['10:00', '12:00']]);
+      assert.equal(saved.plan.courtsNeeded, 2);
+      assert.equal(saved.plan.zoneFirst, true);
+      assert.equal(saved.plan.allowSingleFallback, true);
+      assert.equal(saved.maxPrice, 50000);
+      assert.equal(saved.maxCardPayment, 44000);
+      assert.equal(saved.allowFullPrice, false);
+      assert.ok(saved.logs.some((l: any) => l.text.includes('准点狙击')));
+    } finally {
+      await request('task/cancel', { id });
+    }
+  });
   await ctx.test('工作日任务可单独设首发提前量，非整数或超范围拒绝', async () => {
     const weekday = { ...base, date: '2099-12-21', window: ['20:00','22:00'], fast: true,
       cardPay: true, maxCardPayment: 220, allowFullPrice: false };

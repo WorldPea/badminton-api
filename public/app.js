@@ -764,7 +764,6 @@ async function addTask(watch) {
   const flex = weekend && $('weekend-pair').checked;
   const date = $('task-date').value;
   if (!date) return toast('先选目标日期');
-  if (weekend && !isWeekendDate(date)) return toast('四时段预约仅限周六、周日');
   const payload = {
     date,
     ...(weekend
@@ -863,13 +862,14 @@ function updateWatchPreview() {
   const interval = Math.max(3, Number($('watch-interval').value) || 10);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
   if ($('weekend-plan').checked) {
-    const invalid = !isWeekendDate(dateStr);
-    el.classList.toggle('warn', invalid || state.watchUntilManual);
-    el.textContent = invalid ? `${prefix} · 四时段预约仅限周六、周日`
-      : `${prefix} · ` + (state.watchUntilManual
-        ? `所有时段统一截止于 ${until.replace('T', ' ')}，最晚不超过各自开场`
-        : '截止留空时按各时段分别停在前一天 15:00、11:00、13:00、17:00，已过线的时段跳过') +
-        '。第一小时可能无法全额退款。';
+    const isWknd = isWeekendDate(dateStr);
+    el.classList.toggle('warn', state.watchUntilManual);
+    el.textContent = `${prefix} · ` + (state.watchUntilManual
+      ? `所有时段统一截止于 ${until.replace('T', ' ')}，最晚不超过各自开场`
+      : isWknd
+        ? '截止留空时按各时段分别停在前一天 15:00、11:00、13:00、17:00，已过线的时段跳过'
+        : '截止留空时按各时段分别停在各自全额退款线前 10 分钟，已过线的时段跳过') +
+      (isWknd ? '。第一小时可能无法全额退款。' : '。');
     return;
   }
   if (!Number.isFinite(untilMs)) {

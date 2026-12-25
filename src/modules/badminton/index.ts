@@ -144,9 +144,8 @@ function bookingDate(value: unknown): string {
 /** 每一项是可独立成交的一张订单。窗口、场地并集仅供查库存和检查本人订单。 */
 function orderedPlan(body: Json): Plan {
   if (!Array.isArray(body.choices) || !body.choices.length || !body.replaceId || body.mode === 'watch' ||
-      !isWeekend(bookingDate(body.date)) ||
       ['windows','window','courts','courtsNeeded','zoneFirst','allowSingleFallback'].some(k => body[k] !== undefined)) {
-    throw new Error('指定组合仅用于替换周末定时任务，不能同时提供其他选场规则');
+    throw new Error('指定组合仅用于替换白天分区分窗定时任务，不能同时提供其他选场规则');
   }
   const choices: BookingChoice[] = [];
   const seen = new Set<string>();
@@ -210,9 +209,9 @@ function planFromBody(body: Json, config: AppConfig, task = false): Plan {
   }
   if (zoneFirst) {
     const allowed = ['14:00-16:00', '10:00-12:00', '12:00-14:00', '16:00-18:00'];
-    if ((!allowSingleFallback && courtsNeeded !== 1) || !isWeekend(bookingDate(body.date)) ||
+    if ((!allowSingleFallback && courtsNeeded !== 1) ||
         courts.some(c => !/^[BA][2-7]$/.test(c)) || windows.some(w => !allowed.includes(w.join('-')))) {
-      throw new Error('周末模式仅支持白天四个时段和 B2–B7、A2–A7，可选单场或两块优先');
+      throw new Error('白天分区分窗模式仅支持白天四个时段和 B2–B7、A2–A7，可选单场或两块优先');
     }
     windows.sort((a, b) => allowed.indexOf(a.join('-')) - allowed.indexOf(b.join('-')));
     courts.sort((a, b) => b.localeCompare(a));
