@@ -43,6 +43,7 @@ for (const version of ['legacy', 'plan'] as const) {
 
 // 只在临时副本里恢复合成任务，冻结时钟在预检之前。模型请求全程拦截，未提供任何场馆凭据。
 test('旧版、候选失败和回退依次隔离，任务只恢复一次，订单与金额不动', async t => {
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'assistant-switch-'));
   const env = process.env.BADMINTON_ASSISTANT;

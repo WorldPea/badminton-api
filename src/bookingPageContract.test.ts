@@ -62,6 +62,7 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   });
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   await load('server.ts');
   intercept.mock.restore();
   if (!server.listening) await new Promise(resolve => server.once('listening', resolve));

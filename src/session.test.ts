@@ -464,6 +464,7 @@ test('HTTP 入口按请求头隔离会话，旧客户端和笔记模块不受影
     server = this;
     return listen.call(this, { port: 0, host: '127.0.0.1' });
   });
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   await import(path.join(src, 'server.ts'));
   intercept.mock.restore();
   t.after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); });

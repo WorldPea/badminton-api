@@ -49,6 +49,7 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     server = this;
     return listen.call(this, 0, '127.0.0.1');
   });
+  ctx.mock.method(console, 'log', ctx.diagnostic.bind(ctx));
   await import(path.join(src, 'server.ts'));
   intercept.mock.restore();
   if (!server.listening) await once(server, 'listening');

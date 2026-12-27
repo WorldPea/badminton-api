@@ -102,7 +102,7 @@ const settled = async () => {
 };
 const timers = () => process.getActiveResourcesInfo().filter(name => name === 'Timeout').length;
 
-before(async () => {
+before(async t => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-stream-'));
   const src = path.join(dir, 'src');
   fs.cpSync(import.meta.dirname, src, { recursive: true, filter: f => !f.endsWith('.test.ts') });
@@ -138,6 +138,7 @@ before(async () => {
     servers.push(this);
     return listen.call(this, { port: 0, host: '127.0.0.1' });
   });
+  mock.method(console, 'log', t.diagnostic.bind(t));
   await import(pathToFileURL(path.join(src, 'server.ts')).href);
   intercept.mock.restore();
   const server = servers.at(-1)!;

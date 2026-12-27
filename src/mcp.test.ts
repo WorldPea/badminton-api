@@ -496,6 +496,7 @@ async function serve(t: TestContext, root: string, modules: Record<string, boole
     server = this;
     return original.call(this, { port: 0, host: '127.0.0.1' });
   });
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   await import(pathToFileURL(path.join(root, 'src/server.ts')).href);
   intercept.mock.restore();
   t.after(() => { server.close(); server.closeAllConnections(); });

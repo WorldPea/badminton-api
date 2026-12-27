@@ -395,7 +395,7 @@ test('pack.sh --full 包含 data/docs/测试并取消包内等待任务，同时
 });
 
 test('启动脚本端口检测逻辑正确区分空闲、服务已运行与其他程序占用（本地随机端口）', async (t) => {
-  const macScript = fs.readFileSync(path.join(REPO_ROOT, 'packaging/start-mac.command'), 'utf8');
+  const macScript = fs.readFileSync(path.join(REPO_ROOT, 'packaging/start-mac.command'), 'utf8').replace(/\r\n/g, '\n');
   const winScript = fs.readFileSync(path.join(REPO_ROOT, 'packaging/start-windows.bat'), 'utf8');
 
   const macMatch = macScript.match(/node -e '\n(const http = require\("http"\);[\s\S]*?)\n' \|\| port_status=\$\?/);

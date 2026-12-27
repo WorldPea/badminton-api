@@ -546,6 +546,7 @@ test('订场服务的静态资源白名单不会提供追踪后台页面，客�
     server = this;
     return listen.call(this, { port: 0, host: '127.0.0.1' });
   });
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   await import(path.join(src, 'server.ts'));
   intercept.mock.restore();
   if (!server.listening) await once(server, 'listening');

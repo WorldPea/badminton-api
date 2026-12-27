@@ -100,6 +100,7 @@ async function testApp(t: TestContext, withBooking: boolean, existingData = fals
     server = this;
     return listen.call(this, { port: 0, host: '127.0.0.1' });
   });
+  t.mock.method(console, 'log', t.diagnostic.bind(t));
   await import(pathToFileURL(path.join(src, 'server.ts')).href);
   intercept.mock.restore();
   t.after(() => { server.close(); });
