@@ -35,7 +35,7 @@ function fixture() {
       matrix: async date => {
         calls.matrix++;
         dates.push(date);
-        return ['B7','B6','B4'].map(name => ({ name, capacity: 1, rowList: [14,15,16,17].map(h => ({
+        return ['B7','B6','B4','B3'].map(name => ({ name, capacity: 1, rowList: [14,15,16,17].map(h => ({
           startTime: h + ':00', endTime: h + 1 + ':00', inventory: 1, inSell: 'AVALIABLE_FOR_SALE', price: 10000,
           originPrice: 10000, mergedCells: 1, commodityId: 'sku', reserveId: name + h, pieceId: h,
           lock: false, overdue: false, curUserOrder: null,
@@ -135,7 +135,7 @@ test('没有待补时段或本轮含歧义、改口、否定时，不把模型�
 test('待补时段时仍拒绝追问夹带授权字段，明确只查后补时段也只试算', async () => {
   const { say, calls } = await awaitingWindow();
   await assert.rejects(say(afternoon, async () => tool({ field: 'date', cardPay: true }, 'ask')), /未能识别/);
-  assert.equal((await say('先看看', askDate)).action, 'ask');
+  assert.deepEqual(await say('先看看', askDate), { action: 'ask', text: questions.window });
   assert.equal(calls.matrix, 0);
   const result = await say('14:00-16:00。', askDate);
   assert.deepEqual(params(result, 'preview'), { ...saturday, window: plan.window });
@@ -466,6 +466,37 @@ test('先说日期再说定时抢等乱序逐项追问、裸日号、小写场�
     date: '2026-12-30', window: ['14:00', '16:00'], courts: ['B7'], courtsNeeded: 1,
     mode: 'release', daysBefore: 2, at: '07:00:00',
   });
+});
+
+test('待补块数时改为只查，模型误问日期也只追问块数，补齐后仅试算', async () => {
+  const { say, requests, calls, dates } = fixture();
+  const window = ['16:00', '18:00'];
+  const courts = ['B4', 'B3'];
+  assert.deepEqual(await say('订31号的场地', async () => tool({ field: 'window' }, 'ask')), { action: 'ask', text: questions.window });
+  assert.deepEqual(await say('16到18', { ...supplement, window }), { action: 'ask', text: questions.courts });
+  assert.deepEqual(await say('B4、B3', { ...supplement, courts }), { action: 'ask', text: questions.courtsNeeded });
+  assert.deepEqual(await say('只查余场，先别下单', askDate), { action: 'ask', text: questions.courtsNeeded });
+  assert.deepEqual(calls, { preferences: 0, matrix: 0, quote: 0 });
+  const result = await say('两块', { ...supplement, courtsNeeded: 2 });
+  assert.deepEqual(params(result, 'preview'), { date: '2026-12-31', window, courts, courtsNeeded: 2 });
+  assert.ok('inventory' in result);
+  assert.deepEqual(result.inventory?.selected, courts);
+  assert.equal(result.inventory?.totalPrice, 40000);
+  assert.deepEqual(dates, ['2026-12-31']);
+  assert.equal(calls.quote, 0);
+  assert.equal(requests.length, 5);
+});
+
+test('只查仍须补齐真正缺少的日期，改期或附加价格条件时不套用原追问', async () => {
+  const { say, calls } = fixture();
+  assert.deepEqual(await say('帮我订场', askDate), { action: 'ask', text: questions.date });
+  assert.deepEqual(await say('先别订场，只查余场。', askAction), { action: 'ask', text: questions.date });
+  assert.equal(calls.matrix, 0);
+  const pending = await awaitingWindow();
+  assert.deepEqual(await pending.say('只查余场，日期改到周日还是周一？', askDate), { action: 'ask', text: questions.date });
+  assert.deepEqual(await pending.say('只查余场，预算怎么算？', askAction), { action: 'ask', text: questions.action });
+  await assert.rejects(pending.say('只查余场，先别下单', async () => tool({ field: 'date', cardPay: true }, 'ask')), /未能识别/);
+  assert.equal(pending.calls.matrix, 0);
 });
 
 test('多轮追问兜底不放过带否定、疑问、多余条件或越权字段的消息', async () => {

@@ -242,10 +242,16 @@ function exactAction(original: string): Pick<BookingPlan, 'mode' | 'bookText' | 
     return { mode: 'watch', watchText: quote };
 }
 
-/** 追问缺失项时模型误调 ask，本轮若为纯粹且无歧义的缺项回复则转为 supplement，不改已确认字段。 */
+/** 追问中只补明确的缺项，已确定的动作允许收紧为只查。 */
 export function pendingSupplement(
   missing: keyof typeof questions, known: readonly string[], original: string, config: AgentConfig, now: number,
 ): BookingPlan | undefined {
+  // “只查余场，先别下单”只改操作方式，交给原计划重新核对缺项。含改期、预算等附加条件时不代填。
+  const clauses = plain(original).replace(/\s/g, '').split(/[,。;!]/)
+    .filter(c => c && !/^(?:先|暂时)?(?:别|不要?|不用|勿)(?:下单|建单|订场?|预订|预约)$/.test(c));
+  if (clauses.length === 1 && exactAction(clauses[0])?.mode === 'preview')
+    return { operation: 'supplement', mode: 'preview' };
+
   const has = (field: string) => known.includes(field);
   const tryField = (field: string): BookingPlan | undefined => {
     if (has(field)) return;
