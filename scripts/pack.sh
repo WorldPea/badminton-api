@@ -43,15 +43,20 @@ name=badminton-api
 version=$(node -e '
   const fs = require("fs");
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  if (typeof pkg.version !== "string" || !pkg.version.trim()) {
+  if (typeof pkg.version !== "string" || !/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(pkg.version)) {
     console.error("package.json 缺少有效的 version 字段");
     process.exit(1);
   }
   process.stdout.write(pkg.version.trim());
 ')
-rev=$(git rev-parse --short HEAD)
-dirty=$(git status --porcelain -- package.json src public README.md packaging docs)
-if [ -n "$dirty" ]; then rev="$rev-dirty"; fi
+revision=$(git rev-parse --short HEAD)
+rev=$revision
+changes=$(git status --porcelain -- package.json src public README.md packaging docs scripts/pack.sh)
+dirty=false
+if [ -n "$changes" ]; then
+  dirty=true
+  rev="$rev-dirty"
+fi
 if $full; then rev="$rev-full"; fi
 out="$PWD/dist/$name-$version-$rev.zip"
 
@@ -59,6 +64,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dest="$stage/$name"
 mkdir -p "$dest"
+printf '{"version":"%s","revision":"%s","dirty":%s}\n' "$version" "$revision" "$dirty" > "$dest/build-info.json"
 
 copy_tracked() {
   local f="$1"
@@ -106,8 +112,15 @@ done
 # 入口文件完整性检查：避免产出缺少关键入口的坏包
 for entry in \
   package.json \
+  build-info.json \
   src/server.ts \
   src/cli.ts \
+  src/executionOwner.ts \
+  src/reviewExecution.ts \
+  src/core/diagnostics.ts \
+  src/core/runtime.ts \
+  src/modules/badminton/bookingRequest.ts \
+  src/shared/money.ts \
   public/index.html \
   README.md \
   MANUAL.md \
@@ -130,7 +143,7 @@ run_hard_check() {
     const mode = process.argv[2];
 
     const alwaysForbiddenExact = new Set([
-      "handoff", "notes.local", "dist", ".git", "node_modules", ".DS_Store", ".env",
+      "handoff", "notes.local", "dist", ".git", "node_modules", ".DS_Store", ".env", ".booking-executor",
     ]);
     const baseForbiddenExact = new Set([
       "data", "docs", "config.json", "tasks.json",
@@ -231,7 +244,7 @@ if $full; then
       const srcRoot = process.argv[1];
       const dstRoot = process.argv[2];
       const excludedExact = new Set([
-        ".DS_Store", "handoff", "notes.local", ".git", "node_modules", "dist", ".env",
+        ".DS_Store", "handoff", "notes.local", ".git", "node_modules", "dist", ".env", ".booking-executor",
       ]);
       const excludedPatterns = [/\.tmp$/i, /\.local\.json$/i, /^\.env\./i];
 
@@ -283,7 +296,7 @@ mkdir -p dist
 mv -f "$tmpzip" "$out"
 
 echo "已生成 ${out}（$(du -h "$out" | cut -f1 | tr -d ' ')）"
-if [ -n "$dirty" ]; then echo "注意：包里含未提交的改动，文件名带 -dirty"; fi
+if $dirty; then echo "注意：包里含未提交的改动，文件名带 -dirty"; fi
 if $full; then
   echo "注意：这个包里有你的登录态、手机号和 Server酱密钥，只发给信得过的人。想作废登录态，在小程序里退出登录即可。"
 fi

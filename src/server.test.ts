@@ -23,6 +23,8 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     inSell: 'NO_AVALIABLE_FOR_SALE', reserveId: 'test-' + hour, commodityId: 'test', pieceId: hour,
   });
   ctx.mock.method(MtopClient.prototype, 'call', async (name: string) => {
+    if (name.endsWith('front.get.stadium.detail')) return { data: { name: '测试馆' } };
+    if (name.endsWith('reserve.queryDailySummary')) return { data: { result: [] } };
     if (name.endsWith('user.my.info')) return { data: { mobile: '13800000000' } };
     if (name.endsWith('reserve.matrix.price')) return { data: { records: [
       { name: 'B3', rowList: [{ startTime: '14:00', endTime: '16:00', inventory: 1, price: 25000,
@@ -65,6 +67,32 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const base = { date: '2099-12-19', window: ['14:00','16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
+  await ctx.test('旧任务日志和诊断脱敏，查单字段与原记录保持原值', async t => {
+    const { Scheduler } = await import(path.join(src, 'scheduler.ts'));
+    const original = {
+      id: 'old', orderId: 'mock-order-9876', message: '建单 mock-order-9876，¥500',
+      logs: [{ at: 1, text: 'B4 13800000000，token=private-login' }],
+    };
+    t.mock.method(Scheduler.prototype, 'view', () => [original]);
+    const [task] = (await request('tasks')).data.tasks;
+    assert.equal(task.orderId, original.orderId);
+    assert.doesNotMatch(JSON.stringify([task.logs, task.message]), /mock-order|private-login|13800000000/);
+    assert.match(task.message, /9876.*¥500/);
+    assert.match(original.logs[0].text, /private-login/);
+  });
+  await ctx.test('首页读取旧探测日志时只返回已脱敏的最近六条', async () => {
+    const file = path.join(dir, 'data', 'token-life.log');
+    const lines = ['第一条', 'OK', 'ERR token=private-session', 'ERR Cookie: private-cookie',
+      'ERR orderId=private-order', 'ERR 13800000000', 'FAIL x-centre-token=private-login'];
+    fs.writeFileSync(file, lines.join('\n'));
+    const { status, data } = await request('state');
+    assert.equal(status, 200);
+    assert.equal(data.watch.length, 6);
+    assert.equal(data.watch[0], 'OK');
+    assert.doesNotMatch(data.watch.join('\n'), /private-|13800000000/);
+    assert.equal(fs.readFileSync(file, 'utf8'), lines.join('\n'));
+    assert.equal((await request('matrix?date=2099-02-31')).status, 400);
+  });
   await ctx.test('客户不能查看、修改或覆盖服务端模型配置，聊天只生成方案', async (t) => {
     const file = path.join(dir, 'agent.local.json');
     const messages = [{ role: 'user', content: '2099-12-19 14-16 点，B3 一块，定时抢场' }];
@@ -313,6 +341,31 @@ test('本地服务的多时段预约和真实交易授权', async (ctx) => {
     } finally {
       await request('task/cancel', { id: saved.id });
     }
+  });
+  await ctx.test('定时任务保留开售秒数，取消未确认时提示重试并保留同日保护', async () => {
+    const plan = { ...base, date: '2099-12-24', daysBefore: 2, at: '07:00:35' };
+    const { task } = (await request('task', plan)).data;
+    const file = path.join(dir, 'data', 'tasks.json');
+    const stored = () => JSON.parse(fs.readFileSync(file, 'utf8')).find((t: any) => t.id === task.id);
+    assert.equal(stored().releaseAt, Date.parse('2099-12-22T07:00:35+08:00'));
+    assert.match(task.releaseText, /07:00:35（07:00:35，提前 2 天）/);
+    fs.mkdirSync(file + '.tmp');
+    try {
+      const res = await request('task/cancel', { id: task.id });
+      assert.equal(res.status, 400);
+      assert.match(res.data.error, /取消未确认/);
+      assert.equal(stored().status, 'waiting');
+      const pending = (await request('tasks')).data.tasks.find((t: any) => t.id === task.id);
+      assert.match(pending.message, /取消未确认/);
+      assert.ok(!pending.logs.some((l: any) => l.text === '已手动取消'));
+    } finally {
+      fs.rmdirSync(file + '.tmp');
+    }
+    assert.match((await request('task/remove', { id: task.id, verified: true })).data.error, /取消未确认/);
+    assert.equal((await request('task', plan)).status, 400);
+    assert.equal((await request('task/cancel', { id: task.id })).data.task.status, 'cancelled');
+    assert.equal(stored().status, 'cancelled');
+    assert.equal(writes.length, 0);
   });
   await ctx.test('全局有卡但单次未授权支付，双击提交也只生成一张待付单', async () => {
     writes.length = 0;

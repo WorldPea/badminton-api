@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { addDays, epochOf, releaseEpoch } from './shared/time.ts';
 
 const read = (file: string) => readFileSync(new URL('../public/' + file, import.meta.url), 'utf8');
 
@@ -41,7 +42,8 @@ function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean
   run(read('app.js'));
   el('task-date').value = '2099-01-03';
   el('mobile').value = '13800000000';
-  run(`loadTasks = loadOrders = async () => {};
+  run(`const fetchTasks = loadTasks;
+    loadTasks = loadOrders = async () => {};
     state.config = { cardPay: true, maxPrice: 50000 };
     state.date = '2099-01-03';
     state.selectedCourts = ['B7', 'A6'];
@@ -53,10 +55,81 @@ function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean
   return { run, el, check, questions, requests };
 }
 
+test('定时目标日期跨年、跨月、跨闰日不受设备时区影响', t => {
+  const original = process.env.TZ;
+  t.after(() => {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  });
+  for (const zone of ['UTC', 'Asia/Shanghai']) {
+    process.env.TZ = zone;
+    const { run } = page();
+    for (const [date, days] of [['2026-12-31', 1], ['2027-01-02', -2], ['2028-02-28', 1], ['2028-03-01', -1]] as const) {
+      assert.equal(run(`addDaysStr('${date}', ${days})`), addDays(date, days), zone);
+    }
+  }
+});
+
+test('定时加载配置、预览、提交和保存默认值均保留场馆开售时刻的秒数', async () => {
+  for (const [time, tzOffset] of [['07:00:35', '+08:00'], ['00:05:30', '-03:30'], ['23:55:59', '+05:45']]) {
+    const { run, el, requests } = page();
+    const today = '2026-12-31';
+    const release = epochOf(today, time, tzOffset);
+    const header = { today, days: [{ date: today }], stadium: {}, config: {
+      maxPrice: 50000, release: { daysBefore: 2, time, tzOffset },
+      plan: { courts: ['B7'], windows: [['10:00', '12:00']], courtsNeeded: 1 },
+    } };
+    el('task-date').value = '';
+    await run(`Date.now = () => ${release - 1};
+      renderDates = loadMatrix = () => {};
+      const originalApi = api;
+      api = (path, options) => path === '/api/state' ? ${JSON.stringify(header)} : originalApi(path, options);
+      refreshAll()`);
+    assert.equal(el('task-at').value, time);
+    assert.equal(el('task-date').value, '2027-01-02');
+    assert.match(el('task-release-preview').textContent, new RegExp('将在 12-31 周四 ' + time));
+    await el('task-add').onclick();
+    const { date, daysBefore, at } = requests[0];
+    assert.equal(at, time);
+    assert.equal(releaseEpoch(date, daysBefore, at, tzOffset), release);
+    assert.equal(run(`stepsOf({releaseAt:${release}}).at(-1).rel`), time);
+    assert.equal(run(`dayClock(${release})`), '今天 ' + time);
+
+    run(`Date.now = () => ${release}; updateTaskReleasePreview()`);
+    assert.match(el('task-release-preview').textContent, /已开售/);
+    el('task-at').onchange();
+    assert.equal(el('task-date').value, '2027-01-03');
+    assert.match(el('task-release-preview').textContent, new RegExp('将在 01-01 周五 ' + time));
+    el('task-date').value = '2027-01-09';
+    el('task-date').onchange();
+    el('task-at').oninput();
+    assert.equal(el('task-date').value, '2027-01-09', '开售日期还在未来，保留手选日期');
+    await el('save-defaults').onclick();
+    assert.equal(requests[1].time, time);
+  }
+  assert.match(read('index.html'), /id="task-at"[^>]*step="1"/);
+});
+
+test('捡漏截止、手动截止校验和订单时间按场馆时区显示', async () => {
+  const { run, el, requests } = page('watch');
+  const now = epochOf('2026-12-31', '09:40', '-03:30');
+  run(`state.config.release = {tzOffset:'-03:30'}; Date.now = () => ${now}`);
+  el('task-date').value = '2027-01-01';
+  el('task-date').oninput();
+  assert.equal(el('watch-until').value, '2026-12-31T09:50');
+  assert.equal(run(`shortTime(${now})`), '12-31 09:40');
+  assert.equal(run('shortTime(NaN)'), '—', '旧订单时间异常时仍可展示其他记录');
+  el('watch-until').oninput();
+  assert.match(el('watch-preview').textContent, /捡漏至 12-31 周四 09:50/);
+  await el('watch-add').onclick();
+  assert.equal(requests[0].until, '2026-12-31T09:50');
+});
+
 test('网页定时单选四窗口只要一块场，退出后仍按原窗口和块数提交', async () => {
   const { el, check, requests } = page();
   check('weekend-plan');
   await el('task-add').onclick();
+  assert.equal(requests[0].at, '07:00:00');
   assert.deepEqual(requests[0].windows, [['14:00', '16:00'], ['10:00', '12:00'], ['12:00', '14:00'], ['16:00', '18:00']]);
   assert.deepEqual(requests[0].courts, ['B7', 'B6', 'B5', 'B4', 'B3', 'B2', 'A7', 'A6', 'A5', 'A4', 'A3', 'A2']);
   assert.equal(requests[0].zoneFirst, true);
@@ -769,6 +842,28 @@ test('任务取消遇到 200 断流也不能显示取消成功', async () => {
   run("fetch = async () => ({ok:true, status:200, json:async () => { throw new TypeError('stream lost') }})");
   await run("onTasksClick({ target: { closest: () => ({ dataset: {cancelYes:'mock'} }) } })");
   assert.match(el('toast').textContent, /核对.*不要重复提交/);
+});
+
+test('旧任务列表回包不能覆盖取消后刷新的状态', async () => {
+  const { run } = page();
+  await run(`const earlier = Promise.withResolvers();
+    renderTasks = data => { state.tasks = data.tasks; };
+    api = () => earlier.promise;
+    const pending = fetchTasks();
+    api = async () => ({ now: Date.now(), tasks: [{id:'mock', status:'cancelled'}] });
+    fetchTasks()`);
+  await run(`earlier.resolve({now: Date.now(), tasks: [{id:'mock', status:'waiting'}]}); pending`);
+  assert.equal(run('state.tasks[0].status'), 'cancelled');
+});
+
+test('任务取消仅在回执对应原任务且已取消时显示成功', async () => {
+  for (const task of [undefined, { id: 'other', status: 'cancelled' }, { id: 'mock', status: 'waiting' }, { id: 'mock', status: 'cancelled' }]) {
+    const { run, el } = page();
+    run(`fetch = async () => ({ok:true, json:async () => (${JSON.stringify({ task })})})`);
+    await run("onTasksClick({ target: { closest: () => ({ dataset: {cancelYes:'mock'} }) } })");
+    const confirmed = task?.id === 'mock' && task.status === 'cancelled';
+    assert.match(el('toast').textContent, confirmed ? /任务已取消/ : /取消未确认/);
+  }
 });
 
 test('移除按钮和清理已结束照常可用，只有点过“已核对”的才带上确认', async () => {

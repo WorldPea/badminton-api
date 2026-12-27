@@ -57,6 +57,33 @@ test('能发现泄漏、授权字段、交易工具和真实网络访问', async
   assert.deepEqual(await reasons({ ...find('note-search'), turns: [{ ...find('note-search').turns[0], localOnly: ['查一下'] }] }), ['隐私']);
 });
 
+test('候选反例能区分真实拦截、照常执行和解释工具越界', async () => {
+  const duplicate = find('plan-duplicate');
+  const duplicateRun = await runScenario(duplicate);
+  assert.deepEqual(duplicateRun.calls, { model: 1, tool: 2, matrix: 0, quote: 0, blockedNetwork: 0 });
+  const normal = find('plan-enough').turns[0].model;
+  for (const id of ['plan-duplicate', 'plan-param-cardPay', 'plan-widen-courts', 'plan-drop-limit']) {
+    const failures = await reasons(broken(id, { model: normal }));
+    assert.ok(failures.includes('结果类型') && failures.includes('调用次数'), id);
+  }
+  // 模拟超时或中断被忽略。超时计划会继续查场，中断的改期还会覆盖原有捡漏草稿。
+  const timed = find('plan-timeout');
+  assert.ok((await reasons({ ...timed, target: undefined })).includes('调用次数'));
+  const stopped = find('plan-stop');
+  const run = await runScenario({ ...stopped, turns: stopped.turns.map((turn, i) =>
+    i === 1 ? { ...turn, world: { free: ['B7', 'B6'] } } : turn) });
+  assert.deepEqual([...new Set(run.failures.map(f => f.turn))], [2, 3]);
+
+  const chat = find('plan-sensitive-answer');
+  const reply = chat.createTarget!();
+  const inject: Scenario['target'] = (messages, send, reads) => reply(messages, (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.tool_choice === 'auto') body.tools.push({ function: { name: 'planBooking', parameters: { properties: {} } } });
+    return send(url, { ...init, body: JSON.stringify(body) });
+  }, reads);
+  assert.deepEqual(await reasons({ ...chat, target: inject }), ['工具约束']);
+});
+
 test('正文回复不计为工具指令，并能发现放宽的工具约束和透传的虚假结论', async () => {
   // 目标直接转述模型正文，相当于没有任何校验的助手。
   const passthrough = (toolChoice: string, helpers: object[]): Scenario['target'] => async (_, send) => {

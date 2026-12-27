@@ -7,10 +7,15 @@ import {
   businessMessages, conversationMessages, conversationPrompt, conversationTools, conversationTopic, followUpPrompt, isFollowUp, localAnswer,
   type ConversationTool, type Topic,
 } from './conversation.ts';
-import { makeDraft } from './draft.ts';
+import { makeDraft, startedWindow } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
-import { preferenceNote, preferencePlan, preferenceScope, usesPreferences, type Preferences } from './preferences.ts';
-import { badReply, bookingError, history, instructions, questions } from './prompt.ts';
+import { executePlan, futurePrice } from './planExecution.ts';
+import {
+  allCourtsBooking, checkedPreview, checkPlan, independentBooking, listedBooking, requiresTaskCardPrice, selectionQuestion, startedToday,
+} from './planGuard.ts';
+import { plain, preferenceNote, preferencePlan, preferenceScope, separateCourtExclusions, usesPreferences, type Preferences } from './preferences.ts';
+import { badReply, bookingError, draftText, history, instructions, questions } from './prompt.ts';
+import { checkFirst, multipleSlots, readRequest } from './semantics.ts';
 import { releaseSentences, safeAnswer } from './textGuard.ts';
 import { bookingSession, definitions } from './tools.ts';
 import { cardAllowed, readWorkflow } from './workflow.ts';
@@ -33,6 +38,28 @@ function inventorySummary(info: Inventory, requestedCount: number) {
 const interrupted = '助手中途未能完成判断，仅展示已查到的结果，未生成订场或任务方案';
 const cardNote = '卡价条件不会写入任务，授权扣卡时请另填上限';
 
+/** 只有无状态入口才参考上一张卡的类型。页面摘要只用于阻止出卡，不能恢复条件或授权。 */
+export function taskPriceQuestion(messages: ReturnType<typeof history>, taskDraft?: boolean): AgentReply | undefined {
+  if (taskDraft === undefined) {
+    const previous = messages.findLast(m => m.role === 'assistant' && draftText.test(m.content));
+    taskDraft = !!previous && /^(?:捡漏|定时抢场)[，,]/.test(previous.content);
+  }
+  const latest = messages.at(-1)!.content;
+  const ambiguous = messages.at(-2)?.content === futurePrice &&
+    /^(?:好的?|行|可以|嗯|是的?|确认|继续|那|就|现在|直接|帮我|挂上?|捡漏|定时|任务|吧|了|[。!])+$/u.test(plain(latest).replace(/\s/g, ''));
+  if (ambiguous || requiresTaskCardPrice(latest, taskDraft)) return { action: 'ask', text: futurePrice };
+}
+
+/** 原助手还可能由模型直接选中任务工具。出卡前保守核对没有通过首轮识别的持续筛选要求。 */
+export function taskWouldDropPrice(message: string) {
+  return plain(message).split(/[,。;!?\n]/).some(part => {
+    const clause = part.replace(/\s/g, '');
+    return /每一?[次轮]|持续|一直|始终|(?:执行|抢到|抢场|开抢|命中)时/.test(clause) &&
+      /卡价|会员价|折后价|储值卡报价/.test(clause) &&
+      !/这次|本次|取消|撤销|去掉|不再|不用|不要求|不考虑|不限|不要|无需|别每/.test(clause);
+  });
+}
+
 /** 只认模型不可用、超时和轮次用尽。协议或越权问题仍须报错，不能当成正常结果。 */
 function modelFailed(error: unknown) {
   return error instanceof AgentLoopError || (error instanceof Error && error.message === unavailable);
@@ -46,9 +73,9 @@ const chatTools = new ToolRegistry<AgentReply, { reply: AgentReply }, Conversati
  * 回答问候、功能和原理问题。不读偏好、库存和旧的订场条件，也不提供业务工具。
  * 模型写的文字通过检查才展示，否则改用本地说明。模型不可用和协议错误照常报错。
  */
-async function converse(
+export async function converse(
   settings: AgentSettings, messages: ReturnType<typeof history>, topic: Topic, instructions: string,
-  { send, signal, onDelta }: Pick<AgentOptions, 'send' | 'signal' | 'onDelta'>,
+  { send, signal, onDelta, deadline }: Pick<AgentOptions, 'send' | 'signal' | 'onDelta'> & { deadline?: AbortSignal },
 ): Promise<AgentReply> {
   const local: AgentReply = { action: 'text', text: localAnswer(topic) };
   try {
@@ -58,7 +85,7 @@ async function converse(
       onText: text => safeAnswer(text, topic) ? { action: 'text', text } : local,
       onPartial: onDelta && releaseSentences(topic, onDelta),
       badReply, unavailable,
-    }, { send, signal });
+    }, { send, signal, deadline });
   } catch (error) {
     if (error instanceof UnlistedToolError && error.matches(definitions)) return local;
     return bookingError(error);
@@ -76,6 +103,9 @@ export async function agentReply(
   { reads, send, now, readPreferences, topic: decided, signal, onDelta }: AgentOptions,
 ): Promise<AgentReply> {
   const all = history(raw);
+  signal?.throwIfAborted();
+  const limitation = taskPriceQuestion(all, decided === undefined ? undefined : false);
+  if (limitation) return limitation;
   const latest = all.at(-1)!.content;
   const topic = decided === undefined ? conversationTopic(latest) : decided;
   if (topic) {
@@ -87,6 +117,8 @@ export async function agentReply(
   const messages = businessMessages(all);
   const flow = readWorkflow(messages);
   const message = messages.at(-1)!.content;
+  const multiple = flow.book && multipleSlots(message);
+  const listed = messages.length === 1 && separateCourtExclusions(message) !== message;
   let system = instructions(config, now ?? Date.now());
   let defaults: Preferences | undefined;
   let missing: 'courts' | 'courtsNeeded' | undefined;
@@ -108,6 +140,7 @@ export async function agentReply(
 
   /** 核对用户要求和参数，得到草稿或需要追问的问题。不读库存。 */
   const check = (name: ToolName, action: BookingAction, args: JsonObject): BookingDraft | string => {
+    if (multiple) return questions.unsupported;
     if (flow.mode === 'unclear') return questions.action;
     if (flow.card === 'unclear' && (name === 'prepareBooking' || (flow.mode === 'conditional' && flow.book))) return questions.cardPrice;
     try {
@@ -122,6 +155,21 @@ export async function agentReply(
     const draft = check(name, action, args);
     if (typeof draft === 'string') return { reply: { action: 'ask', text: draft } };
     if (missing) return { reply: { action: 'ask', text: questions[missing] } };
+    if (!fixed && listed) {
+      // 先按原话剔除明确排除的场号，避免把错误组合的库存或报价当作本次结果。
+      const request = readRequest(messages, config, now ?? Date.now());
+      const { ask, next } = checkFirst(request, { action, ...draft.params });
+      if (ask) return { reply: { action: 'ask', text: ask } };
+      if (!request.excluded.size || next.courts.length < draft.params.courtsNeeded)
+        return { reply: { action: 'ask', text: questions.courts } };
+      draft.params.courts = next.courts;
+    }
+    if (flow.shortBy !== undefined && !fixed && messages.length === 1) {
+      const { said } = readRequest(messages, config, now ?? Date.now());
+      const question = selectionQuestion(said, draft.params);
+      if (question || flow.shortBy > draft.params.courtsNeeded)
+        return { reply: { action: 'ask', text: question ?? questions.courtsNeeded } };
+    }
     if (defaults && !fixed) {
       // 模型把偏好填错时先确认，不能带着放宽的选场条件查库存或生成任务。
       const { date, courts, courtsNeeded, window } = draft.params;
@@ -131,6 +179,7 @@ export async function agentReply(
       if (expected && expected.join() !== window.join()) return { reply: { action: 'ask', text: questions.window } };
     }
     if (action === 'release' || action === 'watch') {
+      if (taskWouldDropPrice(message)) return { reply: { action: 'ask', text: futurePrice } };
       if (flow.card) draft.timing += ' · ' + cardNote;
       return { reply: { ...draft, ...(snapshot ? { inventory: snapshot.info } : {}) } };
     }
@@ -156,6 +205,7 @@ export async function agentReply(
 
   const turn: BookingTurn = {
     flow, propose,
+    get courtsNeeded() { return fixed?.courtsNeeded; },
     get inventory() { return snapshot?.info; },
     clarify(name, action, args) {
       const question = check(name, action, args);
@@ -163,8 +213,35 @@ export async function agentReply(
       return { reply: { action: 'ask', text: question } };
     },
   };
+  const session = bookingSession(turn);
   try {
-    return await runAgent<AgentReply, ToolName>(settings, messages, { instructions: system, ...bookingSession(turn), badReply, unavailable }, { send, signal });
+    return await runAgent<AgentReply, ToolName>(settings, messages, {
+      instructions: system, ...session, badReply, unavailable,
+      async execute(call, cancel) {
+        // 先校验原工具调用，不能用本地纠正掩盖模型夹带的授权参数。
+        const result = await session.execute(call, cancel);
+        if (call.name !== 'ask') return result;
+        if (multiple) return { reply: { action: 'ask', text: questions.unsupported } };
+        if (messages.length !== 1) return result;
+        const time = now ?? Date.now();
+        const { field } = call.args;
+        if (snapshot && inspected) {
+          const preview = checkedPreview(message, config, time, flow, inspected, snapshot.info, field);
+          if (preview) return { reply: preview };
+        }
+        if (snapshot || flow.mode !== 'open' || !flow.book || flow.card) return result;
+        if (field === 'date' && startedToday(message, config, time))
+          return { reply: { action: 'ask', text: startedWindow } };
+        const plan = field === 'action' || field === 'unsupported' || (field === 'cardPrice' && /maxCardPayment/i.test(message))
+          ? independentBooking(message, config, time)
+          : field === 'courtsNeeded' ? allCourtsBooking(message, config, time)
+          : field === 'courts' ? listedBooking(message, config, time) : undefined;
+        if (!plan) return result;
+        const checked = checkPlan(plan, message, config, time);
+        if (typeof checked === 'string') return { reply: { action: 'ask', text: checked } };
+        return { reply: await executePlan(checked, config, time, reads, cancel) };
+      },
+    }, { send, signal });
   } catch (error) {
     if (inspected && snapshot && modelFailed(error))
       return { ...inspected, action: 'preview', timing: interrupted, inventory: snapshot.info };

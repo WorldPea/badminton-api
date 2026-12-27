@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { localNow } from './clock.ts';
+import { runtime, type RuntimeInfo } from './core/runtime.ts';
+import { redact } from './core/diagnostics.ts';
 import type { Task } from './scheduler.ts';
 import type { BookingChoice } from './select.ts';
 import type { RequestObservation } from './requestObservation.ts';
@@ -10,7 +12,8 @@ type Data =
   | (RequestObservation & { sameAs?: number; sampleOffset?: number })
   | { kind: 'plan'; date: string; releaseAt: number; mode: string; windows: string[][]; courts: string[]; choices?: BookingChoice[];
       maxPrice: number; maxCardPayment?: number; cardPay: boolean; allowFullPrice: boolean;
-      confirm: boolean; fast: boolean; zoneFirst: boolean; courtsNeeded: number; allowSingleFallback?: boolean; restored: boolean }
+      confirm: boolean; fast: boolean; zoneFirst: boolean; courtsNeeded: number; allowSingleFallback?: boolean; restored: boolean;
+      runtime?: RuntimeInfo }
   | { kind: 'clock'; offset: number; rtt: number; samples: number }
   | { kind: 'aim'; sendAt: number; marginMs: number }
   | { kind: 'candidates'; options: { court: string; window: string[]; original: number; quote?: number }[] }
@@ -35,20 +38,22 @@ export class Replay {
   private initialized = false;
   private offsetMs?: number;
   private failed = false;
+  private onFailure?: (text: string) => void;
 
   get ready(): boolean {
     return this.initialized && !this.failed;
   }
 
-  constructor(directory: string, task: Task, restored: boolean) {
+  constructor(directory: string, task: Task, restored: boolean, onFailure?: (text: string) => void) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(task.date) || !/^[a-zA-Z0-9_-]{1,64}$/.test(task.id)) throw new Error('任务标识无效');
     this.base = path.join(directory, task.date + '-' + task.id);
+    this.onFailure = onFailure;
     this.updatePlan(task, restored);
   }
 
   updatePlan(task: Task, restored = false) {
     this.plan = {
-      kind: 'plan', date: task.date, releaseAt: task.releaseAt, mode: task.mode ?? 'release', restored,
+      kind: 'plan', date: task.date, releaseAt: task.releaseAt, mode: task.mode ?? 'release', restored, runtime,
       windows: task.plan.windows.filter(w => w.length === 2 && w.every(hour)), courts: task.plan.courts.filter(courtName),
       choices: task.plan.choices?.filter(c => c.window.length === 2 && c.window.every(hour) &&
         c.courts.length > 0 && c.courts.length <= 2 && c.courts.every(courtName))
@@ -77,6 +82,11 @@ export class Replay {
   }
 
   private encode(event: ReplayEvent) {
+    if (event.kind === 'stage') event.code = redact(event.code);
+    if (event.kind === 'end') {
+      event.outcome = redact(event.outcome);
+      if (event.payment) event.payment = redact(event.payment);
+    }
     if (event.kind === 'choice' || event.kind === 'end') {
       if (event.court && !event.court.split('/').every(courtName)) event.court = '未知';
       if (event.window && !event.window.every(hour)) event.window = [];
@@ -106,6 +116,7 @@ export class Replay {
   }
 
   private async flush() {
+    let reporting = false;
     try {
       const file = this.base + '.jsonl';
       let separator = '';
@@ -120,25 +131,31 @@ export class Replay {
         }
       }
       while (this.queue.length) {
+        reporting = false;
         const batch = this.queue.splice(0);
         const lines = batch.map(e => this.encode(e)).join('\n') + '\n';
         await fs.appendFile(file, separator + lines, { mode: 0o600 });
         separator = '';
         this.initialized = true;
         if (!this.ended && !batch.some(e => e.kind === 'plan')) continue;
+        reporting = true;
         const events: ReplayEvent[] = [];
         for (const line of (await fs.readFile(file, 'utf8')).split('\n')) {
           if (!line) continue;
           try { events.push(JSON.parse(line)); } catch { /* 进程中断后的残行不影响其他记录 */ }
         }
         const tmp = this.base + '.md.tmp';
-        await fs.writeFile(tmp, reviewSummary(events), { mode: 0o600 });
+        await fs.writeFile(tmp, reviewSummary(events, true), { mode: 0o600 });
         await fs.rename(tmp, this.base + '.md');
       }
     } catch {
       this.failed = true;
       this.queue.length = 0;
-      console.error('复盘写入失败，请检查 data/replays 目录及磁盘空间');
+      const message = reporting
+        ? '复盘报告不可用，本批原始记录已写入，后续记录可能不完整'
+        : '复盘不可用，事件写入失败，请检查复盘目录及磁盘空间';
+      console.error(message);
+      this.onFailure?.(message);
     } finally {
       this.flushing = false;
     }

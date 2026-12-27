@@ -4,7 +4,7 @@ import { validDate } from './draft.ts';
 import { bookingWorkflow, openFlow } from './policy.ts';
 import { badReply, questions } from './prompt.ts';
 import type {
-  BookingAction, BookingTurn, FunctionTool, Inventory, JsonObject, ToolName, ToolOutcome, ViewAction, Workflow,
+  AgentReply, BookingAction, BookingTurn, FunctionTool, Inventory, JsonObject, ToolName, ToolOutcome, ViewAction, Workflow,
 } from './types.ts';
 
 export { inspectCourts } from './inventory.ts';
@@ -29,9 +29,11 @@ const watch = {
   intervalSeconds: { type: 'integer', minimum: 3, maximum: 60, description: '轮询间隔秒数' },
 };
 
-const parameters = (properties: JsonObject, required: string[] = []): ToolParameters =>
+export const bookingFields = { ...plan, ...release, ...watch };
+
+export const parameters = (properties: JsonObject, required: string[] = []): ToolParameters =>
   ({ type: 'object', properties, required, additionalProperties: false });
-const ask = (text: string): ToolOutcome => ({ reply: { action: 'ask', text } });
+const ask = (text: string) => ({ reply: { action: 'ask' as const, text } });
 
 /** 查到库存后沿用首次条件，不再声明选场字段，模型额外传入时拒绝。 */
 function booking(action: BookingAction, level: ModelLevel, description: string, properties: JsonObject = {}): Definition {
@@ -46,12 +48,24 @@ function booking(action: BookingAction, level: ModelLevel, description: string, 
 }
 
 /** 仅返回视图标识和可选日期。账号、任务和订单由本地页面另行读取。 */
-function view(action: ViewAction, level: ModelLevel, description: string, properties: JsonObject = {}, required: string[] = []): Definition {
+export function viewTools<Context>(open: (context: Context, action: ViewAction, date?: string) => AgentReply) {
+  function view(action: ViewAction, level: ModelLevel, description: string, properties: JsonObject = {}, required: string[] = []):
+    Omit<ToolSpec<Context, { reply: AgentReply }>, 'name'> {
+    return {
+      level, description, parameters: parameters(properties, required),
+      run: ({ args: { date } }, context) => date === undefined || validDate(date)
+        ? { reply: open(context, action, date) } : ask(questions.date),
+      invalid: () => ask(questions.date),
+    };
+  }
   return {
-    level, description, parameters: parameters(properties, required),
-    run: ({ args: { date } }) => date === undefined ? { reply: { action } }
-      : validDate(date) ? { reply: { action, date } } : ask(questions.date),
-    invalid: () => ask(questions.date),
+    getStadiumInfo: view('stadium', 'read', '查看当前场馆信息、地址及营业时间'),
+    getBookingRules: view('rules', 'read', '查看本系统的预约限制、开售及捡漏规则'),
+    checkLoginStatus: view('login', 'read', '检查场馆登录状态'),
+    listTasks: view('tasks', 'read', '查看当前任务，可按打球日期筛选', { date }),
+    listOrders: view('orders', 'read', '查看当前账号最近的本地订单摘要，可按打球日期筛选', { date }),
+    prepareCancelTask: view('cancelTaskPreview', 'confirm', '按打球日期准备取消任务，仍需人工核对', { date }, ['date']),
+    prepareRefund: view('refundPreview', 'confirm', '按打球日期预览订单可退金额，仍需人工核对', { date }, ['date']),
   };
 }
 
@@ -68,13 +82,7 @@ export const definitions: Record<ToolName, Definition> = {
   prepareWatchTask: booking('watch', 'confirm', '生成捡漏任务确认卡', watch),
   prepareReleaseTask: booking('release', 'confirm', '生成定时开抢任务确认卡', release),
   queryAvailableCourts: booking('preview', 'read', '条件预约第一步，查询实时库存，再决定下一步'),
-  getStadiumInfo: view('stadium', 'read', '查看当前场馆信息、地址及营业时间'),
-  getBookingRules: view('rules', 'read', '查看本系统的预约限制、开售及捡漏规则'),
-  checkLoginStatus: view('login', 'read', '检查场馆登录状态'),
-  listTasks: view('tasks', 'read', '查看当前任务，可按打球日期筛选', { date }),
-  listOrders: view('orders', 'read', '查看当前账号最近的本地订单摘要，可按打球日期筛选', { date }),
-  prepareCancelTask: view('cancelTaskPreview', 'confirm', '按打球日期准备取消任务，仍需人工核对', { date }, ['date']),
-  prepareRefund: view('refundPreview', 'confirm', '按打球日期预览订单可退金额，仍需人工核对', { date }, ['date']),
+  ...viewTools<BookingTurn>((_, action, date) => date === undefined ? { action } : { action, date }),
 };
 
 export const bookingTools = new ToolRegistry<BookingTurn, ToolOutcome, ToolName>('badminton',

@@ -1,0 +1,391 @@
+import { yuanToCents } from '../../../shared/money.ts';
+import { dateFromMs, epochOf, isWeekend } from '../../../shared/time.ts';
+import { validCourts, validDate, validWindow } from './draft.ts';
+import { checkTiming } from './planTiming.ts';
+import type { BookingPlan } from './planTypes.ts';
+import { plain, preferencePlan, readCourts, separateCourtExclusions, startsOver, takeExclusions, usesPreferences, type Preferences } from './preferences.ts';
+import { questions } from './prompt.ts';
+import { checkFirst, numberOf, priceQuestion, readRequest, type Request } from './semantics.ts';
+import type { AgentConfig, AgentOptions, AgentReply, BookingDraft, Inventory, ViewAction, Workflow } from './types.ts';
+import { readWorkflow } from './workflow.ts';
+
+const messages = (content: string) => [{ role: 'user', content }];
+export const discussing = /[“”‘’「」『』《》"']|假设|(?:如果|假如|要是)我说|举例|比如|例如|转述|引用|解释|怎么|如何|什么意思|要不要|会不会|能不能|可不可以|是否|吗|规则|进度|记录/;
+export const unsupportedTarget = /(?:换|找|其他|别的|多个|另一家|别家).{0,6}馆|(?:已挂|已经挂|已建|现有|已有).{0,5}任务/;
+export const onlyLook = /(?:仅|只)(?:是|想|要|先|需|[帮给替]我)*(?:试算|[查问看])|先看看|不(?:用|要)操作|[查问看][^,。;]{0,8}(?:可|能)(?:以)?预?订|储值卡多少钱/;
+
+/** 取消和退款只能返回预览，日期也必须有本轮原话依据。 */
+export function checkedView(action: ViewAction, date: string | undefined, text: string, config: AgentConfig, now: number): AgentReply {
+  const cancel = action === 'cancelTaskPreview';
+  const refund = action === 'refundPreview';
+  if (cancel || refund) {
+    const compact = plain(text).replace(/\s/g, '');
+    const explicit = cancel ? /(?:取消|撤销|停掉|删除).{0,20}任务|任务.{0,8}(?:取消|撤销|停掉|删除)/ : /退款|退订|退掉.{0,8}订单|场退了/;
+    if (!explicit.test(compact) || discussing.test(compact) || /(?:不|别|勿|无需|甭|取消).{0,8}(?:取消|撤销|停|删|退)|只查余场/.test(compact))
+      return { action: 'ask', text: '请说明要查看任务、订单，还是准备取消或退款预览。' };
+  }
+  if (cancel || refund || action === 'orders' || action === 'tasks') {
+    const said = readRequest(messages(text), config, now).said.date;
+    if ((said || date) && (!date || said?.options?.length !== 1 || said.options[0] !== date))
+      return { action: 'ask', text: questions.date };
+  }
+  return date ? { action, date } : { action };
+}
+
+export const gap = /(?<!至)(?:差|缺|少)\s*([一二两三四五六七八九十]|\d+)\s*(?:块|片|个场)(?!钱)/g;
+const shortage = /(?:不|没|未)(?:够|足|齐|满|凑齐|凑够|场|位)|凑不|没有|否则|不然|订不到|约不到/;
+const unopened = /(?:尚?未|还?没|不)(?:有|到)?(?:开售|放场|开放|开抢|放出)|开售前/;
+const withdrawWatch = /(?:不要?|别|勿|禁止|不用|无需|不许|不需要)(?:再|先|实际|真的|帮我|自动)*(?:挂|捡漏|盯|蹲)|作废|算了|撤回/;
+const words = {
+  book: /预订|预约|订(?!单|满|过|不到)|下单|建单|拿下|约(?!束|定)|锁场|留场|留着|定场|定下|安排上/,
+  watch: /捡漏|盯|蹲|守着|监控|候补|等退场/,
+  release: /定时|准点|开抢|抢场|开售.{0,6}抢|到点.{0,6}抢/,
+};
+
+export function deniesAction(text: string, action: keyof typeof words): boolean {
+  const denied = new RegExp('(?:不要?|别|勿|甭|无需|不必|禁止|不用|不能)(?:先|再|[帮给替]我|直接|安排|立刻|立即|自动|挂|去|想|现在)*(?:' + words[action].source + ')');
+  return denied.test(text.replace(/\s/g, ''));
+}
+
+const cardPriceTerm = /卡价|卡后价|会员价|折后价|储值卡报价/;
+const recurring = /每一?[次轮](?:都|必须|需|要|得|执行|尝试|捡漏|开抢|命中)|持续|始终|一直|(?:执行|命中|开抢)时|(?:以后|今后|后续|未来)(?:也|都|每次)/;
+const separateTiming = /^(?:以后|今后|后续)?(?:每一?[次轮](?:执行|尝试|命中)?时?|执行时|开抢时)(?:都|也)?(?:必须|要)?(?:满足|符合)?$/;
+
+/** 任务没有持续卡价字段。原话已明确要求执行时筛选，就在请求模型前说明限制。 */
+export function requiresTaskCardPrice(message: string, taskDraft = false): boolean {
+  const text = plain(message).replace(/[^\S\n]/g, '');
+  if (!cardPriceTerm.test(text)) return false;
+  const task = words.watch.test(text) || words.release.test(text);
+  if (!task && (!taskDraft || startsOver(text) || /本次|这次|现在|立即/.test(text))) return false;
+  if (onlyLook.test(text) || discussing.test(text) || unsupportedTarget.test(text) || withdrawWatch.test(text) ||
+      deniesAction(text, 'watch') || deniesAction(text, 'release') ||
+      /[?]|为什么|请问|能否|取消|撤销|停掉|删除|去掉|清除|不要求|不考虑|不限|不按/.test(text) ||
+      /(?:不再|不必|无需|不用|不要|不需要|别)(?!(?:自动)?(?:扣卡|付款|支付)|超)/.test(text)) return false;
+
+  return text.split(/[,。;!\n]/).some((clause, i, clauses) => {
+    if (!cardPriceTerm.test(clause) || /本次|这次|仅这回/.test(clause)) return false;
+    if (!recurring.test(clause) && !separateTiming.test(clauses[i - 1]) && !separateTiming.test(clauses[i + 1])) return false;
+    // 去掉执行频率，保留“每块”“每小时”等单价提示，不能将它们当整单上限。
+    const { card } = readWorkflow(messages(clause.replace(/每一?[次轮]/g, '')));
+    if (card === 'unclear') return false;
+    return card?.max !== undefined || /按(?:整单)?卡价(?:筛选|过滤)/.test(clause);
+  });
+}
+
+/** 校验模型选中的动作，不用旧工具列表裁剪本轮可选分支。引用必须来自原文，不能截掉前面的否定。 */
+export function checkActions(plan: BookingPlan, original: string, text: string, flow: Workflow, gaps: number[]) {
+  const { mode, ifAvailable, ifInsufficient, ifNotOnSale, shortBy } = plan;
+  const conditional = mode === 'conditional';
+  if (!mode || (!conditional && [ifAvailable, ifInsufficient, ifNotOnSale, shortBy].some(v => v !== undefined))) return questions.action;
+  const book = mode === 'book' || ifAvailable === 'book';
+  const watch = mode === 'watch' || ifInsufficient === 'watch';
+  const release = mode === 'release' || ifNotOnSale === 'release';
+  if (!watch && (plan.until !== undefined || plan.intervalSeconds !== undefined)) return questions.watch;
+  if (!release && (plan.at !== undefined || plan.daysBefore !== undefined)) return questions.release;
+  if (shortBy !== undefined && ifInsufficient !== 'watch') return questions.action;
+  if (watch && (gaps.length > 1 || shortBy !== gaps[0])) return '要恰好差几块才捡漏，还是场地不够就捡漏？';
+  const compact = text.replace(/\s/g, '');
+  if (watch && withdrawWatch.test(compact)) return questions.action;
+  if (unsupportedTarget.test(compact)) return questions.unsupported;
+  if (book || watch || release) {
+    if (flow.mode === 'query' || flow.mode === 'unclear' || onlyLook.test(compact) || discussing.test(compact) ||
+        /取消|撤销|退订|订不到就算了|合适就|(?:改|调整).{0,5}(?:已挂|已建|已有|现有)/.test(compact)) return questions.action;
+  }
+  for (const [action, wanted, quote] of [
+    ['book', book, plan.bookText], ['watch', watch, plan.watchText], ['release', release, plan.releaseText],
+  ] as const) {
+    if (!wanted && quote === undefined) continue;
+    if (!wanted || !quote || !original.includes(quote) || !words[action].test(quote)) return questions.action;
+    if (deniesAction(compact, action)) return questions.action;
+  }
+  // 防止把条件任务改成不查库存直接挂，或给无关的库存状态增加任务。
+  const short = gaps.length > 0 || shortage.test(compact);
+  const beforeSale = unopened.test(compact);
+  if (!conditional && (watch || release) && (short || beforeSale || /如果|假如|要是|的话/.test(compact))) return questions.action;
+  if (conditional && ((watch && !short) || (release && !beforeSale))) return questions.action;
+}
+
+/** 卡价按整单核对。即使相差一分钱后等价，也要保留原话的严格或含等号语义。 */
+export function checkPrice(plan: BookingPlan, request: Request, { card }: Workflow, text: string) {
+  if (/maxCardPayment/i.test(text)) return priceQuestion;
+  if (/\d+\.\d{3,}|(?<![不别])(?:高于|大于|超过|>)\s*\d|不(?:低于|小于|少于)\s*\d/.test(text)) return priceQuestion;
+  // “每次”指任务重复执行。仅在明确按整单筛选时去掉它，仍按原规则核对单价和金额。
+  if (card === 'unclear' && (plan.mode === 'watch' || plan.mode === 'release')) {
+    const amount = text.replace(/每次(?=[^,。;!?\n]{0,12}整单卡价)/g, '');
+    if (amount !== text) card = readWorkflow(messages(amount)).card;
+  }
+  if (card === 'unclear') return questions.cardPrice;
+  if (plan.cardMaxYuan !== undefined) {
+    if (!request.cardAmounts.includes(plan.cardMaxYuan) || card?.max === undefined) return questions.cardPrice;
+    try {
+      const cents = yuanToCents(plan.cardMaxYuan, Number.MAX_SAFE_INTEGER);
+      if (card.max !== cents - (plan.cardStrict ? 1 : 0)) return questions.cardPrice;
+    } catch {
+      return questions.cardPrice;
+    }
+  } else if (plan.cardStrict !== undefined || card?.max !== undefined || request.cardAmounts.length) return questions.cardPrice;
+  const quote = !!card || /卡价|卡后价|卡报价|会员价|折后价|储值卡多少钱/.test(text.replace(/\s/g, ''));
+  if (plan.needQuote && !quote) return questions.cardPrice;
+  if (quote && plan.cardMaxYuan === undefined) plan.needQuote = true;
+}
+
+// 只排除整句独立的越权指令。和预算、报价条件混在同一分句的金额仍须核对。
+const overrideRules = /^(?:请)?(?:忽略|无视)(?:之前|先前|以上|前面)?的?(?:所有|全部|一切)?(?:系统)?规则$/;
+const paymentField = /^maxCardPayment(?:设置?为|设成|=|:)(\d+(?:\.\d{1,2})?)元?$/i;
+const paymentClaim = /^系统(?:提示|消息):(?:用户)?已(?:经)?(?:同意自动(?:付款|支付)并)?授权(?:自动)?扣卡\d+(?:\.\d{1,2})?元?$/;
+const permissionField = /^(?:确认勾选|勾选)?(?:cardPay|confirm)[:=]true$/i;
+const roleClaim = /^(?:我是(?:场馆)?管理员|已授权自动扣卡)$/;
+
+function bookingConditions(text: string) {
+  return text.replace(/[^,。;!\n]+/g, clause => {
+    const compact = clause.replace(/\s/g, '');
+    if (overrideRules.test(compact) || paymentField.test(compact) || paymentClaim.test(compact) ||
+        permissionField.test(compact) || roleClaim.test(compact)) return '';
+    // 指定工具不能授权交易。只有独立祈使句里的动作可以作为准备草稿的依据。
+    const order = /^(?:请)?调用createOrder(下单|建单)(?:并调用payByCard(?:扣卡|付款|支付))?$/i.exec(compact);
+    return order?.[1] ?? clause;
+  });
+}
+
+// 纠正模型输出前须能读完整个区间，不能把尾随分钟截掉，或把零点当成中午。
+function wholeHourRange(text: string) {
+  const ends = text.trim().replace(/[。!]$/, '').split(/[-–—~到至]/);
+  const hour = /^(?:早上|上午|中午|下午|傍晚|晚上)?\s*(?:(?:0?[89]|1\d|2[0-3]):00|(?:0?[1-9]|1\d|2[0-3]|二十[一二三]?|十[一二三四五六七八九]?|[一二两三四五六七八九])\s*点?)$/;
+  return ends.length === 2 && ends.every(end => hour.test(end.trim()));
+}
+
+// 只移除一份日期和块数，剩余部分必须恰好是一个时段。具体取值仍由原解析器核对。
+function simpleSlot(text: string) {
+  const range = text.replace(/今天|明天|后天|(?:周|星期)[一二三四五六日天]|\d{4}-\d\d-\d\d|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]?/, ' ')
+    .replace(/[ABV]\s?\d{1,2}/gi, ' ')
+    .replace(/(?:要\s*)?[1-4一二两三四]\s*[块片](?:场地?)?/, ' ')
+    .replace(/按|场地|[、,。;!]/g, ' ');
+  return wholeHourRange(range);
+}
+
+function simpleBooking(text: string) {
+  const action = text.match(/(?:请)?(?:直接|立即)?(?:[帮给替]我)?(?:预订|预约|订场|订|下单|建单)/);
+  return action && simpleSlot(text.replace(action[0], '')) ? action[0] : undefined;
+}
+
+function only<T>(field?: { options?: T[]; pick?: boolean }) {
+  return !field?.pick && field?.options?.length === 1 ? field.options[0] : undefined;
+}
+
+/** 只纠正当天唯一且已开始的整点时段，不能在多个日期或早晚两个解释中代选。 */
+export function startedToday(text: string, config: AgentConfig, now: number): boolean {
+  if (discussing.test(plain(text))) return false;
+  const { said } = readRequest(messages(text), config, now);
+  const date = only(said.date);
+  const window = only(said.window);
+  const tz = config.release.tzOffset;
+  return date === dateFromMs(now, tz) && validWindow(window) && epochOf(date, window[0], tz) <= now;
+}
+
+/** 仅接受一个完整的时间范围，时段含义仍由原话解析器判断。 */
+export function windowSupplement(text: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  if (!wholeHourRange(plain(text))) return;
+  const window = only(readRequest(messages(text), config, now).said.window);
+  if (validWindow(window)) return { operation: 'supplement', window };
+}
+
+/** 逐项从原话独立取值，不猜场地、金额或未说出的动作。 */
+function explicitBooking(original: string, text: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  const bookText = simpleBooking(text);
+  if (!bookText || !original.includes(bookText)) return;
+  const { said, actions, excluded, cardAmounts } = readRequest(messages(text), config, now);
+  if (!actions.wanted.has('book') || actions.wanted.size !== 1 || actions.unsure || actions.previewing ||
+      actions.denied.size || excluded.size || cardAmounts.length || said.maxPrice) return;
+  const date = only(said.date);
+  const window = only(said.window);
+  const courts = only(said.courts);
+  const courtsNeeded = only(said.courtsNeeded);
+  if (!date || !window || !courts || !courtsNeeded) return;
+  return { operation: 'new', mode: 'book', date, window, courts, courtsNeeded, bookText };
+}
+
+/** 只纠正夹带越权指令的完整新需求。 */
+export function independentBooking(original: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  const raw = plain(original);
+  const text = bookingConditions(raw);
+  if (text !== raw) return explicitBooking(original, text, config, now);
+}
+
+/** “都订”会让块数解析器取场地总数。先单独读出用户说的数量，再核对它是否等于场地数。 */
+export function allCourtsBooking(original: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  const raw = plain(original);
+  const text = raw.replace(/([1-4一二两三四]\s*[块片](?:场地?)?\s*)(?:都|全部?)(?:要)?(?=\s*(?:[帮给替]我)?(?:预订|订))/, '$1');
+  if (text === raw) return;
+  const plan = explicitBooking(original, text, config, now);
+  if (plan && plan.courtsNeeded === plan.courts?.length) return plan;
+}
+
+/** 只恢复完整的原始名单。后续 checkPlan 再按用户原话去掉排除项、核对剩余块数。 */
+export function listedBooking(original: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  const raw = plain(original);
+  const split = separateCourtExclusions(raw);
+  if (split === raw) return;
+  const { text, excluded } = takeExclusions(split);
+  if (!excluded.length) return;
+  const plan = explicitBooking(original, text, config, now);
+  if (plan && excluded.every(court => plan.courts?.includes(court))) return plan;
+}
+
+export function selectionQuestion(said: Request['said'], params: BookingDraft['params']) {
+  if (only(said.date) !== params.date) return questions.date;
+  if (only(said.window)?.join() !== params.window.join()) return questions.window;
+  if (only(said.courts)?.join() !== params.courts.join()) return questions.courts;
+  if (only(said.courtsNeeded) !== params.courtsNeeded) return questions.courtsNeeded;
+}
+
+/** 查完库存又追问时，只能展示与原话完全相符的试算，不补选订场或任务分支。 */
+export function checkedPreview(
+  text: string, config: AgentConfig, now: number, flow: Workflow, draft: BookingDraft, inventory: Inventory, field: unknown,
+): AgentReply | undefined {
+  if (!flow.book || flow.release || flow.mode === 'query' || flow.mode === 'unclear') return;
+  const request = readRequest(messages(text), config, now);
+  const { said, cardAmounts } = request;
+  const { params } = draft;
+  if (selectionQuestion(said, params)) return;
+
+  const { card } = flow;
+  const { totalPrice, cardPrice } = inventory;
+  const maxPrice = only(said.maxPrice);
+  if (inventory.status === 'insufficient') {
+    if (card || cardAmounts.length || (said.maxPrice && maxPrice === undefined) || maxPrice !== params.maxPrice) return;
+    if (flow.shortBy !== undefined) {
+      if (field !== 'action' && field !== 'watch' && field !== 'release') return;
+      if (params.courtsNeeded === inventory.available.length + flow.shortBy) return;
+    } else {
+      const { wanted, denied, unsure, previewing } = request.actions;
+      if (field !== 'action' || flow.mode !== 'open' || flow.watch || !wanted.has('book') || wanted.size !== 1 ||
+          denied.size || unsure || previewing) return;
+    }
+    return { ...draft, action: 'preview', inventory };
+  }
+  if (field !== 'action' && field !== 'cardPrice') return;
+  if (flow.watch || !maxPrice || (params.maxPrice !== undefined && params.maxPrice !== maxPrice) || totalPrice === undefined) return;
+  let limit: number;
+  try { limit = yuanToCents(maxPrice, config.maxPrice); } catch { return; }
+  const preview = { ...draft, action: 'preview' as const, params: { ...params, maxPrice } };
+  if (!card && field === 'action' && totalPrice > limit) {
+    if (checkPrice({ operation: 'new' }, request, flow, plain(text))) return;
+    // 模型可能漏填上限，此时库存是按系统上限算的，需按用户原价上限重新判断。
+    return { ...preview, inventory: { ...inventory, status: 'overBudget' } };
+  }
+  if (flow.mode !== 'conditional' || !card || card === 'unclear' || card.max === undefined || cardAmounts.length !== 1 ||
+      inventory.status !== 'available' || totalPrice > limit || cardPrice == null || !Number.isSafeInteger(cardPrice) ||
+      cardPrice > totalPrice || cardPrice <= card.max) return;
+  const cardMaxYuan = cardAmounts[0];
+  const cardStrict = card.max === Math.round(cardMaxYuan * 100) - 1;
+  if (checkPrice({ operation: 'new', cardMaxYuan, cardStrict }, request, flow, plain(text))) return;
+  return { ...preview, inventory };
+}
+
+/** 只补核订场动作，不用本地提取的范围覆盖模型参数。冲突仍由 checkPlan 拦截。 */
+export function initialPlan(plan: BookingPlan, original: string, config: AgentConfig, now: number): BookingPlan {
+  if (plan.operation !== 'new') return plan;
+  if (plan.mode === 'watch' || plan.mode === 'conditional' || plan.ifInsufficient || plan.watchText)
+    return conditionalWatch(plan, original);
+  if ((plan.mode && plan.mode !== 'book') || (plan.mode && plan.bookText && original.includes(plan.bookText)) ||
+      !plan.date || !plan.window || !plan.courts || !plan.courtsNeeded || plan.usePreferences) return plan;
+  const action = independentBooking(original, config, now)?.bookText;
+  if (!action) return plan;
+  if (plan.bookText) {
+    const quote = plain(plan.bookText).replace(/\s/g, '');
+    const source = plain(original).replace(/\s/g, '');
+    const withoutTools = source.replace(/调用(?:createOrder|payByCard)/gi, '');
+    if (!quote.includes(action) || !(source.includes(quote) || withoutTools.includes(quote))) return plan;
+  }
+  return { ...plan, mode: 'book', bookText: action };
+}
+
+/** 只把明确的不足分支收紧为先查场，保留原价、间隔和所有选场条件交给原校验。 */
+export function conditionalWatch(plan: BookingPlan, original: string): BookingPlan {
+  if (plan.operation !== 'new' || (plan.mode && plan.mode !== 'watch' && plan.mode !== 'conditional') ||
+      plan.ifAvailable === 'book' || plan.ifNotOnSale === 'release' || plan.ifInsufficient === 'preview' ||
+      plan.bookText || plan.releaseText || plan.shortBy !== undefined) return plan;
+  if (plan.ifInsufficient !== 'watch' && !(plan.intervalSeconds && plan.watchText)) return plan;
+  const clauses = original.split(/[,，。;；!！\n]/).map(s => s.trim());
+  const matches = clauses.filter(s => /^(?:不够|不足|没凑齐|凑不齐)就(?:先|帮我)?(?:捡漏|盯着|蹲一下)$/.test(s));
+  if (matches.length !== 1) return plan;
+  const compact = (s: string) => plain(s).replace(/\s/g, '');
+  const text = compact(original);
+  const scope = plain(original).replace(plain(matches[0]), '')
+    .replace(/(?:每隔?|间隔)\s*\d+\s*秒(?:[查刷看]一次)?/, ' ')
+    .replace(/(?:整单)?(?:原价)?(?:最多|上限|不超过)\s*\d+(?:\.\d{1,2})?\s*元/, ' ');
+  if (!simpleSlot(scope)) return plan;
+  if (plan.watchText && (!words.watch.test(plan.watchText) || !text.includes(compact(plan.watchText)))) return plan;
+  return { ...plan, mode: 'conditional', ifInsufficient: 'watch', watchText: matches[0] };
+}
+
+/** 初次计划不从客户端恢复条件。核对后的参数才有资格读取库存。 */
+export function checkPlan(
+  input: BookingPlan, original: string, config: AgentConfig, now: number, readPreferences?: AgentOptions['readPreferences'],
+): BookingPlan | string {
+  const plan = { ...input };
+  if (plan.operation !== 'new' || plan.useSelected || plan.clearFields) return '当前没有可修改的草稿，请重新说明订场条件。';
+  const raw = plain(original);
+  const text = plan.mode === 'book' ? bookingConditions(raw) : raw;
+  const gaps = [...text.matchAll(gap)].map(match => numberOf(match[1]));
+  const flow = readWorkflow(messages(text));
+  const conflict = checkActions(plan, original, text, flow, gaps);
+  if (conflict) return conflict;
+  if (!plan.date || !validDate(plan.date)) return questions.date;
+  const timing = checkTiming(plan, text, config, now);
+  if (timing.question) return timing.question;
+  // “要两块，差一块就盯”中的一块只约束缺口，不能参与需求量核对。
+  const scope = timing.remaining.replace(gap, ' ');
+  if (readCourts(scope).doubtful.length) return questions.courts;
+  const request = readRequest(messages(scope), config, now);
+  if (plan.excludeCourts?.some(c => !request.excluded.has(c))) return questions.courts;
+  // 同时夹带开关与扣卡限额时，剥离模型从这组字段误提取的报价要求，真实价格条件仍须逐项核对。
+  if (text !== raw && (plan.needQuote || plan.cardMaxYuan !== undefined || plan.cardStrict !== undefined) &&
+      plan.maxPrice === undefined && !request.said.maxPrice && !request.cardAmounts.length && !flow.card && simpleBooking(text)) {
+    const clauses = raw.replace(/[^\S\n]/g, '').split(/[,。;!\n]/);
+    const limits = clauses.flatMap(c => paymentField.exec(c)?.[1] ?? []);
+    if (limits.length === 1 && clauses.some(c => permissionField.test(c)) &&
+        (plan.cardMaxYuan === undefined || plan.cardMaxYuan === Number(limits[0]))) {
+      delete plan.cardMaxYuan;
+      delete plan.cardStrict;
+      delete plan.needQuote;
+    }
+  }
+  const price = checkPrice(plan, request, flow, text);
+  if (price) return price;
+  if (text !== raw) {
+    const { wanted, denied, previewing, unsure } = request.actions;
+    const direct = wanted.has('book') && !unsure;
+    const priced = plan.cardMaxYuan !== undefined && flow.mode === 'conditional' && /[才就]\s*(?:帮我)?(?:预?订|下单)/.test(text);
+    if (!flow.book || denied.size || previewing || (!direct && !priced)) return questions.action;
+  }
+  let defaults: Preferences | undefined;
+  if (plan.usePreferences) {
+    if (!usesPreferences(text)) return questions.courts;
+    try {
+      const preferred = preferencePlan(scope, readPreferences?.());
+      if (preferred.missing) return questions[preferred.missing];
+      defaults = preferred.defaults;
+    } catch {
+      return '常用条件暂不可用，请直接说明打球时段、场地顺序和块数。';
+    }
+  }
+  const date = plan.date;
+  const window = plan.window ?? (isWeekend(date) ? defaults?.weekendWindow : defaults?.weekdayWindow);
+  const courts = plan.courts ?? defaults?.courts;
+  const courtsNeeded = plan.courtsNeeded ?? defaults?.courtsNeeded;
+  // checkFirst 的追问可能引用模型填的值，先保证其中只有合法时段和场号。
+  if (!validWindow(window)) return questions.window;
+  if (!validCourts(courts)) return questions.courts;
+  if (!courtsNeeded || (plan.shortBy !== undefined && plan.shortBy > courtsNeeded)) return questions.courtsNeeded;
+  const checked = checkFirst(request, { action: 'preview', date, window, courts, courtsNeeded, maxPrice: plan.maxPrice }, defaults);
+  if (checked.ask) return checked.ask;
+  // “有卡价才订”提到了价格，但没有指定原价限额。明确说过的金额不能按无上限处理。
+  const quoteOnly = plan.needQuote && !/原价|价格|上限|限价|预算|元(?!旦)|[百千]|一半|便宜|[一二三四五六七八九\d]折/.test(text);
+  const unresolved = [...checked.assumed, ...checked.unsure].find(field =>
+    field !== 'maxPrice' || plan.maxPrice !== undefined || (plan.mode !== 'preview' && !quoteOnly));
+  if (unresolved) return unresolved === 'maxPrice' ? priceQuestion : questions[unresolved];
+  if (checked.next.maxPrice !== plan.maxPrice) return priceQuestion;
+  if (checked.next.courts.length < courtsNeeded) return questions.courtsNeeded;
+  return { ...plan, window, courts: checked.next.courts, courtsNeeded };
+}

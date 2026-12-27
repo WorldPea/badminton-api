@@ -171,6 +171,10 @@ node src/cli.ts token --from-har ~/Downloads/xxx.har
 
 ### 3. 命令行与网页控制台
 
+**同一份数据只允许一个建单执行者。** 启用订场的网页服务运行期间，请在网页提交。独立的 `book --confirm` 会拒绝执行，查场和试算照常可用。升级时先停旧版，避免旧版绕过新保护。
+
+异常退出后先运行 `node src/reviewExecution.ts` 离线核对。不要直接删除执行标记。复核方法见[异常退出后的核对](docs/scheduler.md#异常退出后的核对)。
+
 ```bash
 node src/cli.ts doctor                             # 体检：配置、登录态、场馆与 7 天余场
 node src/cli.ts matrix --date 2026-12-10           # 打印场次矩阵
@@ -281,13 +285,16 @@ launchctl bootout gui/$(id -u)/com.badminton-api.token-watch
 | `npm run trace-view` | 启动本机脱敏执行追踪查看器（`127.0.0.1:8791`） |
 | `npm run eval` / `npm run eval:live` | 运行离线 Agent 评测 / 真实模型评测（默认只预览不联网） |
 
-> `book` 另支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、`--card-max`、`--print-payload`（打码打印下单请求体与 `sign`，不发送）。
+> `book` 另支持 `--days-before`、`--at`、`--timeout`、`--interval`、`--max-price`、`--now`、`--card-max`、`--print-payload`（预览请求体时隐藏手机号与签名）。
+
+`serve`、`doctor` 和 `book` 会显示启动时的运行版本与 Node 版本。普通建单日志和通知仅显示订单尾号。`matrix --json` 保留本人订单的字段结构和已知状态，隐藏单号等明细。已付款订单的退款预览仍显示核对退款所需的子单号，请勿对外转发。
 
 ## 打包分发
 
 `bash scripts/pack.sh` 会在 `dist/` 生成跨平台（macOS / Windows）源码压缩包，内含运行文件、启动/导登录脚本（`packaging/`）、上手说明（`packaging/README.md` → `README.md`）与本手册（`MANUAL.md`，自动移除截图行）。
 
 - 默认包严格排除 `data/`、`*.local.json`、`notes.local/`、`handoff/`、`docs/` 与测试，并内置防泄露硬检查（拦截手机号、密钥、订单号、本机路径）。
+- 使用 `node scripts/verify-package.mjs <刚生成的默认包路径>` 核对文件清单、内容和版本。脚本在临时目录解压，用随机本机端口验证首页和静态资源。打包只收录 Git 已跟踪的运行文件。
 - `bash scripts/pack.sh --full` 额外包含 `data/`、`docs/` 与测试（`handoff/` 与 `*.local.json` 仍排除），并自动将包内副本中等待中的任务标为已取消，**仅限发给绝对信任的人**。
 
 ## 设计取舍与风险提示

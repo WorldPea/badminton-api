@@ -29,10 +29,12 @@ function usage(total = 15) {
 let nextCallId = 0;
 
 function toolResponse(name: string, args: unknown, content: string | null = null, total: number | null = 15) {
+  // 无 usage 时按正文长度计费，模拟 ID 跨过十位或百位不能改变复跑的估算值。
+  const id = 'call-' + String(++nextCallId).padStart(6, '0');
   const payload: any = {
     choices: [{ finish_reason: 'tool_calls', message: {
       role: 'assistant', content,
-      tool_calls: [{ id: 'call-' + (++nextCallId), type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+      tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
     } }],
   };
   if (total !== null) payload.usage = usage(total);

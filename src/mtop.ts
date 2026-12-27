@@ -226,7 +226,7 @@ export class MtopClient {
       } catch {
         if (this.observe && timing) observeRequest(this.observe, api, data, { ...timing, code: 'INVALID_JSON' });
         throw new MtopError(
-          `${api} 返回的不是 JSON（HTTP ${res.status}）：${text.slice(0, 200)}`,
+          `${api} 返回的不是 JSON（HTTP ${res.status}）`,
           api,
           [],
         );
@@ -235,7 +235,10 @@ export class MtopClient {
       if (this.observe && timing) observeRequest(this.observe, api, data, timing, json);
       const ret = Array.isArray(json.ret) ? (json.ret as string[]) : [];
       const joined = ret.join(',');
-      if (this.verbose) console.error(`[mtop] ${api} ${v} -> ${joined} (${this.lastLatencyMs}ms)`);
+      if (this.verbose) {
+        const code = joined.split('::', 1)[0];
+        console.error(`[mtop] ${api} ${v} -> ${/^[A-Z_]{1,96}$/.test(code) ? code : 'UNKNOWN'} (${this.lastLatencyMs}ms)`);
+      }
 
       if (joined.startsWith('SUCCESS')) {
         return { api, v, ret, data: json.data as T, raw: json };

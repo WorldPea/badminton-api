@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import type { Api, MatrixCourt } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
+import { Replay } from './replay.ts';
 import { Scheduler, type SchedulerDeps, type Task, type TaskInput } from './scheduler.ts';
 import { select } from './select.ts';
 
@@ -162,6 +163,32 @@ test('旧格式缺省字段和未知字段原样保留，历史记录重写与�
   assert.equal(JSON.stringify(new Scheduler(f.deps).list(), null, 2) + '\n', expected);
 });
 
+test('恢复旧任务时未知交易优先于缺省的授权字段，异常时限和即时任务不重放', async t => {
+  const f = fixture(t, T - 5000);
+  fs.writeFileSync(f.tasksPath, JSON.stringify([
+    legacy('payment', { status: 'running', paymentUnknown: true, confirm: undefined }),
+    legacy('unknown', { status: 'running', message: '建单结果未知', date: '2030-01-04' }),
+    legacy('cli', { immediate: true, date: '2030-01-05' }),
+    legacy('bad-time', { timeoutMs: undefined, date: '2030-01-06' }),
+  ]));
+  const s = new Scheduler(f.deps);
+  assert.ok(s.list().every(task => task.status === 'failed'));
+  assert.throws(() => s.create(request), /已有/);
+  await f.at(0);
+  assert.deepEqual(f.calls, []);
+});
+
+test('取消保存未确认时退出必须保留执行标记，重试已落盘才可释放', t => {
+  const f = fixture(t);
+  const s = new Scheduler(f.deps);
+  const task = s.create({ ...request, releaseAt: T + 10000 });
+  f.replace.mock.mockImplementationOnce(() => { throw new Error('替换失败'); });
+  assert.throws(() => s.cancel(task.id), /取消未确认/);
+  assert.equal(s.canRelease(), false);
+  s.cancel(task.id);
+  assert.equal(s.canRelease(), true);
+});
+
 test('普通任务预检、重试、预热、开抢时刻，预检连续失败只通知一次', async t => {
   const f = fixture(t, T - 310_000);
   let probes = 0;
@@ -264,6 +291,135 @@ test('首次替换文件失败，保留原文件并回滚内存，不启动新�
   assert.deepEqual(s.list().map(task => task.id), ['old']);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.notices, []);
+});
+
+for (const fault of ['写临时文件失败', '替换前失败', '替换成功后抛错', '第二次替换失败'] as const) {
+  test(`取消时${fault}，按正式文件确认，成功事件和复盘只发一次`, async t => {
+    const rename = fs.renameSync;
+    const f = fixture(t);
+    const finishes: string[] = [];
+    const record: Replay['add'] = (phase, event) => {
+      if (phase !== 'finish' || event.kind !== 'end') return;
+      assert.equal(f.saved()[0].status, 'cancelled');
+      finishes.push(event.outcome);
+    };
+    t.mock.method(Replay.prototype, 'add', record);
+    const s = new Scheduler({ ...f.deps, replayDir: path.dirname(f.tasksPath) });
+    const task = s.create({ ...request, releaseAt: T + 10000 });
+    const initial = f.saved();
+    const fail = () => { throw new Error('模拟磁盘异常'); };
+    if (fault === '写临时文件失败') t.mock.method(fs, 'writeFileSync', fail, { times: 1 });
+    if (fault === '替换前失败') f.replace.mock.mockImplementationOnce(fail);
+    if (fault === '替换成功后抛错') {
+      f.replace.mock.mockImplementationOnce((from, to) => {
+        rename(from, to);
+        fail();
+      });
+    }
+    if (fault === '第二次替换失败') f.replace.mock.mockImplementationOnce(fail, f.replace.mock.callCount() + 1);
+
+    if (fault === '写临时文件失败' || fault === '替换前失败') {
+      assert.throws(() => s.cancel(task.id), /取消未确认/);
+      assert.equal(task.status, 'failed');
+      assert.match(task.message!, /取消未确认/);
+      assert.deepEqual(task.logs, initial[0].logs);
+      assert.deepEqual(f.saved(), initial);
+      assert.deepEqual(finishes, []);
+      assert.ok(!f.events.some(e => e.includes('已手动取消')));
+      assert.throws(() => s.remove(task.id, true), /取消未确认/);
+      assert.throws(() => s.create(request), /已有|取消未确认/);
+      await f.at(12000);
+      assert.deepEqual(f.calls, []);
+    }
+    const confirmed = s.cancel(task.id);
+    assert.equal(confirmed.status, 'cancelled');
+    assert.equal(s.cancel(task.id), confirmed, '重复取消不改写已确认结果');
+    assert.equal(task.message, undefined);
+    assert.equal(f.saved()[0].status, 'cancelled');
+    assert.equal(f.saved()[0].logs.filter(l => l.text === '已手动取消').length, 1);
+    assert.equal(f.events.filter(e => e.includes('已手动取消')).length, 1);
+    assert.deepEqual(finishes, ['已取消']);
+    assert.equal(new Scheduler(f.deps).list()[0].status, 'cancelled');
+    await f.at(13000);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+test('取消回读失败不误报，库存迟到报错也不改写旧文件', async t => {
+  const f = fixture(t);
+  const query = Promise.withResolvers<never>();
+  f.methods.matrixPrice = () => query.promise;
+  const s = new Scheduler(f.deps);
+  const task = s.create(request);
+  await f.at(0);
+  const initial = f.saved();
+  const fail = () => { throw new Error('模拟读写失败'); };
+  f.replace.mock.mockImplementationOnce(fail);
+  t.mock.method(fs, 'readFileSync', fail, { times: 1 });
+  assert.throws(() => s.cancel(task.id), /取消未确认/);
+  query.reject(new Error('库存迟到报错'));
+  await f.at(1000);
+  assert.deepEqual(f.saved(), initial);
+  assert.deepEqual(f.calls, [['matrixPrice', 0]]);
+  assert.deepEqual(task.logs, initial[0].logs);
+  assert.match(task.message!, /取消未确认/);
+});
+
+test('取消未确认后登录探测才报错，不覆盖提示、不继续捡漏', async t => {
+  const f = fixture(t);
+  f.methods.matrixPrice = () => { throw new LoginExpiredError('test', ['SESSION_EXPIRED']); };
+  const probe = Promise.withResolvers<never>();
+  f.methods.stadiumDetail = () => probe.promise;
+  const s = new Scheduler(f.deps);
+  const task = s.create({ ...request, mode: 'watch', until: T + 31000 });
+  await f.at(0);
+  await f.at(30000);
+  assert.deepEqual(f.calls, [['matrixPrice', 0], ['stadiumDetail', 30000]]);
+  f.replace.mock.mockImplementationOnce(() => { throw new Error('替换失败'); });
+  assert.throws(() => s.cancel(task.id), /取消未确认/);
+  await f.at(31000);
+  probe.reject(new Error('迟到的探测失败'));
+  await f.at(32000);
+  assert.match(task.message!, /取消未确认/);
+  assert.deepEqual(f.notices, ['捡漏暂停']);
+  assert.equal(f.calls.length, 2);
+});
+
+for (const success of [true, false]) {
+  test(`取消后预检才${success ? '成功' : '失败'}，不再写入任务或发出预检通知`, async t => {
+    const f = fixture(t, T - 310000);
+    const probe = Promise.withResolvers<object>();
+    f.methods.stadiumDetail = () => probe.promise;
+    const s = new Scheduler(f.deps);
+    const task = s.create(request);
+    await f.at(-300000);
+    assert.deepEqual(f.calls, [['stadiumDetail', -300000]]);
+    if (success) s.cancel(task.id);
+    else {
+      f.replace.mock.mockImplementationOnce(() => { throw new Error('替换失败'); });
+      assert.throws(() => s.cancel(task.id), /取消未确认/);
+    }
+    const writes = f.writes.length;
+    const events = f.events.length;
+    if (success) probe.resolve({});
+    else probe.reject(new Error('预检失败'));
+    await f.at(-299999);
+    await f.at(0);
+    assert.deepEqual(f.notices, []);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.writes.length, writes);
+    assert.equal(f.events.length, events);
+  });
+}
+
+test('只留下建单未知文案的旧记录也须先核对，不能直接移除或重新建单', t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.tasksPath, JSON.stringify([legacy('old', { status: 'failed', message: '建单请求没拿到结果' })]));
+  const s = new Scheduler(f.deps);
+  assert.throws(() => s.remove('old'), /核对/);
+  assert.throws(() => s.create(request), /已有/);
+  s.remove('old', true);
+  assert.deepEqual(s.list(), []);
 });
 
 test('轮询请求未返回时取消，稍后库存命中也不会提交或重复通知', async t => {

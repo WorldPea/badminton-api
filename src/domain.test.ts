@@ -550,7 +550,7 @@ test('只剩一个有效窗口的区域优先任务仍剔除超限场地', async
 
 const notBookable = [{ name: 'B7', capacity: 8, rowList: [{ ...row('B7', '10:00', '11:00'), inventory: 0 }] }];
 
-test('grab：捡漏时目标场地已有本人订单就立即停，日志手机号打码', async () => {
+test('grab：捡漏时目标场地已有本人订单就立即停，日志不回显订单对象', async () => {
   const logs: string[] = [];
   const { api, calls } = fakeApi({
     matrixPrice: () => ({
@@ -562,8 +562,8 @@ test('grab：捡漏时目标场地已有本人订单就立即停，日志手机�
   const result = await grab(api, config, options({ stopIfOwnOrder: true, log: (t) => logs.push(t) }));
   assert.equal(result.kind, 'already-booked');
   assert.equal(calls.matrixPrice, 1);
-  assert.ok(logs.some((t) => t.includes('138****8000')));
-  assert.ok(!logs.some((t) => t.includes('13800138000')));
+  assert.match(logs.join(' '), /本人订单/);
+  assert.doesNotMatch(logs.join(' '), /13800138000|contactMobile|orderId|o1/);
 });
 
 test('grab：本人订单不在目标窗口内不触发停止', async () => {
@@ -785,7 +785,7 @@ test('拿到订单号后日志抛错不重下单', async (t) => {
   const { api, calls } = fakeApi({ ...passChecks, matrixPrice: () => ({ records }) });
   const result = await grab(api, config, options({
     confirm: true,
-    log: (text) => { if (text.includes('o-1') && calls.createOrder === 1) throw new Error('写日志失败'); },
+    log: (text) => { if (text.includes('建单成功') && calls.createOrder === 1) throw new Error('写日志失败'); },
   }));
   assert.equal(result.kind, 'ordered');
   assert.equal(calls.createOrder, 1);
@@ -1137,12 +1137,12 @@ test('储值卡：未开启 cardPay 时不调优惠计算', async () => {
   assert.equal(placed.cardPay, undefined);
 });
 
-test('orderNotice：带星期、场地号、储值卡付款和订单号', () => {
+test('orderNotice：带星期、场地号、储值卡付款和订单尾号', () => {
   const selection = { window: ['20:00', '22:00'], plans: [{ court: 'B7', cells: [] }], totalPrice: 25000 } as any;
-  const placed = { order: { orderId: 'o-1' }, payload: {}, cancelAt: 0, cardPay: { paid: true, payment: 22000, balance: 336024 } } as any;
+  const placed = { order: { orderId: 'demo-order-9001' }, payload: {}, cancelAt: 0, cardPay: { paid: true, payment: 22000, balance: 336024 } } as any;
   assert.deepEqual(orderNotice('2026-12-15', selection, placed, '07:15'), {
     title: '抢到并已付款',
-    text: '12-15 周二 20:00-22:00 · B7｜已用储值卡支付 ¥220，余额 ¥3360.24｜订单 o-1',
+    text: '12-15 周二 20:00-22:00 · B7｜已用储值卡支付 ¥220，余额 ¥3360.24｜订单 …9001',
   });
 });
 

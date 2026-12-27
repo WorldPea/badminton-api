@@ -35,6 +35,8 @@ export type AgentSession<Reply, Name extends string = string> = {
   instructions: string;
   tools: () => FunctionTool<Name>[];
   execute: (call: ToolCall<Name>, signal: AbortSignal) => Promise<{ reply: Reply } | { feedback: JsonObject }>;
+  /** 要求唯一候选，工具调用不能同时夹带正文或另一套调用。旧协议默认忽略附带正文。 */
+  strictToolReply?: boolean;
   /** 提供后，首轮允许模型不选工具而直接答复，校验过的正文交给它转成 reply。省略时每轮都必须选工具。 */
   onText?: (text: string) => Reply;
   /**

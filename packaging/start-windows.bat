@@ -19,7 +19,7 @@ if errorlevel 10 goto running
 
 echo 订场服务启动中，浏览器会自动打开 http://127.0.0.1:8790
 echo 抢场期间别关这个窗口，电脑别睡眠。
-start "" /min cmd /c "ping -n 3 127.0.0.1 >nul & start http://127.0.0.1:8790"
+if not defined CI start "" /min cmd /c "ping -n 3 127.0.0.1 >nul & start http://127.0.0.1:8790"
 node src/server.ts
 if errorlevel 1 echo 订场服务异常退出。如提示 EADDRINUSE，说明端口 8790 被其他程序占用。
 pause
@@ -27,7 +27,7 @@ exit /b
 
 :running
 echo 订场服务已经在运行，直接打开网页。
-start "" "http://127.0.0.1:8790"
+if not defined CI start "" "http://127.0.0.1:8790"
 exit /b
 
 :portbusy

@@ -45,7 +45,7 @@ function tokenUsage(raw: any): TraceUsage | undefined {
   return { inputTokens, outputTokens };
 }
 
-type Errors = { badReply: string; unavailable?: string };
+type ReplyPolicy = { badReply: string; unavailable?: string; strictToolReply?: boolean };
 type OnResponse = (usage?: TraceUsage) => void;
 
 /** 流式响应的总长度上限。正文最多 800 字，其余主要是每段的外层字段和不使用的思考内容。 */
@@ -78,7 +78,7 @@ async function* eventData(body: ReadableStream<Uint8Array>): AsyncGenerator<stri
 }
 
 /** 把流式响应拼成与普通响应相同的候选，之后走同一套校验。没有正常结束时抛错，不使用已收到的部分。 */
-async function readStream(body: ReadableStream<Uint8Array>, onText: (text: string) => void) {
+export async function readStream(body: ReadableStream<Uint8Array>, onText: (text: string) => void) {
   let text: string | undefined = '';
   const calls = new Map<unknown, { id?: string; type: unknown; function: { name: string; arguments: unknown } }>();
   const message: Record<string, unknown> = {};
@@ -125,7 +125,7 @@ async function readStream(body: ReadableStream<Uint8Array>, onText: (text: strin
 /** 发出一次模型请求，返回未经校验的首个候选。提供 onText 时用流式请求。 */
 async function requestChoice<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[], toolChoice: 'required' | 'auto',
-  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse, onText?: (text: string) => void,
+  signal: AbortSignal, send: typeof fetch, errors: ReplyPolicy, onResponse?: OnResponse, onText?: (text: string) => void,
 ): Promise<any> {
   const { url, model, apiKey } = settings;
   // DeepSeek 的思考模式不支持强制选工具。其他兼容服务不传专有参数。
@@ -146,7 +146,8 @@ async function requestChoice<Name extends string>(
       usage = tokenUsage(streamed.usage);
     } else {
       const body = await res.json();
-      choice = body.choices?.[0];
+      choice = errors.strictToolReply && (body.error || !Array.isArray(body.choices) || body.choices.length !== 1)
+        ? undefined : body.choices?.[0];
       usage = tokenUsage(body.usage);
     }
   } catch {
@@ -172,7 +173,11 @@ export class UnlistedToolError extends Error {
 }
 
 /** 只接受一个本轮开放的工具。这里检查字段名，参数值交给各业务分支校验。 */
-function readCall<Name extends string>(choice: any, tools: FunctionTool<Name>[], badReply: string): ToolCall<Name> {
+function readCall<Name extends string>(choice: any, tools: FunctionTool<Name>[], { badReply, strictToolReply }: ReplyPolicy): ToolCall<Name> {
+  if (strictToolReply) {
+    const { role = 'assistant', content, refusal, function_call } = choice?.message ?? {};
+    if (role !== 'assistant' || refusal != null || function_call != null || (content != null && content !== '')) throw new Error(badReply);
+  }
   const calls = choice?.message?.tool_calls;
   if ((choice?.finish_reason && choice.finish_reason !== 'tool_calls') ||
       !Array.isArray(calls) || calls.length !== 1) throw new Error(badReply);
@@ -234,10 +239,10 @@ function readText({ finish_reason, message }: any, apiKey: string, badReply: str
 /** 强制选工具，不采信模型正文。 */
 export async function chooseTool<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[],
-  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse,
+  signal: AbortSignal, send: typeof fetch, errors: ReplyPolicy, onResponse?: OnResponse,
 ): Promise<ToolCall<Name>> {
   const choice = await requestChoice(settings, messages, tools, 'required', signal, send, errors, onResponse);
-  return readCall(choice, tools, errors.badReply);
+  return readCall(choice, tools, errors);
 }
 
 /**
@@ -246,7 +251,7 @@ export async function chooseTool<Name extends string>(
  */
 export async function chooseToolOrText<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[],
-  signal: AbortSignal, send: typeof fetch, errors: Errors, onResponse?: OnResponse, onPartial?: (text: string) => void,
+  signal: AbortSignal, send: typeof fetch, errors: ReplyPolicy, onResponse?: OnResponse, onPartial?: (text: string) => void,
 ): Promise<ToolCall<Name> | { text: string }> {
   const choice = await requestChoice(settings, messages, tools, 'auto', signal, send, errors, onResponse, onPartial && (raw => {
     const text = raw.trimStart();
@@ -256,5 +261,5 @@ export async function chooseToolOrText<Name extends string>(
   // 没有调用时，兼容服务可能省略该字段，也可能返回 null 或空数组。
   const noCalls = calls == null || (Array.isArray(calls) && !calls.length);
   if (choice?.message && noCalls) return { text: readText(choice, settings.apiKey, errors.badReply) };
-  return readCall(choice, tools, errors.badReply);
+  return readCall(choice, tools, errors);
 }

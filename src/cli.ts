@@ -7,13 +7,19 @@ delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 import { createApi } from './api.ts';
 import {
   appendOrderLog,
+  CONFIG_PATH,
   loadConfig,
   loadCredentials,
   saveCredentials,
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS, submitRefund } from './domain.ts';
+import { bookingAccountKey, BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS, submitRefund, type GrabOptions } from './domain.ts';
+import { acquireExecution } from './executionOwner.ts';
+import { orderTail, redact } from './core/diagnostics.ts';
+import { runtime, runtimeLabel } from './core/runtime.ts';
+import { yuanToCents } from './shared/money.ts';
+import { Scheduler } from './scheduler.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -112,15 +118,24 @@ function flagNumber(args: Args, name: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function sameLogin(credentials: Credentials): boolean {
+  try {
+    return loadCredentials()?.xCentreToken === credentials.xCentreToken;
+  } catch {
+    return false;
+  }
+}
+
 function clientOrFail(verbose = false) {
   const credentials = loadCredentials();
   if (!credentials) {
-    fail('还没有登录态。先运行：npm run token（需要 Proxyman 正在抓 h5api.m.taobao.com）');
+    throw new Error('还没有登录态。先运行：npm run token（需要 Proxyman 正在抓 h5api.m.taobao.com）');
   }
   const config = loadConfig();
   const client = new MtopClient(credentials, {
     verbose,
     onRenew: (c) => {
+      if (!sameLogin(credentials)) return;
       credentials.c = c;
       saveCredentials(credentials);
     },
@@ -144,7 +159,7 @@ async function guard<T>(fn: () => Promise<T>): Promise<T> {
 function planFromArgs(config: AppConfig, args: Args): Plan {
   const windows = args.lists.get('window')?.map((w) => {
     const [from, to] = w.split('-');
-    if (!from || !to) fail(`--window 格式应为 10:00-12:00，收到 ${w}`);
+    if (!from || !to) throw new Error(`--window 格式应为 10:00-12:00，收到 ${w}`);
     return [from, to] as [string, string];
   });
   const courts = flagString(args, 'courts')?.split(',').map((c) => c.trim()).filter(Boolean);
@@ -176,7 +191,7 @@ function printSelection(selection: Selection): void {
 async function cmdDoctor(): Promise<void> {
   const { api, config, credentials } = clientOrFail(false);
 
-  console.log(`Node ${process.version}，data 目录就绪\n`);
+  console.log(`[运行版本] ${runtimeLabel(runtime)}，data 目录就绪\n`);
   const stale = credentials.updatedAt
     ? Math.round((Date.now() - Date.parse(credentials.updatedAt)) / 60000)
     : null;
@@ -289,6 +304,16 @@ async function cmdToken(args: Args): Promise<void> {
 
 // ---------------------------------------------------------------- matrix
 
+// 场馆的本人订单没有固定结构。保留字段和数组，明文仅展示已知的订单状态。
+function maskedOrder(value: unknown): unknown {
+  if (!value || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) return value.map(maskedOrder);
+  if (typeof value !== 'object') return '***';
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key, key === 'status' && ['UNPAID', 'PAID', 'CLOSED'].includes(item) ? item : maskedOrder(item),
+  ]));
+}
+
 async function cmdMatrix(args: Args): Promise<void> {
   const { api, config } = clientOrFail();
   const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), 2);
@@ -298,7 +323,7 @@ async function cmdMatrix(args: Args): Promise<void> {
   if (!records.length) fail(`${date} 没有返回任何场地，可能还没开售`);
 
   if (args.flags.get('json')) {
-    console.log(JSON.stringify(records, null, 2));
+    console.log(JSON.stringify(records, (key, value) => key === 'curUserOrder' ? maskedOrder(value) : value, 2));
     return;
   }
 
@@ -327,14 +352,67 @@ async function cmdMatrix(args: Args): Promise<void> {
 
 // ---------------------------------------------------------------- book
 
+/** 只有未指定的条件才能沿用默认值，显式传入空值或非法数字不能改变建单目标。 */
+function checkBookFlags(args: Args) {
+  const numeric = ['courts-needed', 'days-before', 'interval', 'timeout'];
+  for (const name of ['date', 'courts', 'mobile', 'at', ...numeric]) {
+    if (!args.flags.has(name)) continue;
+    const value = flagString(args, name);
+    if (!value?.trim() || (numeric.includes(name) && !Number.isFinite(Number(value)))) {
+      throw new Error(`--${name} 参数无效`);
+    }
+  }
+  const date = flagString(args, 'date');
+  if (date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || addDays(date, 0) !== date))
+    throw new Error('--date 日期无效');
+  const at = flagString(args, 'at');
+  if (at && !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(at)) throw new Error('--at 开售时刻无效');
+  if (flagString(args, 'courts')?.split(',').some(court => !court.trim())) throw new Error('--courts 场地不能为空');
+  const clock = /^([01]\d|2[0-3]):[0-5]\d$/;
+  for (const window of args.lists.get('window') ?? []) {
+    const [from, to, extra] = window.split('-');
+    if (extra !== undefined || !clock.test(from) || !clock.test(to) || from >= to) throw new Error('--window 时段格式无效');
+  }
+  for (const name of ['days-before', 'courts-needed', 'interval']) {
+    const n = flagNumber(args, name, 1);
+    if (!Number.isSafeInteger(n) || n < (name === 'days-before' ? 0 : 1)) throw new Error(`--${name} 参数无效`);
+  }
+  const ms = flagNumber(args, 'timeout', 0) * 1000;
+  if (!Number.isSafeInteger(ms) || ms < 0) throw new Error('--timeout 参数无效');
+}
+
 async function cmdBook(args: Args): Promise<void> {
-  const { api, config, client } = clientOrFail(!!args.flags.get('verbose'));
-  const plan = planFromArgs(config, args);
-  const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), config.release.daysBefore);
+  console.log(`[运行版本] ${runtimeLabel(runtime)}`);
   for (const name of ['confirm', 'fast', 'now', 'ignore-discounts']) {
     if (args.flags.has(name) && args.flags.get(name) !== true) fail(`--${name} 不接受参数，不启用时请省略`);
   }
   const confirm = args.flags.get('confirm') === true;
+  if (confirm) checkBookFlags(args);
+  const owner = confirm ? acquireExecution('cli') : undefined;
+  let scheduler: Scheduler | undefined;
+  function interrupt() {
+    owner?.release(scheduler);
+    process.exit(130);
+  }
+  try {
+    const context = clientOrFail(!!args.flags.get('verbose'));
+    if (owner) {
+      scheduler = new Scheduler({ restore: false, getApi: () => context });
+      process.once('SIGINT', interrupt);
+      process.once('SIGTERM', interrupt);
+    }
+    await runBook(args, context, scheduler);
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+    owner?.release(scheduler);
+  }
+}
+
+async function runBook(args: Args, { api, config, client, credentials }: ReturnType<typeof clientOrFail>, scheduler?: Scheduler): Promise<void> {
+  const plan = planFromArgs(config, args);
+  const date = flagString(args, 'date') ?? addDays(todayInTz(config.release.tzOffset), config.release.daysBefore);
+  const confirm = !!scheduler;
   const fast = args.flags.get('fast') === true;
   const now = args.flags.get('now') === true;
   const daysBefore = flagNumber(args, 'days-before', config.release.daysBefore);
@@ -343,26 +421,27 @@ async function cmdBook(args: Args): Promise<void> {
   const timeoutMs = flagNumber(args, 'timeout', now ? 0 : 120) * 1000;
   const amount = (name: string, limit: number) => {
     if (!args.flags.has(name)) return limit;
-    const yuan = Number(flagString(args, name));
-    const value = Math.round(yuan * 100);
-    if (!Number.isSafeInteger(value) || value <= 0 || value / 100 !== yuan || value > limit) fail(`--${name} 金额无效或超限`);
-    return value;
+    try {
+      return yuanToCents(Number(flagString(args, name)), limit);
+    } catch {
+      throw new Error(`--${name} 金额无效或超限`);
+    }
   };
   const maxPrice = amount('max-price', config.maxPrice);
   const cardPay = args.flags.has('card-max');
-  const maxCardPayment = amount('card-max', maxPrice);
-  if (cardPay && (!confirm || config.cardPay !== true)) fail('请核对自动扣卡配置和建单授权');
+  const maxCardPayment = cardPay ? amount('card-max', maxPrice) : undefined;
+  if (cardPay && (!confirm || config.cardPay !== true)) throw new Error('请核对自动扣卡配置和建单授权');
 
   const mobile = flagString(args, 'mobile') ?? config.contactMobile;
-  if (mobile && !isMobile(mobile)) fail(`手机号格式不对：${maskMobile(mobile)}（要 11 位大陆手机号）`);
-  if (confirm && !mobile) fail('没有手机号：填 data/config.json 的 contactMobile，或加 --mobile');
+  if (mobile && !isMobile(mobile)) throw new Error(`手机号格式不对：${maskMobile(mobile)}（要 11 位大陆手机号）`);
+  if (confirm && !mobile) throw new Error('没有手机号：填 data/config.json 的 contactMobile，或加 --mobile');
 
+  const executor = scheduler && { scheduler, accountKey: await bookingAccountKey(api) };
+  if (executor) await executor.scheduler.checkCliBooking(api, date, executor.accountKey);
   // 预热：先跑一次轻请求，既验证登录态，又把 DNS/TLS 连接建好，别让握手吃掉开售那一下的延迟
   const warmStart = Date.now();
-  await guard(async () => {
-    const stadium = await api.stadiumDetail(config.stadiumId);
-    log(`登录态有效（${stadium.name}），连接预热 ${Date.now() - warmStart}ms`);
-  });
+  const stadium = await api.stadiumDetail(config.stadiumId);
+  log(`登录态有效（${stadium.name}），连接预热 ${Date.now() - warmStart}ms`);
 
   const releaseAt = releaseEpoch(date, daysBefore, at, config.release.tzOffset);
 
@@ -383,79 +462,101 @@ async function cmdBook(args: Args): Promise<void> {
   }
 
   const startedAt = Date.now();
-  const result = await guard(() =>
-    grab(api, { ...config, cardPay }, {
-      date,
-      plan,
-      deadline: (now ? Date.now() : Math.max(releaseAt, Date.now())) + Math.max(timeoutMs, 0),
-      intervalMs: interval,
-      maxPrice,
-      maxCardPayment,
-      allowFullPrice: cardPay ? false : undefined,
-      singleAttempt: timeoutMs === 0,
-      confirm,
-      fast,
-      burstUntil: fast ? releaseAt + BURST_WINDOW_MS : undefined,
-      mobile,
-      ignoreDiscounts: Boolean(args.flags.get('ignore-discounts')),
-      log,
-      onPolled: (attempt, ms) => {
-        if (process.env.BADMINTON_DEBUG) {
-          log(`第 ${attempt} 次 matrix 整包 ${ms}ms（响应头 ${client.lastLatencyMs}ms）`);
-        }
-      },
-      onHit: (selection, attempt) => {
-        beep();
-        log(`命中（第 ${attempt} 次，${((Date.now() - startedAt) / 1000).toFixed(1)}s，最近一次请求 ${client.lastLatencyMs}ms）`);
-        printSelection(selection);
-        if (args.flags.get('print-payload')) {
-          const preview = buildOrderPayload({
-            stadiumId: config.stadiumId,
-            date,
-            contactMobile: mobile || '13800000000',
-            cells: selection.plans.flatMap((p) => p.cells),
-          });
-          console.log('\n订单请求体（手机号打码）：');
-          console.log(JSON.stringify({ ...preview.data, contactMobile: '***' }, null, 2));
-          console.log(`sign: ${preview.sign}（${preview.sign.length} 位十六进制）`);
-          console.log('（预览用固定手机号占位；真正发送时会重新取时间戳和 nonce）');
-        }
-      },
-    }),
-  );
+  const options: GrabOptions = {
+    date,
+    plan,
+    deadline: (now ? Date.now() : Math.max(releaseAt, Date.now())) + Math.max(timeoutMs, 0),
+    intervalMs: interval,
+    maxPrice,
+    maxCardPayment,
+    allowFullPrice: cardPay ? false : undefined,
+    singleAttempt: timeoutMs === 0,
+    confirm,
+    fast,
+    burstUntil: fast ? releaseAt + BURST_WINDOW_MS : undefined,
+    mobile,
+    ignoreDiscounts: Boolean(args.flags.get('ignore-discounts')),
+    beforeCreate: () => {
+      if (!sameLogin(credentials)) throw new OrderRefusedError('登录态已变化或无法读取，请重新核对账号，未建单');
+      if (!fs.existsSync(CONFIG_PATH)) throw new OrderRefusedError('订场配置已移除，未建单');
+      const latest = loadConfig();
+      if (latest.stadiumId !== config.stadiumId || latest.propertyValueId !== config.propertyValueId ||
+          !Number.isSafeInteger(latest.maxPrice) || latest.maxPrice < maxPrice || (cardPay && latest.cardPay !== true)) {
+        throw new OrderRefusedError('场馆、金额上限或扣卡配置已变化，未建单');
+      }
+    },
+    log,
+    onPolled: (attempt, ms) => {
+      if (process.env.BADMINTON_DEBUG) {
+        log(`第 ${attempt} 次 matrix 整包 ${ms}ms（响应头 ${client.lastLatencyMs}ms）`);
+      }
+    },
+    onHit: (selection, attempt) => {
+      beep();
+      log(`命中（第 ${attempt} 次，${((Date.now() - startedAt) / 1000).toFixed(1)}s，最近一次请求 ${client.lastLatencyMs}ms）`);
+      printSelection(selection);
+      if (args.flags.get('print-payload')) {
+        const preview = buildOrderPayload({
+          stadiumId: config.stadiumId,
+          date,
+          contactMobile: mobile || '13800000000',
+          cells: selection.plans.flatMap((p) => p.cells),
+        });
+        console.log('\n订单请求体（手机号打码）：');
+        console.log(JSON.stringify({ ...preview.data, contactMobile: '***' }, null, 2));
+        console.log(`sign: 已隐藏（${preview.sign.length} 位十六进制）`);
+        console.log('（预览用固定手机号占位；真正发送时会重新取时间戳和 nonce）');
+      }
+    },
+  };
+  const result = executor
+    ? await executor.scheduler.bookCli(api, { ...config, cardPay }, { ...options, accountKey: executor.accountKey })
+    : await grab(api, { ...config, cardPay: false }, options);
 
   switch (result.kind) {
     case 'cancelled':
       return;
+    case 'already-booked':
+      throw new Error('该时段已有本人订单，请先核对原订单，未重新建单');
+    case 'all-started':
+      throw new Error('目标时段都已截止，未建单');
     case 'not-on-sale':
-      fail(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，VIP 会员是提前 6 天 07:00。`);
+      throw new Error(`${date} 还没开售（全部 NO_AVALIABLE_FOR_SALE）。确认 --days-before 和 --at 是否对，VIP 会员是提前 6 天 07:00。`);
     case 'not-enough':
       notify('没抢到', `${date} ${plan.windows[0].join('-')} 没凑够 ${plan.courtsNeeded} 块场`);
-      fail(`轮询 ${result.attempts} 次（${((Date.now() - startedAt) / 1000).toFixed(1)}s）没凑够 ${plan.courtsNeeded} 块场`);
+      throw new Error(`轮询 ${result.attempts} 次（${((Date.now() - startedAt) / 1000).toFixed(1)}s）没凑够 ${plan.courtsNeeded} 块场`);
     case 'over-price':
-      fail(`合计 ${money(result.selection.totalPrice)} 超过上限 ${money(maxPrice)}，不建单`);
+      throw new Error(`合计 ${money(result.selection.totalPrice)} 超过上限 ${money(maxPrice)}，不建单`);
     case 'dry-run':
       console.log('\n干跑结束，没有下单。确认无误后加 --confirm 再来一次。');
       return;
     case 'ordered': {
       const { placed, selection } = result;
-      appendOrderLog({
-        date,
-        orderId: placed.order.orderId,
-        status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
-        cardPay: placed.cardPay,
-        price: placed.order.price,
-        window: selection.window,
-        courts: selection.plans.map((p) => p.court),
-        reserveIds: placed.payload.reserveIds,
-        via: 'cli',
-        account: await currentAccount(api),
-      });
-      console.log(`\n✓ ${placed.order.orderId}｜${placed.order.status}｜${money(placed.order.price)}`);
-      const note = paymentNote(placed, formatMs(placed.cancelAt, config.release.tzOffset));
-      console.log(`  ${note}`);
-      const notice = orderNotice(date, selection, placed, formatMs(placed.cancelAt, config.release.tzOffset));
+      try {
+        appendOrderLog({
+          date,
+          orderId: placed.order.orderId,
+          status: placed.cardPay?.paid ? 'PAID' : placed.order.status,
+          cardPay: placed.cardPay,
+          price: placed.order.price,
+          window: selection.window,
+          courts: selection.plans.map((p) => p.court),
+          reserveIds: placed.payload.reserveIds,
+          via: 'cli',
+          account: await currentAccount(api),
+        });
+      } catch {
+        const message = '已建单，订单记录写入失败。请在小程序核对原单，不要重复建单或付款';
+        notify('订单记录写入失败', `${date} ${message}`);
+        throw new Error(message);
+      }
+      const deadline = formatMs(placed.cancelAt, config.release.tzOffset);
+      const notice = orderNotice(date, selection, placed, deadline);
       notify(notice.title, notice.text);
+      const note = paymentNote(placed, deadline);
+      if (placed.persistenceError || placed.cardPay?.unknown) throw new Error(note);
+      console.log(`\n✓ ${orderTail(placed.order.orderId)}｜${placed.order.status}｜${money(placed.order.price)}`);
+      console.log(`  ${redact(note)}`);
     }
   }
 }
@@ -469,10 +570,10 @@ async function cmdOrder(args: Args): Promise<void> {
 
   await guard(async () => {
     const { order } = await api.orderById(id);
-    console.log(`订单 ${order.orderId}`);
+    console.log(`订单 ${orderTail(order.orderId)}`);
     console.log(`状态 ${order.status}｜应付 ${money(order.price)}｜已付 ${money(order.payment)}｜退款 ${money(order.refund ?? 0)} (${order.refundStatus})`);
     const rows = (order.subOrders ?? []).map((s) => [
-      s.subOrderId,
+      orderTail(s.subOrderId),
       s.commoditySkuTitle,
       String(s.commoditySkuAmount),
       money(s.commoditySkuPrice),
@@ -500,8 +601,8 @@ async function cmdCancel(args: Args): Promise<void> {
     if (order.status === 'UNPAID') {
       if (confirmed) fail('订单尚未支付，未退款也未取消，请重新核对订单状态');
       const ok = await api.closeOrder(id);
-      if (!ok) fail(`取消 ${id} 失败`);
-      console.log(`✓ 已取消未支付订单 ${id}，场次已释放`);
+      if (!ok) fail(`取消 ${orderTail(id)} 失败`);
+      console.log(`✓ 已取消未支付订单 ${orderTail(id)}，场次已释放`);
       return;
     }
 
@@ -531,13 +632,13 @@ async function cmdCancel(args: Args): Promise<void> {
     const results = await submitRefund(api, id, refundable, confirmed);
     for (const r of results) {
       console.log(
-        `✓ 退款已受理：${r.refundId}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}`,
+        `✓ 退款已受理：${orderTail(r.refundId)}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}`,
       );
     }
     console.log(`  合计申请退款 ${money(total)}，原路退回`);
 
     const after = await api.orderById(id);
-    const sub = after.order.subOrders.map((s) => `${s.subOrderId}:${s.refundStatus}`).join('  ');
+    const sub = after.order.subOrders.map((s) => `${orderTail(s.subOrderId)}:${s.refundStatus}`).join('  ');
     console.log(`  订单状态 ${after.order.status}｜子订单退款状态 ${sub}`);
     if (results.some((r) => r.status === 'PROCESSING')) {
       console.log('  退款处理中，过一两天看银行卡/微信到账；订单详情里状态跳动以小程序为准。');
@@ -567,7 +668,7 @@ async function main(): Promise<void> {
     case 'matrix':
       return cmdMatrix(args);
     case 'book':
-      return cmdBook(args);
+      return guard(() => cmdBook(args));
     case 'order':
       return cmdOrder(args);
     case 'cancel':

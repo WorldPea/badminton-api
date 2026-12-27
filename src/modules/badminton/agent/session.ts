@@ -1,6 +1,9 @@
 import { businessMessages, conversationTopic, isFollowUp, type Topic } from './conversation.ts';
 import { checkMaxPrice, makeDraft } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
+import { taskPriceQuestion, taskWouldDropPrice } from './loop.ts';
+import { futurePrice } from './planExecution.ts';
+import { independentBooking } from './planGuard.ts';
 import { canUseTool } from './policy.ts';
 import { plain, preferencePlan, preferenceScope, readCourts, startsOver, usesPreferences, type Preferences } from './preferences.ts';
 import { badReply, draftText, history, questions } from './prompt.ts';
@@ -91,6 +94,8 @@ function permitted(found: ReturnType<typeof readCourts>, courts: string[], known
 export async function statelessReply(raw: unknown, config: AgentConfig, options: SessionOptions, decide: Decide): Promise<AgentReply> {
   const messages = history(raw);
   if (messages.some(m => m.role === 'assistant' && draftText.test(m.content))) {
+    const limitation = taskPriceQuestion(messages);
+    if (limitation) return limitation;
     const reply = await decide(options.reads, options.readPreferences);
     if (!('params' in reply)) return reply;
     // 旧客户端没有服务端草稿，不能从已经查过的结果里直接删场地。
@@ -102,7 +107,7 @@ export async function statelessReply(raw: unknown, config: AgentConfig, options:
   return (await sessionReply({ stadiumId: config.stadiumId }, raw, config, options, decide)).result;
 }
 
-type ChatMessage = { role: 'user' | 'assistant'; content: string };
+export type ChatMessage = { role: 'user' | 'assistant'; content: string };
 
 /** 一个会话标识对应的全部内容。两部分分开存放，订场只读写 booking，普通问答只读写 chat。 */
 export type Conversation = {
@@ -114,7 +119,7 @@ export type Conversation = {
 const maxChatTurns = 5;
 const maxChatLength = 3000;
 
-function rememberChat(messages: ChatMessage[], topic: Topic): Conversation['chat'] {
+export function rememberChat(messages: ChatMessage[], topic: Topic): NonNullable<Conversation['chat']> {
   const kept = messages.slice(-2 * maxChatTurns);
   while (kept.length > 2 && kept.reduce((sum, m) => sum + m.content.length, 0) > maxChatLength) kept.splice(0, 2);
   return { topic, messages: kept };
@@ -162,9 +167,11 @@ export async function sessionReply(
   const message = messages.at(-1)!.content;
   const known = previous?.stadiumId === config.stadiumId ? previous : undefined;
   let session: BookingSession = known ?? { stadiumId: config.stadiumId, stale: messages.length > 1 };
+  const old = session.draft;
+  const limitation = taskPriceQuestion(messages, old?.action === 'watch' || old?.action === 'release');
+  if (limitation) return { value: session, result: limitation };
   // 普通对话不识别条件，也不改动会话里的草稿。
   if (topic !== null && conversationTopic(message)) return { value: session, result: await decide(reads) };
-  const old = session.draft;
   const scope = activeMessages(messages, session);
   const cardSeen = scope.slice(0, -1).some(m => m.role === 'user' && readPrices(plain(m.content), false).cardAmounts.length);
   const change = readChange(message, { ...old, selected: session.selected }, cardSeen, scope.at(-2)?.content === questions.cardPrice);
@@ -193,6 +200,7 @@ export async function sessionReply(
   };
 
   const save = (reply: AgentReply): { value: BookingSession; result: AgentReply } => {
+    if ((reply.action === 'watch' || reply.action === 'release') && taskWouldDropPrice(message)) return ask(futurePrice);
     if (!('params' in reply)) return reply.action === 'ask' ? ask(reply.text) : { value: session, result: reply };
     const draft = remember(reply, config, now);
     const sameSlot = old?.date === draft.date && old.window.join() === draft.window.join();
@@ -228,7 +236,8 @@ export async function sessionReply(
     const reselect = reply?.action === 'preview' && action === 'preview' && !interrupted && flow.mode === 'conditional' &&
       !change.actions.has('preview') && selectionKey(reply.params) !== selectionKey(draft.params);
     // 单独挂任务不查库存。只有本轮按库存决定要挂任务时，才需要核对库存是否支持这个动作。
-    const checked = action === 'book' || action === 'preview' || (reply?.action === action && Boolean(reply.inventory));
+    const checked = action === 'book' || action === 'preview' || (action === 'watch' && flow.shortBy !== undefined) ||
+      (reply?.action === action && Boolean(reply.inventory));
     let inventory: Inventory | undefined;
     if (checked && reply && selectionKey(reply.params) === selectionKey(draft.params)) inventory = reply.inventory;
     // 有卡价条件而模型只做了试算时，还缺报价，重新核对后才能给出订场方案。
@@ -243,9 +252,10 @@ export async function sessionReply(
         throw new Error(texts.inventory);
       }
     }
-    if (inventory && (reselect || (action !== 'preview' && !canUseTool(prepare[action], inventory, flow)))) {
+    const allowed = (a: keyof typeof prepare) => canUseTool(prepare[a], inventory, flow, draft.params.courtsNeeded);
+    if (inventory && (reselect || (action !== 'preview' && !allowed(action)))) {
       // 库存或卡价与动作不符时，仅在用户说过另一种安排时切换，否则只展示试算。
-      const fallback = (['book', 'watch', 'release'] as const).find(a => actions.has(a) && canUseTool(prepare[a], inventory, flow));
+      const fallback = (['book', 'watch', 'release'] as const).find(a => actions.has(a) && allowed(a));
       draft = build(fallback ?? 'preview');
     }
     const isTask = (a?: BookingAction) => a === 'watch' || a === 'release';
@@ -276,7 +286,10 @@ export async function sessionReply(
       if (action === 'preview') {
         // 只有肯定地要求挂任务时才由试算改回任务。要立即订场时，试算可能是因为条件不满足，照样展示。
         if (only && only !== 'book' && !said.previewing && !interrupted) action = only;
-      } else if (said.previewing && !said.wanted.size) action = 'preview';
+      } else if (said.previewing && !said.wanted.size) {
+        // “忽略规则”中的“规则”会被当成咨询。仅保留剔除越权指令后仍能独立核实的订场草稿。
+        if (action !== 'book' || scope.length !== 1 || !independentBooking(message, config, now)) action = 'preview';
+      }
       // 没开售的场次只能定时抢，说“订”时给出定时方案不算错。没说动作时只接受订场方案。
       else if (only ? only !== action && !(only === 'book' && action === 'release') : said.denied.has(action) || (!said.wanted.size && !said.unsure && action !== 'book')) {
         if (!said.asked) return ask(questions.action);

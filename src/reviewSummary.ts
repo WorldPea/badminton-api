@@ -1,6 +1,7 @@
 import type { ReplayEvent } from './replay.ts';
 import type { ObservedCell } from './requestObservation.ts';
 import { formatMs, money } from './util.ts';
+import { runtimeLabel } from './core/runtime.ts';
 
 type Plan = Extract<ReplayEvent, { kind: 'plan' }>;
 type Request = Extract<ReplayEvent, { kind: 'request' | 'sending' }>;
@@ -97,9 +98,9 @@ function inventory(plan: Plan, requests: Request[], lines: string[]): void {
   lines.push('', '按响应返回时间统计，未开售、时段不完整及晚到的旧查询不计。破折号表示未观测到。无法据此确定锁场或成交时刻。');
 }
 
-export function reviewSummary(events: ReplayEvent[]): string {
+export function reviewSummary(events: ReplayEvent[], written = false): string {
   const plan = events.findLast(e => e.kind === 'plan');
-  if (!plan) return '# 预约复盘\n\n缺少任务信息，无法还原。\n';
+  if (!plan) return '# 预约复盘\n\n复盘不可用，缺少任务信息，无法还原。\n';
   const t = plan.releaseAt;
   const end = events.findLast(e => e.kind === 'end');
   const flex = plan.zoneFirst && plan.courtsNeeded === 2 && plan.allowSingleFallback === true;
@@ -120,6 +121,10 @@ export function reviewSummary(events: ReplayEvent[]): string {
     '# 预约复盘 · ' + plan.date, '', '**' + result + '**', '',
     '- ' + (plan.mode === 'watch' ? '开始捡漏' : '计划开售') + ' ' + formatMs(t) + '（北京时间）',
   ];
+  const recovered = events.findLast(e => e.kind === 'plan' && e.restored);
+  const source = recovered ? '任务恢复' + (recovered === plan ? '' : '后调整') : '新建任务';
+  lines.push(`- ${source} · ${plan.runtime ? runtimeLabel(plan.runtime) : '旧记录未注明运行版本'}`);
+  if (written) lines.push('- 复盘记录已写入，报告截至 ' + formatMs(events.at(-1)!.at));
   if (plan.choices) {
     const ordered = plan.choices.map((c, i) => `${i + 1}. ${slot(c.courts.join('/'), c.window)}`);
     lines.push('- ' + bounds, '- 按指定顺序，只订一组', '', ...ordered.slice(0, 5), '');
@@ -143,13 +148,17 @@ export function reviewSummary(events: ReplayEvent[]): string {
   const rows: string[] = [];
   const waiting = new Map<string, number>();
   let choice = '场次未知';
+  let first: Request | undefined;
   for (const e of events) {
+    if (e === aim) first = undefined;
     if (e.kind === 'clock') lines.push('- 校时偏差 ' + signed(e.offset) + ' ms，最短往返 ' + Math.round(e.rtt) + ' ms，样本 ' + e.samples + ' 个');
     if (e.kind === 'choice') choice = slot(e.court, e.window);
     if (e.kind === 'request' && (e.phase !== 'prefetch' || e.received != null)) requests.push(e);
     if (e.kind !== 'request' && e.kind !== 'sending') continue;
     const pay = e.api === 'trade.pay.startCardPay';
     if (!pay && e.api !== 'trade.order.create') continue;
+    // 首发回包缺失时，后续请求的网关时间不能替代它。
+    if (!pay && e.phase === 'snipe' && (!first || (first.kind === 'sending' && first.sent === e.sent))) first = e;
     const key = e.api + '/' + e.sent;
     const index = waiting.get(key) ?? rows.length;
     if (e.kind === 'sending') waiting.set(key, index);
@@ -165,7 +174,9 @@ export function reviewSummary(events: ReplayEvent[]): string {
   if (!end && !requests.length && !rows.length) return lines.join('\n') + '\n';
   const recheck = requests.find(r => r.phase === 'recheck' && r.api === 'reserve.matrix.price');
   if (recheck) lines.push(`- 开售前复核：相对开售 ${local(recheck.sent, recheck, t)} ms 发出，${local(recheck.received, recheck, t)} ms 返回，${responseCode(recheck.code)}`);
-  const first = requests.find(e => e.phase === 'snipe' && e.api === 'trade.order.create');
+  if (aim && first) {
+    lines.push(`- 首发时序（相对开售，毫秒）　计划发出 ${relative(aim.sendAt, t)}，客户端发出 ${local(first.sent, first, t)}，网关收到 ${relative(first.arrived, t)}，本地回包 ${local(first.received, first, t)}`);
+  }
   if (aim && first?.arrived != null) {
     const delta = Math.round(first.arrived - t - aim.marginMs);
     const difference = delta === 0 ? '与计划一致' : '比计划' + (delta > 0 ? '晚 ' : '早 ') + Math.abs(delta) + ' ms';

@@ -22,6 +22,8 @@ export type BusinessModule = {
   page?: string;
   /** 专用页面允许对浏览器公开的资源路径，省略时使用通用聊天页。 */
   assets?: readonly string[];
+  /** 启动前独占资源，监听成功后才恢复后台工作。 */
+  prepare?: () => { start(): void; stop(): void; release(): void };
   /** sessionId 已校验格式，旧客户端不提供。模块可以忽略，需要时用自己的 SessionStore 隔离。 */
   reply: (messages: unknown, sessionId?: string, live?: Live) => Promise<unknown>;
   routes?: Record<string, Route>;

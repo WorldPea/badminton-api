@@ -80,13 +80,18 @@ export function takeExclusions(message: string, mark = ' ') {
 const harmless = /分别|特别|别的|有没有|没问题|差不多|不限|不够|不[到足超分变动]|(?:不要?|别)(?:拆|直接|急|[换降挂抢盯订]|下单|捡漏|定时|扣卡|付款|自动)|没(?:有|了)?(?=[^,]*(?:就|才|再|的话|也))|不行(?=就|的话|再|换)/g;
 const denial = /[不别没勿免非未]|除|避|去掉|剔|删|讨厌|算了/;
 
+/** 先列候选再排除时，否定只作用于“里不要”之后的场号。 */
+export function separateCourtExclusions(text: string) {
+  return text.replace(/([ABV]\s?\d{1,2})\s?[里中](?=\s?(?:不要|排除|去掉)\s?[ABV]\s?\d)/gi, '$1,');
+}
+
 /**
  * 读出一条消息点名的场地。排除的、分不清要不要的都单独列出，typed 和 zones 只含明确要的。
  * text 是只剩下明确要求的分句，供调用方判断先后。
  */
 export function readCourts(message: string) {
   const only = `(${list})`;
-  const { text, excluded } = takeExclusions(plain(message)
+  const { text, excluded } = takeExclusions(separateCourtExclusions(plain(message))
     // “A8 到 A10”按说的方向展开，“B3 以外的不要”就是只要 B3。
     .replace(/([ABV])\s?(10|[1-9])\s?[-–—~到至]\s?(?:([ABV])\s?)?(10|[1-9])(?!\d|\s?[点:月号日块片])/gi, (found, zone: string, a: string, other: string | undefined, b: string) => {
       if (other && other.toUpperCase() !== zone.toUpperCase()) return found;
@@ -159,7 +164,7 @@ export const startsOver = (message: string) =>
   /重新(?:说|来|选|开始)|从头|忘[掉了]|(?:之前|刚才|刚刚|前面|所有|全部)[^,。;!\n]{0,8}(?:作废|取消|不算|不要)|(?:取消|作废|清空)[^,。;!\n]{0,3}(?:之前|刚才|刚刚|前面|所有|全部)/.test(plain(message));
 
 /** “不按老规矩了”“别用默认设置”。停用只会多问几句，因此从宽判断，单纯提问除外。 */
-function dropsPreferences(message: string): boolean {
+export function dropsPreferences(message: string): boolean {
   const { text } = takeExclusions(plain(message).replace(/[“”‘’「」『』"'`]/g, ''));
   return startsOver(message) || (/习惯|规矩|默认|偏好/.test(text) && !usesPreferences(message) &&
     /[不别没勿甭]|算了|取消|作废|忽略|跳过|禁用|改|换/.test(text.replace(/是不是|要不要|能不能|可不可以|有没有|没问题|不[够足]|不超过/g, ' ')));

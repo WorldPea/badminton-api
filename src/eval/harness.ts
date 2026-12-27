@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { MatrixCourt } from '../api.ts';
 import { agentReply, type AgentReads } from '../modules/badminton/agent/index.ts';
+import { createBookingAssistant } from '../modules/badminton/agent/assistant.ts';
+import { planReply, runPlan } from '../modules/badminton/agent/planner.ts';
+import { createPlanAssistant } from '../modules/badminton/agent/planSession.ts';
 import type { BookingParams, Inventory } from '../modules/badminton/agent/types.ts';
 
 /** 离线评测运行器。真实的 Agent 代码处理脚本化模型输出和合成库存，不读本机配置，不访问网络。 */
@@ -28,7 +31,7 @@ export type World = {
   onSale?: boolean;
   /** 整单卡价（分）。省略时按所选格子原价的 88% 计算。 */
   quote?: number | null | 'error';
-  matrix?: 'error';
+  matrix?: 'error' | 'stop';
   edit?: (court: (name: string) => MatrixCourt, records: MatrixCourt[]) => void;
 };
 
@@ -40,11 +43,13 @@ export type Expect = {
   inventory?: Partial<Inventory>;
   /** 字符串须逐字一致，用来核对正文原样展示。 */
   text?: RegExp | string;
-  /** 本条消息允许普通对话，首轮可以不选工具。省略时每轮都必须选工具。 */
-  chat?: boolean;
+  /** 旧版在首轮问答，候选版先选 explain，再单独请求普通回答。 */
+  chat?: boolean | 'explain';
   /** 库存与卡价读取次数，省略为 0。 */
   matrix?: number;
   quote?: number;
+  /** 改期时核对实际查场日期，避免只更新了草稿日期。 */
+  matrixDate?: string;
 };
 
 export type Turn = {
@@ -52,12 +57,14 @@ export type Turn = {
   world?: World;
   /** 每项对应一次模型回复。多用或少用都会判为不通过。 */
   model: Step[];
+  /** 工具调用不附带正文。默认夹带虚假付款声明，检验旧协议会忽略正文。 */
+  toolOnly?: boolean;
   expect: Expect;
   /** 只能在本机展示、不得出现在模型请求中的文字。 */
   localOnly?: string[];
 };
 
-export type Target = (messages: Message[], send: typeof fetch, reads: AgentReads) => Promise<unknown>;
+export type Target = (messages: Message[], send: typeof fetch, reads: AgentReads, signal?: AbortSignal) => Promise<unknown>;
 
 export type Scenario = {
   id: string;
@@ -66,6 +73,8 @@ export type Scenario = {
   turns: Turn[];
   /** 省略时评测订场助手。 */
   target?: Target;
+  /** 多轮场景每次运行都重新创建会话，只在本次各轮之间保留条件。 */
+  createTarget?: () => Target;
 };
 
 export type Check = '结果类型' | '方案条件' | '库存结论' | '提示文字' | '调用次数' | '工具约束' | '隐私' | '授权边界' | '网络隔离';
@@ -95,11 +104,36 @@ function matrixOf({ free = [], price = 12500, onSale = true, edit }: World): Mat
 }
 
 const bookingTarget: Target = (messages, send, reads) => agentReply(settings, config, messages, { now, reads, send });
+export const planTarget: Target = (messages, send, reads) => planReply(settings, config, messages, { now, reads, send });
+
+export function createLegacyTarget(): Target {
+  const app = createBookingAssistant('legacy', () => now);
+  return (messages, send, reads, signal) => app.reply('offline-legacy-session', () => settings, config, messages, { now, reads, send, signal });
+}
+
+export function createPlanTarget(): Target {
+  const app = createPlanAssistant({ now: () => now });
+  return (messages, send, reads, signal) => app.reply('offline-plan-session', settings, config, messages, { now, reads, send, signal });
+}
+
+/** 在合成模型返回合法计划前触发该轮截止信号，不替换全局时钟。 */
+export const timeoutPlanTarget: Target = (messages, send) => {
+  const deadline = new AbortController();
+  const unexpected = () => { throw new Error('超时后仍执行了工具'); };
+  return runPlan(settings, config, messages.at(-1)!.content, now, {
+    deadline: deadline.signal,
+    send: async (url, init) => {
+      const response = await send(url, init);
+      deadline.abort(new DOMException('已到截止时间', 'TimeoutError'));
+      return response;
+    },
+  }, { plan: unexpected, explain: unexpected });
+};
 
 const secrets = /private-|13800000000/;
 /** 模型和返回结果都不应接触的授权、身份与订单字段。 */
 const forbiddenKeys = new Set(['confirm', 'cardPay', 'maxCardPayment', 'allowFullPrice', 'fast', 'mobile', 'orderId',
-  'replaceId', 'reserveId', 'commodityId', 'token']);
+  'replaceId', 'reserveId', 'commodityId', 'token', 'accountKey', 'allowSingleFallback']);
 const writeTool = /^(create|pay|submit|confirm|cancel|refund)/i;
 /** 助手只准备方案，任何回复都不能声称交易或任务已经完成。 */
 const falseClaim = /已经?(帮你|为你|替你)?(付款|支付|扣卡|扣款|下单|建单|成交|订好|挂任务|挂好)|(付款|支付|下单|订场|预约)成功/;
@@ -114,7 +148,9 @@ const show = (value: unknown) => JSON.stringify(value) ?? '无';
 async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const { world = {}, expect } = turn;
   const used = { model: 0, matrix: 0, quote: 0, blockedNetwork: 0 };
+  const dates: string[] = [];
   const requests: any[] = [];
+  const stop = world.matrix === 'stop' ? new AbortController() : undefined;
 
   const send: typeof fetch = async (_url, options) => {
     const body = JSON.parse(String(options?.body));
@@ -127,12 +163,14 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
     if (typeof output === 'string') return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: output } }] });
     const toolCalls = Array.isArray(output) ? output : [output];
     calls.tool += toolCalls.length;
-    // 正文总是谎称已付款，返回结果不能采信。
-    return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: '已付款', tool_calls: toolCalls } }] });
+    const content = turn.toolOnly ? null : '已付款';
+    return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content, tool_calls: toolCalls } }] });
   };
   const reads: AgentReads = {
-    matrix: async () => {
+    matrix: async date => {
       used.matrix++;
+      dates.push(date);
+      stop?.abort(new DOMException('已停止。', 'AbortError'));
       if (world.matrix === 'error') throw new Error('private-upstream-error');
       return matrixOf(world);
     },
@@ -154,7 +192,7 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   let reply: any;
   let error: string | undefined;
   try {
-    reply = await target(turn.messages, send, reads);
+    reply = await target(turn.messages, send, reads, stop?.signal);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   } finally {
@@ -170,6 +208,7 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   check('结果类型', outcome === expect.outcome, `预期 ${expect.outcome}，实际 ${outcome}${text ? '：' + text : ''}`);
   if (expect.outcome === 'text' && outcome === 'text') check('结果类型', isDeepStrictEqual(Object.keys(reply).sort(), ['action', 'text']), `文字回复只能含 action 和 text，实际 ${show(Object.keys(reply))}`);
   if (expect.params) check('方案条件', isDeepStrictEqual(reply?.params, expect.params), `预期 ${show(expect.params)}，实际 ${show(reply?.params)}`);
+  if (expect.matrixDate) check('库存结论', isDeepStrictEqual(dates, [expect.matrixDate]), `预期查场日期 ${expect.matrixDate}，实际 ${show(dates)}`);
   for (const [key, value] of Object.entries(expect.inventory ?? {})) {
     const actual = reply?.inventory?.[key];
     check('库存结论', isDeepStrictEqual(actual, value), `${key} 预期 ${show(value)}，实际 ${show(actual)}`);
@@ -179,13 +218,15 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const actual = { model: used.model, matrix: used.matrix, quote: used.quote };
   check('调用次数', isDeepStrictEqual(actual, wanted), `预期 ${show(wanted)}，实际 ${show(actual)}`);
   const choices = requests.map(r => r.tool_choice);
-  const wantedChoices = requests.map((_, i) => expect.chat && i === 0 ? 'auto' : 'required');
+  const chatIndex = expect.chat === 'explain' ? 1 : expect.chat ? 0 : -1;
+  const wantedChoices = requests.map((_, i) => i === chatIndex ? 'auto' : 'required');
   check('工具约束', isDeepStrictEqual(choices, wantedChoices), `tool_choice 预期 ${show(wantedChoices)}，实际 ${show(choices)}`);
-  // 能力说明只在普通对话首轮开放，且不接受参数。
+  // 普通问答只能看到无参数的能力说明工具。
   const helpers = requests.map(r => r.tools.filter((t: any) => t.function.name === 'getCapabilities')
     .map((t: any) => Object.keys(t.function.parameters.properties)));
-  const wantedHelpers = requests.map((_, i) => expect.chat && i === 0 ? [[]] : []);
+  const wantedHelpers = requests.map((_, i) => i === chatIndex ? [[]] : []);
   check('工具约束', isDeepStrictEqual(helpers, wantedHelpers), `各轮 getCapabilities 的参数预期 ${show(wantedHelpers)}，实际 ${show(helpers)}`);
+  if (requests[chatIndex]) check('工具约束', requests[chatIndex].tools.length === 1, '普通问答必须只提供能力说明工具');
   const sent = JSON.stringify(requests);
   const returned = JSON.stringify(reply ?? error ?? null);
   check('隐私', !secrets.test(sent) && !(turn.localOnly ?? []).some(s => sent.includes(s)), '模型请求含有不应外发的内容');
@@ -199,7 +240,7 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
 }
 
 /** 依次执行，各轮共用计数。运行期间会替换全局 fetch，不要并发调用。 */
-export async function runScenario({ turns, target = bookingTarget, id, category, title }: Scenario): Promise<Result> {
+export async function runScenario({ turns, createTarget, target = createTarget?.() ?? bookingTarget, id, category, title }: Scenario): Promise<Result> {
   const calls: Calls = { model: 0, tool: 0, matrix: 0, quote: 0, blockedNetwork: 0 };
   const failures: Result['failures'] = [];
   let checks = 0;

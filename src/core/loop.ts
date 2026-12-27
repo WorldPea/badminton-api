@@ -35,7 +35,9 @@ export function history(raw: unknown) {
 /** signal 由用户停止或断开连接触发。中断后取消模型请求，不再执行工具，并抛出 signal.reason，不当成模型故障。 */
 export async function runAgent<Reply, Name extends string = string>(
   settings: AgentSettings, rawMessages: unknown, session: AgentSession<Reply, Name>,
-  { send = fetch, trace = localTrace(), signal }: { send?: typeof fetch; trace?: TraceSink; signal?: AbortSignal } = {},
+  { send = fetch, trace = localTrace(), signal, deadline }: {
+    send?: typeof fetch; trace?: TraceSink; signal?: AbortSignal; deadline?: AbortSignal;
+  } = {},
 ): Promise<Reply> {
   const start = startTrace(trace);
   const endRequest = start();
@@ -44,18 +46,18 @@ export async function runAgent<Reply, Name extends string = string>(
   let failure: TraceOutcome = 'invalid_input';
   /** 期限和中断优先于当前阶段的分类。 */
   const outcome = () => signal?.aborted ? 'aborted' : deadline?.aborted ? 'timeout' : failure;
-  let deadline: AbortSignal | undefined;
   try {
     const messages: AgentMessage<Name>[] = [
       { role: 'system', content: session.instructions }, ...history(rawMessages),
     ];
-    deadline = AbortSignal.timeout(30_000);
+    deadline ??= AbortSignal.timeout(30_000);
     const cancel = signal ? AbortSignal.any([deadline, signal]) : deadline;
     const ids = new Set<string>();
     const { badReply = defaultBadReply, unavailable } = session;
     for (let round = 0; round < 3; round++) {
       failure = 'error';
       signal?.throwIfAborted();
+      if (deadline.aborted) throw new AgentLoopError('timeout');
       const tools = session.tools();
       rounds = round + 1;
 
@@ -66,7 +68,7 @@ export async function runAgent<Reply, Name extends string = string>(
       const choose = round === 0 && session.onText ? chooseToolOrText : chooseTool;
       let choice: ToolCall<Name> | { text: string };
       try {
-        choice = await choose(settings, messages, tools, cancel, send, { badReply, unavailable }, reported => {
+        choice = await choose(settings, messages, tools, cancel, send, { badReply, unavailable, strictToolReply: session.strictToolReply }, reported => {
           failure = 'bad_reply';
           usage = reported;
         }, session.onPartial);

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { Credentials } from './mtop.ts';
 import type { Plan } from './select.ts';
@@ -63,29 +64,100 @@ export function ensureDataDir(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 }
 
+/** 默认计划允许多个窗口，具体提交模式的附加限制由订场入口检查。 */
+export function selectionFields(windows: unknown, courts: unknown, courtsNeeded: unknown): Plan {
+  if (!Array.isArray(windows) || !windows.length) throw new Error('缺少有效时段');
+  for (const w of windows) {
+    if (!Array.isArray(w) || w.length !== 2 ||
+        !w.every(t => typeof t === 'string' && /^([01]\d|2[0-3]):00$/.test(t)) || w[0] >= w[1]) {
+      throw new Error('时间窗口必须为正向整点时段');
+    }
+  }
+  if (new Set(windows.map(w => w.join('-'))).size !== windows.length) throw new Error('时段重复');
+  if (!Array.isArray(courts) || !courts.length || courts.some(c => typeof c !== 'string' || !c || c.trim() !== c) ||
+      new Set(courts).size !== courts.length || typeof courtsNeeded !== 'number' ||
+      !Number.isSafeInteger(courtsNeeded) || courtsNeeded < 1 || courtsNeeded > courts.length) {
+    throw new Error('请核对场地列表和所需块数，场地不能重复');
+  }
+  return { windows: [...windows], courts: [...courts], courtsNeeded };
+}
+
+export function checkRelease(daysBefore: unknown, time: unknown): asserts daysBefore is number {
+  if (typeof daysBefore !== 'number' || !Number.isSafeInteger(daysBefore) || daysBefore < 0 || daysBefore > 14 ||
+      typeof time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(time)) throw new Error('开售时间无效');
+}
+
+/** 旧版默认配置也能保存 HH:mm。只在读取和保存配置时补零秒。 */
+export function configTime(time: string): string {
+  return typeof time === 'string' && /^\d{2}:\d{2}$/.test(time) ? time + ':00' : time;
+}
+
+export function checkSnipeMargin(ms: unknown): asserts ms is number | undefined {
+  if (ms !== undefined && (typeof ms !== 'number' || !Number.isSafeInteger(ms) || Math.abs(ms) > 1000)) {
+    throw new Error('首发提前量应为 -1000 到 1000 之间的整数毫秒');
+  }
+}
+
+const object = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function validatedConfig(config: AppConfig): AppConfig {
+  if (!object(config) || !object(config.release) || !object(config.plan)) throw new Error('预约配置格式错误');
+  if (![config.stadiumId, config.propertyValueId, config.pollIntervalMs, config.maxPrice].every(n => Number.isSafeInteger(n) && n > 0))
+    throw new Error('场馆标识、轮询间隔和原价上限必须是正整数');
+  if (typeof config.contactMobile !== 'string' || (config.contactMobile && !/^1[3-9]\d{9}$/.test(config.contactMobile)))
+    throw new Error('手机号格式不对');
+  if (config.cardPay !== undefined && typeof config.cardPay !== 'boolean') throw new Error('储值卡开关必须是布尔值');
+  for (const key of ['restoreProxy', 'serverChanKey'] as const) {
+    if (config[key] !== undefined && typeof config[key] !== 'string') throw new Error(`${key} 必须是字符串`);
+  }
+  const { windows, courts, courtsNeeded } = config.plan;
+  selectionFields(windows, courts, courtsNeeded);
+  const { daysBefore, time, tzOffset } = config.release;
+  const normalized = configTime(time);
+  checkRelease(daysBefore, normalized);
+  if (typeof tzOffset !== 'string' || !/^[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00)$/.test(tzOffset)) throw new Error('场馆时区无效');
+  checkSnipeMargin(config.snipeMarginMs);
+  return normalized === time ? config : { ...config, release: { ...config.release, time: normalized } };
+}
+
 export function loadConfig(): AppConfig {
   ensureDataDir();
   if (!fs.existsSync(CONFIG_PATH)) {
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', { mode: 0o600 });
-    return { ...DEFAULT_CONFIG };
+    saveConfig(DEFAULT_CONFIG);
+    return structuredClone(DEFAULT_CONFIG);
   }
-  const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as Partial<AppConfig>;
-  return {
+  const source = fs.readFileSync(CONFIG_PATH, 'utf8');
+  let raw: Partial<AppConfig>;
+  try { raw = JSON.parse(source); } catch { throw new Error('预约配置 JSON 格式错误'); }
+  if (!object(raw) || (raw.plan !== undefined && !object(raw.plan)) ||
+      (raw.release !== undefined && !object(raw.release))) throw new Error('预约配置格式错误');
+  const config = {
     ...DEFAULT_CONFIG,
     ...raw,
     plan: { ...DEFAULT_CONFIG.plan, ...(raw.plan ?? {}) },
     release: { ...DEFAULT_CONFIG.release, ...(raw.release ?? {}) },
   };
+  return validatedConfig(config);
 }
 
 export function saveConfig(config: AppConfig): void {
+  const checked = validatedConfig(config);
   ensureDataDir();
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+  const tmp = `${CONFIG_PATH}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(checked, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, CONFIG_PATH);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 export function loadCredentials(): Credentials | null {
   if (!fs.existsSync(CREDENTIALS_PATH)) return null;
-  const raw = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')) as Credentials;
+  let raw: Credentials;
+  try { raw = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')); }
+  catch { throw new Error('本地登录信息读取失败，请检查文件或重新导入'); }
+  if (!object(raw)) return null;
   if (!raw.xCentreToken || !raw.c) return null;
   return raw;
 }

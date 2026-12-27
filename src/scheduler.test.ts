@@ -549,13 +549,66 @@ test('结果未知的任务须确认核对过才能移除，查到付款结果�
     if (status === 'UNPAID') assert.throws(() => s.remove('paid'), /结果未知/);
   }
   s.observeOrder({ orderId: 'o2', status: 'CLOSED' });
-  assert.equal(s.list().find(t => t.id === 'paid')!.paymentUnknown, true, '只在内存里判断，不改落盘的记录');
+  assert.equal(s.list().find(t => t.id === 'paid')!.paymentUnknown, false);
   s.remove('paid');
   s.remove('closed');
   s.remove('sent', true);
   assert.deepEqual(s.view(), []);
   assert.throws(() => again('2099-12-18'), /已有/, '有订单的记录只是隐藏');
   for (const date of ['2099-12-17', '2099-12-19']) s.cancel(again(date).id);
+});
+
+test('实时查单仅同步已支付的原单，重启不再提示未知，超时证据和同日保护仍在', ctx => {
+  const file = tasksFile();
+  const { getApi, notify, seen } = fakeDeps();
+  const original = {
+    ...input({ date: '2099-12-26', confirm: true, accountKey: 'first' }), id: 'paid', createdAt: 1,
+    status: 'success', attempts: 1, creatingAt: 2, finishedAt: 3, price: 50000, orderId: 'o1', paymentUnknown: true,
+    message: '已建单，支付结果待核对', logs: [{ at: 3, text: '储值卡支付待核对（系统超时）' }],
+  };
+  const other = { ...original, id: 'other', orderId: 'o2', date: '2099-12-27' };
+  fs.writeFileSync(file, JSON.stringify([original, other]));
+  const deps = { getApi, notify, tasksPath: file };
+  const s = new Scheduler(deps);
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const status of ['UNPAID', 'PROCESSING', 'UNKNOWN']) s.observeOrder({ orderId: 'o1', status });
+  s.observeOrder({ orderId: 'other-order', status: 'PAID' });
+  assert.deepEqual(saved(), [original, other]);
+  const paid = { orderId: 'o1', status: 'PAID', payment: 44000 };
+  s.observeOrder(paid);
+  const expected = { ...original, paymentUnknown: false, message: '查单确认已支付，实付 ¥440' };
+  assert.deepEqual(saved(), [expected, other]);
+  const recovered = new Scheduler(deps);
+  assert.deepEqual(recovered.view(), [expected, other]);
+  const saves = ctx.mock.method(fs, 'renameSync');
+  recovered.observeOrder(paid);
+  recovered.observeOrder({ orderId: 'o1', status: 'UNPAID' });
+  assert.equal(saves.mock.callCount(), 0);
+  assert.deepEqual(saved(), [expected, other]);
+  assert.throws(() => recovered.create(input({ date: original.date, confirm: true, accountKey: 'first' })), /已有/);
+  assert.throws(() => recovered.remove(other.id), /结果未知/);
+  recovered.remove(original.id);
+  assert.equal(saved()[0].hidden, true);
+  recovered.observeOrder({ ...paid, refundStatus: 'FULLY' });
+  assert.deepEqual(saved(), [other], '隐藏的订单全额退款后仍按原规则解除同日保护');
+  assert.deepEqual(seen.calls, []);
+});
+
+test('同步已支付结果落盘失败时保留待核对状态，下次查单能够重新保存', ctx => {
+  const file = tasksFile();
+  const { getApi, notify } = fakeDeps();
+  const task = { ...input(), id: 'paid', createdAt: 1, status: 'success', attempts: 1,
+    orderId: 'o1', paymentUnknown: true, message: '支付待核对', logs: [{ at: 1, text: '支付超时' }] };
+  fs.writeFileSync(file, JSON.stringify([task]));
+  const s = new Scheduler({ getApi, notify, tasksPath: file });
+  const paid = { orderId: 'o1', status: 'PAID' };
+  const fail = ctx.mock.method(fs, 'renameSync', () => { throw new Error('保存失败'); });
+  assert.throws(() => s.observeOrder(paid), /保存失败/);
+  fail.mock.restore();
+  assert.deepEqual(s.list(), [task]);
+  assert.throws(() => s.remove(task.id), /结果未知/);
+  s.observeOrder(paid);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [{ ...task, paymentUnknown: false, message: '查单确认已支付' }]);
 });
 
 test('周六预约从整页备单到支付，超卡价只产生待付单，未知结果停止', async ctx => {

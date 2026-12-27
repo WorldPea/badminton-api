@@ -149,9 +149,10 @@
   async function listTasks(date, cancel = false) {
     const { tasks: all } = await api('/api/tasks');
     const tasks = all.filter(t => !date || t.date === date);
-    const pending = tasks.filter(isUnknownTask);
+    const pending = tasks.filter(needsAttention);
     const active = tasks.filter(isActiveTask);
-    const lines = pending.map(t => `${t.date} · ${t.paymentUnknown ? '支付' : '建单'}结果未知，请先核对原订单，勿重复提交。`);
+    const lines = pending.map(t => cancelUnconfirmed(t) ? `${t.date} · ${t.message}`
+      : `${t.date} · ${t.paymentUnknown ? '支付' : '建单'}结果未知，请先核对原订单，勿重复提交。`);
     lines.push((date ? date + ' · ' : '') + (active.length ? `当前有 ${active.length} 个进行中的任务` : '当前没有等待或运行中的任务。'));
     for (const task of active) {
       const watch = task.mode === 'watch';

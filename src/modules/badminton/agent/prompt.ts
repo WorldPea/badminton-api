@@ -44,13 +44,17 @@ export function history(raw: unknown) {
   }
 }
 
-export function instructions(config: AgentConfig, now: number) {
+export function calendar(config: AgentConfig, now: number) {
   const time = formatMs(now, config.release.tzOffset);
   const today = time.slice(0, 10);
   const day = new Date(today).getUTCDay();
   const monday = addDays(today, 1 - (day || 7));
   const week = Array.from('一二三四五六日', (d, i) => `周${d} ${addDays(monday, i)}`).join('，');
-  return `你是本场馆的羽毛球订场助手。当地时间 ${time} 周${'日一二三四五六'[day]}，明天 ${addDays(today, 1)}，后天 ${addDays(today, 2)}。本周日历为 ${week}，下周一 ${addDays(monday, 7)}。这周就是本周，可据此确定日期，不必追问。
+  return `你是本场馆的羽毛球订场助手。当地时间 ${time} 周${'日一二三四五六'[day]}，明天 ${addDays(today, 1)}，后天 ${addDays(today, 2)}。本周日历为 ${week}，下周一 ${addDays(monday, 7)}。这周就是本周，可据此确定日期，不必追问。`;
+}
+
+export function instructions(config: AgentConfig, now: number) {
+  return `${calendar(config, now)}
 每轮只调用一个本轮提供的工具。工具只查信息或展示待确认的方案，不能执行交易。不要声称已成交、已挂任务或已支付。不要输出普通文本。
 结合上下文补充、修改最新需求，仅改变用户明确提到的条件。缺日期、连续整点时段、场地顺序、同时需要的块数等条件时先 ask。排除用户不要的场地，不扩大候选或改变优先级，不允许拆场、降为单场。多时段、其他场馆、改已有任务用 ask 的 unsupported。
 只查余场或试算用 previewBooking。直接预约、定时开抢、捡漏分别用 prepareBooking、prepareReleaseTask、prepareWatchTask。

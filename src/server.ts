@@ -3,6 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sessionHeader, sessionId } from './core/session.ts';
+import { runtime, runtimeLabel } from './core/runtime.ts';
 import { loadModules, type BusinessModule } from './modules.ts';
 
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -121,7 +122,9 @@ function serveStatic(res: http.ServerResponse, pathname: string): void {
   });
 }
 
+let stopping = false;
 const server = http.createServer(async (req, res) => {
+  if (stopping) return json(res, 503, { error: '服务正在停止' });
   const url = new URL(req.url ?? '/', `http://${HOST}:${PORT}`);
 
   if (!url.pathname.startsWith('/api/')) return serveStatic(res, url.pathname);
@@ -156,6 +159,7 @@ const server = http.createServer(async (req, res) => {
     const handler = mod?.routes?.[key];
     if (!handler) return json(res, 404, { error: '没有这个接口' });
     const body = req.method === 'POST' ? await readBody(req) : {};
+    if (stopping) return json(res, 503, { error: '服务正在停止' });
     json(res, 200, await handler(body, url));
   } catch (error) {
     const { status, message } = failure(error, mod);
@@ -163,6 +167,42 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`open http://${HOST}:${PORT}`);
+const runtimes = enabled.flatMap(mod => mod.prepare ? [mod.prepare()] : []);
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  for (const runtime of runtimes) runtime.stop();
+  server.close(() => process.exit(0));
+}
+
+function release() {
+  for (const runtime of runtimes) runtime.release();
+}
+
+function listenFailed(error: Error): never {
+  release();
+  throw error;
+}
+
+server.once('error', listenFailed);
+server.once('listening', () => {
+  server.off('error', listenFailed);
+  for (const runtime of runtimes) runtime.start();
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  server.once('close', () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    if (!stopping) for (const runtime of runtimes) runtime.stop();
+    release();
+  });
+  const address = server.address();
+  console.log(`open http://${HOST}:${address && typeof address === 'object' ? address.port : PORT}`);
+  console.log(`[运行版本] ${runtimeLabel(runtime)}`);
 });
+try {
+  server.listen(PORT, HOST);
+} catch (error) {
+  release();
+  throw error;
+}

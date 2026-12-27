@@ -1,20 +1,36 @@
 import {
   addDays, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch, watchAnchorMs, watchCutoffBeforeStartMs,
 } from '../../../shared/time.ts';
+import { yuanToCents } from '../../../shared/money.ts';
 import { badReply, questions } from './prompt.ts';
 import type { AgentConfig, BookingDraft, BookingParams, JsonObject } from './types.ts';
 
 export { badReply, questions } from './prompt.ts';
 export type { BookingParams } from './types.ts';
 
+export const startedWindow = '目标时段已开始，请换一个时间。';
+
 export function validDate(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     Number.isFinite(Date.parse(value)) && addDays(value, 0) === value;
 }
 
+export function validWindow(value: unknown): value is [string, string] {
+  return Array.isArray(value) && value.length === 2 &&
+    value.every(t => typeof t === 'string' && /^(0[89]|1\d|2[0-3]):00$/.test(t)) && value[0] < value[1];
+}
+
+export function validCourts(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length &&
+    value.every(c => typeof c === 'string' && /^(A([1-9]|10)|B[1-7]|V[1-3])$/.test(c));
+}
+
 export function checkMaxPrice(value: unknown, config: AgentConfig): asserts value is number {
-  if (typeof value !== 'number' || !(value > 0 && value <= config.maxPrice / 100) || Math.round(value * 100) / 100 !== value)
+  try {
+    yuanToCents(value, config.maxPrice);
+  } catch {
     throw new Error(`原价上限需大于 0 且不超过 ${config.maxPrice / 100} 元，最多两位小数。`);
+  }
 }
 
 /**
@@ -29,19 +45,16 @@ export function makeDraft(input: JsonObject, config: AgentConfig, now: number): 
   if ((action !== 'book' && action !== 'preview' && action !== 'release' && action !== 'watch') ||
       Object.keys(input).some(k => !keys.includes(k))) throw new Error(badReply);
   if (!validDate(date)) throw new Error(questions.date);
-  if (!Array.isArray(window) || window.length !== 2 ||
-      !window.every(t => typeof t === 'string' && /^(0[89]|1\d|2[0-3]):00$/.test(t)) ||
-      window[0] >= window[1]) throw new Error(questions.window);
-  if (!Array.isArray(courts) || !courts.length || new Set(courts).size !== courts.length ||
-      !courts.every(c => typeof c === 'string' && /^(A([1-9]|10)|B[1-7]|V[1-3])$/.test(c))) throw new Error(questions.courts);
+  if (!validWindow(window)) throw new Error(questions.window);
+  if (!validCourts(courts)) throw new Error(questions.courts);
   if (typeof courtsNeeded !== 'number' || !Number.isInteger(courtsNeeded) ||
       courtsNeeded < 1 || courtsNeeded > Math.min(4, courts.length)) throw new Error(questions.courtsNeeded);
   if (maxPrice !== undefined) checkMaxPrice(maxPrice, config);
 
   const tz = config.release.tzOffset;
   const start = epochOf(date, window[0], tz);
-  if (start <= now) throw new Error('目标时段已开始，请换一个时间。');
-  const params: BookingParams = { date, window: window as [string, string], courts, courtsNeeded };
+  if (start <= now) throw new Error(startedWindow);
+  const params: BookingParams = { date, window, courts, courtsNeeded };
   if (maxPrice !== undefined) params.maxPrice = maxPrice;
   let timing = '';
   let expiresAt = start;

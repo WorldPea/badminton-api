@@ -69,6 +69,12 @@ function createSyntheticRepo(options: { withSensitiveUntracked?: boolean } = {})
 
   writeFile(repo, 'src/server.ts', "import { label } from './sub dir/helper with space.ts';\nexport const entry: string = label;\n");
   writeFile(repo, 'src/cli.ts', "export function runCli(arg: string): string { return arg; }\n");
+  writeFile(repo, 'src/executionOwner.ts', "export const owner = 'test';\n");
+  writeFile(repo, 'src/reviewExecution.ts', "export const review = 'test';\n");
+  writeFile(repo, 'src/core/diagnostics.ts', "export const redact = () => '';\n");
+  writeFile(repo, 'src/core/runtime.ts', "export const runtime = {};\n");
+  writeFile(repo, 'src/modules/badminton/bookingRequest.ts', "export const plan = {};\n");
+  writeFile(repo, 'src/shared/money.ts', "export const cents = () => 1;\n");
   writeFile(repo, 'src/util.ts', "export const ok: boolean = true;\n");
   writeFile(repo, 'src/sub dir/helper with space.ts', "export const label: string = 'ready';\n");
   writeFile(repo, 'src/trace/page/index.html', '<!doctype html><title>追踪</title>\n');
@@ -117,6 +123,7 @@ function createSyntheticRepo(options: { withSensitiveUntracked?: boolean } = {})
     ], null, 2) + '\n');
     writeFile(repo, 'data/orders.jsonl', '{"orderId":"2026122200000000000001"}\n');
     writeFile(repo, 'data/.DS_Store', 'junk');
+    writeFile(repo, 'data/.booking-executor/server-test', 'private-host');
     writeFile(repo, 'data/cache.tmp', 'tmp');
     writeFile(repo, 'data/handoff/inside-data.md', 'secret handoff in data');
     writeFile(repo, 'data/agent.local.json', '{"apiKey":"sk-insideData1234567890"}');
@@ -153,6 +160,12 @@ function unzipToTemp(zipPath: string): string {
   return dir;
 }
 
+function checkBuildInfo(repo: string, pkgDir: string, dirty: boolean) {
+  const revision = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+  const info = JSON.parse(fs.readFileSync(path.join(pkgDir, 'build-info.json'), 'utf8'));
+  assert.deepEqual(info, { version: '0.1.0', revision, dirty });
+}
+
 test('pack.sh 默认包产物清单、CRLF、执行权限与解压后 node --check', { skip: packSkipReason }, (t) => {
   const repo = createSyntheticRepo({ withSensitiveUntracked: true });
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
@@ -169,16 +182,24 @@ test('pack.sh 默认包产物清单、CRLF、执行权限与解压后 node --che
 
   const pkgDir = path.join(extracted, 'badminton-api');
   const files = walkRel(pkgDir);
+  checkBuildInfo(repo, pkgDir, true);
   assert.deepEqual(files, [
     'MANUAL.md',
     'README.md',
+    'build-info.json',
     'import-login-mac.command',
     'import-login-windows.bat',
     'package.json',
     'public/index.html',
     'public/sub/app.js',
     'src/cli.ts',
+    'src/core/diagnostics.ts',
+    'src/core/runtime.ts',
+    'src/executionOwner.ts',
+    'src/modules/badminton/bookingRequest.ts',
+    'src/reviewExecution.ts',
     'src/server.ts',
+    'src/shared/money.ts',
     'src/sub dir/helper with space.ts',
     'src/trace/page/index.html',
     'src/util.ts',
@@ -220,6 +241,9 @@ test('pack.sh 干净仓库不带 -dirty 后缀', { skip: packSkipReason }, (t) =
   const zips = fs.readdirSync(path.join(repo, 'dist')).filter((f) => f.endsWith('.zip'));
   assert.equal(zips.length, 1);
   assert.match(zips[0], /^badminton-api-0\.1\.0-[0-9a-f]+\.zip$/);
+  const extracted = unzipToTemp(path.join(repo, 'dist', zips[0]));
+  t.after(() => fs.rmSync(extracted, { recursive: true, force: true }));
+  checkBuildInfo(repo, path.join(extracted, 'badminton-api'), false);
 });
 
 test('pack.sh 硬检查拦截含空格路径、新增子目录中的敏感信息与禁止文件', { skip: packSkipReason }, (t) => {
@@ -294,7 +318,9 @@ test('pack.sh 硬检查拦截含空格路径、新增子目录中的敏感信息
 });
 
 test('pack.sh 入口文件缺失或未跟踪时直接失败且不产出坏包', { skip: packSkipReason }, (t) => {
-  for (const missing of ['src/server.ts', 'src/cli.ts', 'public/index.html', 'packaging/start-windows.bat']) {
+  for (const missing of ['src/server.ts', 'src/cli.ts', 'src/executionOwner.ts', 'src/reviewExecution.ts',
+    'src/core/diagnostics.ts', 'src/core/runtime.ts', 'src/modules/badminton/bookingRequest.ts', 'src/shared/money.ts',
+    'public/index.html', 'packaging/start-windows.bat']) {
     const repo = createSyntheticRepo({ withSensitiveUntracked: false });
     t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
 
@@ -331,9 +357,11 @@ test('pack.sh --full 包含 data/docs/测试并取消包内等待任务，同时
   const pkgDir = path.join(extracted, 'badminton-api');
   const files = walkRel(pkgDir);
 
+  checkBuildInfo(repo, pkgDir, true);
   assert.equal(files.includes('data/credentials.json'), true);
   assert.equal(files.includes('data/config.json'), true);
   assert.equal(files.includes('data/tasks.json'), true);
+  assert.ok(!files.some(name => name.includes('.booking-executor')));
   assert.equal(files.includes('docs/guide.md'), true);
   assert.equal(files.includes('docs/screenshot.png'), true);
   assert.equal(files.includes('src/sample.test.ts'), true);
@@ -454,6 +482,8 @@ test('mac .command 脚本在含空格和中文路径下语法、Node 版本检�
   writeFile(fakeBin, 'caffeinate', `#!/bin/bash\necho "CAFF:$PWD:$*" >> ${JSON.stringify(logFile)}\nexit 0\n`);
   fs.chmodSync(path.join(fakeBin, 'open'), 0o755);
   fs.chmodSync(path.join(fakeBin, 'caffeinate'), 0o755);
+  writeFile(fakeBin, 'curl', '#!/bin/bash\nexit 1\n');
+  fs.chmodSync(path.join(fakeBin, 'curl'), 0o755);
 
   const installFakeNode = (script: string) => {
     const p = path.join(fakeBin, 'node');
@@ -534,4 +564,36 @@ test('Windows .bat 脚本静态核查：UTF-8、含空格中文路径保护、No
   assert.match(startBat, /端口 8790 已被其他程序占用/);
   assert.match(importBat, /if not "%~1"=="" set "HAR_FILE=%~f1"/);
   assert.match(importBat, /node src\/cli\.ts token --from-har "%HAR_FILE%"/);
+});
+
+if (process.platform === 'win32') test('Windows .bat 在中文空格路径调用正确入口，端口冲突时停止', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'court-bat-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, '羽毛球 订场 测试');
+  for (const name of ['start-windows.bat', 'import-login-windows.bat']) {
+    const text = fs.readFileSync(path.join(REPO_ROOT, 'packaging', name), 'utf8');
+    writeFile(app, name, text.replace(/\r?\n/g, '\r\n'));
+  }
+  // 由 cmd.exe 实际运行启动器。端口探测和两个入口均在临时目录模拟。
+  writeFile(app, 'probe.cjs', 'require("node:http").get = () => process.exit(Number(process.env.PROBE_EXIT));');
+  const log = 'require("node:fs").writeFileSync("argv.json", JSON.stringify(process.argv.slice(1)));';
+  writeFile(app, 'src/server.ts', log);
+  writeFile(app, 'src/cli.ts', log);
+  const har = path.join(root, '模拟 登录.har');
+  writeFile(root, path.basename(har), '{}');
+  const run = (entry: string, probe: number) => {
+    writeFile(root, 'run.cmd', `@echo off\r\ncall "%APP_DIR%\\${entry}" "%HAR_FILE%"\r\nexit /b %errorlevel%\r\n`);
+    const result = spawnSync('cmd.exe', ['/d', '/c', 'run.cmd'], {
+      cwd: root, input: '\r\n', timeout: 10000, encoding: 'utf8',
+      env: { ...process.env, CI: '1', APP_DIR: app, HAR_FILE: har, PROBE_EXIT: String(probe), NODE_OPTIONS: '--require=./probe.cjs' },
+    });
+    assert.equal(result.status, probe === 20 ? 1 : 0, result.stderr);
+  };
+  const argv = path.join(app, 'argv.json');
+  run('start-windows.bat', 20);
+  assert.equal(fs.existsSync(argv), false);
+  run('start-windows.bat', 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(argv, 'utf8')), [path.join(app, 'src/server.ts')]);
+  run('import-login-windows.bat', 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(argv, 'utf8')), [path.join(app, 'src/cli.ts'), 'token', '--from-har', har]);
 });

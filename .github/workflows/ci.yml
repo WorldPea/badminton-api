@@ -31,5 +31,33 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm run typecheck
+      - name: 准点抢场的校时、预取与建单时序回归
+        run: node --test src/schedulerContract.test.ts src/snipe.test.ts src/prefetch.test.ts src/requestObservation.test.ts src/replay.test.ts src/reviewSummary.test.ts
+      - name: UTC 和东八区的网页时刻一致性
+        if: matrix.node == '24'
+        run: |
+          TZ=UTC node --test src/web.test.ts src/agentSessionWeb.test.ts src/agentStreamWeb.test.ts src/bookingPageContract.test.ts
+          TZ=Asia/Shanghai node --test src/web.test.ts src/agentSessionWeb.test.ts src/agentStreamWeb.test.ts src/bookingPageContract.test.ts
       - run: npm test
       - run: npm run eval
+      - name: 默认分发包的清单、隐私和隔离启动
+        run: |
+          bash scripts/pack.sh
+          node scripts/verify-package.mjs dist/badminton-api-*.zip
+
+  launchers:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: 在原生系统运行启动脚本和端口检查
+        run: node --test --test-name-pattern='mac \.command|Windows \.bat|启动脚本端口检测' src/pack.test.ts

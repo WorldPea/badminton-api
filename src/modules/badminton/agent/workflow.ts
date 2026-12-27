@@ -1,4 +1,5 @@
 import { questions } from './prompt.ts';
+import { numberOf, watchGap } from './semantics.ts';
 import type { CardCondition, Inventory, Workflow } from './types.ts';
 
 /**
@@ -152,6 +153,14 @@ export function readWorkflow(messages: { role: string; content: string }[]): Wor
     if (role !== 'user') return;
     const clauses = clausesOf(content);
     const signals = signalsOf(clauses);
+    const gaps = clauses.flatMap(c => watchGap.exec(c)?.[1] ?? []);
+    if (gaps.length) {
+      const conflict = gaps.length !== 1 || !signals.book || signals.mode === 'unclear' || signals.mode === 'query' ||
+        clauses.some(c => onlyQuery.test(c) || onlyLook.test(c) || taskPause.test(c) || question.test(c) ||
+          c.match(noBook) || c.match(noTask) || /举例|比如|例如|假设|如果我说|引用|取消|撤销|[“”「」"']/.test(c));
+      signals.mode = conflict ? 'unclear' : 'conditional';
+      signals.watch = !conflict;
+    }
     let card = cardOf(clauses);
     if (card === undefined && messages[i - 1]?.content === questions.cardPrice) {
       const answer = /^(?:整单)?¥?(\d+(?:\.\d{1,2})?)(?:元|块钱?)?$/.exec(clauses.join(''));
@@ -162,6 +171,8 @@ export function readWorkflow(messages: { role: string; content: string }[]): Wor
       // “帮我订两块”之后补一句“不够就捡漏”，仍保留订场分支。
       if (mode === 'conditional' && flow.mode !== 'query' && flow.mode !== 'unclear') branches.book ||= flow.book;
       flow = { ...flow, mode, ...branches };
+      if (gaps.length === 1 && flow.watch) flow.shortBy = numberOf(gaps[0]);
+      else delete flow.shortBy;
     }
     flow.latest = mode !== undefined;
     if (card !== undefined) flow.card = card ?? undefined;

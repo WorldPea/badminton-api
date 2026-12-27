@@ -17,7 +17,7 @@
     "cancel": "node src/cli.ts cancel",
     "token-watch": "node src/tokenWatch.ts --interval 300",
     "test": "node --test src/*.test.ts",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.web.json",
     "eval": "node src/eval/cli.ts",
     "eval:live": "node src/eval/live/cli.ts",
     "trace-view": "node src/trace/viewer.ts",

@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { orderTail, redact } from './core/diagnostics.ts';
 import type { Api, MatrixCourt, OptimumDiscountResult, OrderInfo, RefundPreview } from './api.ts';
 import type { AppConfig } from './config.ts';
 import { LoginExpiredError, MtopError } from './mtop.ts';
@@ -139,6 +141,13 @@ export function createMatrixFetcher(
     }
     return records;
   };
+}
+
+/** 网页与 CLI 共用登录账号标识，不能用下单预留手机号代替。 */
+export async function bookingAccountKey(api: Api): Promise<string> {
+  const { mobile } = await api.myInfo();
+  if (!mobile) throw new OrderRefusedError('无法确认当前订场账号，请先核对登录态');
+  return createHash('sha256').update(String(mobile)).digest('hex');
 }
 
 /** 当前登录账号的标识（打码手机号，如 186****1234）；查不到返回 undefined，不影响下单记录 */
@@ -421,7 +430,7 @@ export async function placeOrder(
     placed.persistenceError = (error as Error)?.message || '订单记录未能保存';
     return placed;
   }
-  recordOutcome(step, `建单成功 ${order.orderId}（${order.status} ${money(order.price)}）`);
+  recordOutcome(step, `建单成功 ${orderTail(order.orderId)}（${order.status} ${money(order.price)}）`);
   if (card) placed.cardPay = await payByCard(api, order, card, step, maxCardPayment);
   return placed;
 }
@@ -487,7 +496,7 @@ export function watchHotFrom(date: string, plan: Plan, tzOffset: string): number
   return earliest - 36 * 3600_000;
 }
 
-/** 抢到后的通知：日期带星期、场地号、付款情况、订单号，方便直接转发组局和对账 */
+/** 通知只显示订单尾号。 */
 export function orderNotice(
   date: string,
   selection: Selection,
@@ -498,7 +507,7 @@ export function orderNotice(
   const courts = selection.plans.map((p) => p.court).join('、');
   return {
     title: placed.cardPay?.paid ? '抢到并已付款' : '建单成功',
-    text: `${date.slice(5)} 周${week} ${selection.window.join('-')} · ${courts}｜${paymentNote(placed, deadline)}｜订单 ${placed.order.orderId}`,
+    text: redact(`${date.slice(5)} 周${week} ${selection.window.join('-')} · ${courts}｜${paymentNote(placed, deadline)}｜订单 ${orderTail(placed.order.orderId)}`),
   };
 }
 
@@ -689,8 +698,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
             if (!row.curUserOrder) continue;
             if (!ownOrderLogged) {
               ownOrderLogged = true;
-              const json = JSON.stringify(row.curUserOrder).replace(/1[3-9]\d{9}/g, (m) => maskMobile(m));
-              o.log(`首次看到 curUserOrder（手机号已打码）：${json}`);
+              o.log('首次看到本人订单，核对是否与目标时段重叠');
             }
             const s = toMinutes(row.startTime);
             const e = toMinutes(row.endTime);

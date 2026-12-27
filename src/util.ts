@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { loadConfig } from './config.ts';
+import { redact } from './core/diagnostics.ts';
 
 export {
   addDays, dateFromMs, defaultWatchUntil, epochOf, formatMs, isWeekend, releaseEpoch,
@@ -62,6 +63,8 @@ type NotifyDeps = {
 };
 
 export function notify(title: string, text: string, deps: NotifyDeps = {}): void {
+  title = redact(title);
+  text = redact(text);
   const platform = deps.platform ?? process.platform;
   if (platform === 'darwin') {
     const run = deps.execFileSync ?? execFileSync;
@@ -95,11 +98,11 @@ function pushWeChat(title: string, text: string): void {
     body: new URLSearchParams({ title: title.replace(/\s+/g, ' ').slice(0, 32), desp: text }),
     signal: AbortSignal.timeout(10_000),
   })
-    .then((r) => r.json() as Promise<{ code?: number; message?: string }>)
+    .then((r) => r.json() as Promise<{ code?: number }>)
     .then((r) => {
-      if (r.code !== 0) console.error(`微信推送失败：${r.message ?? JSON.stringify(r)}`);
+      if (r.code !== 0) console.error('微信推送未成功，请核对推送配置');
     })
-    .catch((error: Error) => console.error(`微信推送失败：${error.message}`));
+    .catch(() => console.error('微信推送请求失败'));
 }
 
 type BeepChild = {
@@ -132,10 +135,10 @@ export function beep(deps: BeepDeps = {}): void {
 
 export function log(message: string): void {
   const now = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  console.log(`${now}  ${message}`);
+  console.log(`${now}  ${redact(message)}`);
 }
 
 export function fail(message: string): never {
-  console.error(`\n✗ ${message}`);
+  console.error(`\n✗ ${redact(message)}`);
   process.exit(1);
 }

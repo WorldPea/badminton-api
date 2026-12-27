@@ -180,7 +180,7 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
   config.saveCredentials({ xCentreToken: 'test', c: 'test', altySsoToken: 'test' });
   const { MtopClient, MtopError } = await load('mtop.ts');
   const writes: string[] = [];
-  const world = { status: 'UNPAID', create: 'ok', pay: 'ok', refund: undefined as unknown,
+  const world = { status: 'UNPAID', queryId: undefined as string | undefined, create: 'ok', pay: 'ok', refund: undefined as unknown,
     items: [{ subOrderId: 's1', refundMoney: 22000, refundStatus: 'NONE' }] };
   const refunds: unknown[] = [];
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('测试禁止联网'); });
@@ -195,7 +195,10 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
     if (api.endsWith('condition.check')) return { data: { isPass: true } };
     if (name === 'getTotalDiscountItems') return { data: { discountItems: [] } };
     if (name === 'optimumDiscountCalculate') return { data: { discountInOrderDetail: { originPrice: 25000, discountedPrice: 22000, discountItems: [{ discountType: 'CARDS', code: 'test' }] } } };
-    if (name === 'queryById') return { data: { order: { orderId: data.orderId, status: world.status } } };
+    if (name === 'queryById') {
+      if (world.status === 'timeout') throw new Error('查单超时');
+      return { data: { order: { orderId: world.queryId ?? data.orderId, status: world.status } } };
+    }
     if (/refund/i.test(name) && name !== 'startRefund') return { data: { result: world.items } };
     writes.push(name);
     if (name === 'create') {
@@ -220,6 +223,8 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
   const file = path.join(root, 'data/tasks.json');
   if (saved) fs.writeFileSync(file, JSON.stringify(saved));
   const mod = (await load('modules/badminton.ts')).createBadmintonModule();
+  const runtime = mod.prepare();
+  runtime.start();
   const post = async (route: string, body: Record<string, unknown>) => mod.routes['POST /api/' + route](body, new URL('http://localhost/'));
   const get = async (route: string) => mod.routes['GET /api/' + route.split('?')[0]]({}, new URL('http://localhost/api/' + route));
   const tasks = (): any[] => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
@@ -229,13 +234,53 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
   };
   t.after(async () => {
     await clear();
+    runtime.stop();
+    runtime.release();
     process.env.PATH = PATH;
     await new Promise(resolve => setTimeout(resolve, 550));
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { post, get, writes, refunds, tasks, clear, world, runForModel: (await load('core/permission.ts')).runForModel };
+  return { post, get, writes, refunds, tasks, clear, world, config, runForModel: (await load('core/permission.ts')).runForModel };
 }
 const base = { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
+
+test('网页修改默认条件不覆盖扩展字段，不允许非法字段或类型破坏原配置', async t => {
+  const { post, config } = await booking(t);
+  const current = config.loadConfig();
+  config.saveConfig({ ...current, plan: { ...current.plan, extra: true }, release: { ...current.release, extra: 3 } });
+  const initial = fs.readFileSync(config.CONFIG_PATH, 'utf8');
+  for (const patch of [
+    { windows: [['10:00', '10:00']] }, { windows: '10:00' }, { courts: ['B7'], courtsNeeded: 2 },
+    { courts: ['B7',' B7 '], courtsNeeded: 2 }, { courtsNeeded: '2' }, { courtsNeeded: [1] }, { courtsNeeded: null }, { daysBefore: 15 },
+    { daysBefore: false }, { time: '25:00:00' }, { contactMobile: 'invalid' },
+  ]) {
+    await assert.rejects(post('config', patch));
+    assert.equal(fs.readFileSync(config.CONFIG_PATH, 'utf8'), initial);
+  }
+  assert.equal((await post('config', { time: '07:20' })).config.release.time, '07:20:00');
+  const saved = await post('config', { windows: [['10:00', '12:00']], courts: ['B7'], courtsNeeded: 1, time: '07:00:35', daysBefore: 2 });
+  assert.deepEqual(config.loadConfig().plan, { windows: [['10:00', '12:00']], courts: ['B7'], courtsNeeded: 1, extra: true });
+  assert.equal(config.loadConfig().release.extra, 3);
+  assert.equal(saved.config.release.time, '07:00:35');
+  assert.equal(saved.config.cardPay, true);
+});
+
+test('网页试算与建单共用日期校验，挂任务时只转换一次整单和扣款上限', async t => {
+  const { post, writes, tasks } = await booking(t);
+  await assert.rejects(post('preview', { ...base, date: '2099-02-31' }), /日期/);
+  await assert.rejects(post('task', { ...base, mode: 'watch', until: '2099-02-31T09:00' }), /日期|截止/);
+  for (const mode of ['watch', 'release']) {
+    for (const cap of [500.01, 499.999]) {
+      await assert.rejects(post('task', { ...base, mode, maxPrice: cap }), /金额/);
+    }
+    const { task } = await post('task', { ...base, mode, maxPrice: 500, cardPay: true, maxCardPayment: 499.99 });
+    const saved = tasks().find(t => t.id === task.id);
+    assert.equal(saved.maxPrice, 50000);
+    assert.equal(saved.maxCardPayment, 49999);
+    await post('task/cancel', { id: task.id });
+  }
+  assert.deepEqual(writes, []);
+});
 
 test('建单、扣卡和原价回退分别授权，拒绝时的提示和先后不变', async t => {
   const { post, writes, tasks } = await booking(t);
@@ -306,7 +351,7 @@ test('立即建单按授权决定是否扣卡，卡价超过扣款上限时只�
 });
 
 test('建单或支付结果未知时停止，重新提交也不会再次建单或扣款', async t => {
-  const { post, writes, world } = await booking(t);
+  const { post, get, writes, world, tasks, config } = await booking(t);
   world.create = 'timeout';
   await assert.rejects(post('book', base), /没拿到结果.*请到小程序/);
   world.create = 'ok';
@@ -318,6 +363,22 @@ test('建单或支付结果未知时停止，重新提交也不会再次建单�
   const paid = { ...base, date: '2099-12-18', cardPay: true, maxCardPayment: 220 };
   assert.equal((await post('book', paid)).paymentUnknown, true);
   for (const route of ['book', 'task']) await assert.rejects(post(route, paid), /请先核对原任务/);
+  const original = fs.readFileSync(config.ORDER_LOG_PATH, 'utf8');
+  assert.equal(JSON.parse(original).cardPay.unknown, true);
+  const saved = () => tasks().find(t => t.orderId === 'fake');
+  const logs = saved().logs;
+  world.status = 'timeout';
+  await assert.rejects(get('order?id=fake'), /查单超时/);
+  world.status = 'PAID';
+  world.queryId = 'fake';
+  for (const route of ['order', 'refund/preview']) await assert.rejects(get(route + '?id=another'), /订单号/);
+  assert.equal(saved().paymentUnknown, true);
+  world.queryId = undefined;
+  await get('order?id=fake');
+  assert.equal(saved().paymentUnknown, false);
+  assert.deepEqual(saved().logs, logs);
+  assert.equal(fs.readFileSync(config.ORDER_LOG_PATH, 'utf8'), original);
+  await assert.rejects(post('book', paid), /请先核对原任务/);
   assert.deepEqual(writes, ['create', 'startCardPay']);
 });
 
@@ -540,6 +601,7 @@ test('移除任务不能代替取消，结果未知的任务须确认核对过�
   for (const id of ['missed', 'placed']) assert.deepEqual(await post('task/remove', { id }), { ok: true });
   world.status = 'PAID';
   await get('refund/preview?id=o3');
+  assert.equal(tasks().find(t => t.id === 'checked').paymentUnknown, false);
   await post('task/remove', { id: 'checked' });
   for (const id of ['sent', 'paying']) await post('task/remove', { id, verified: true });
   assert.deepEqual(ids(), []);

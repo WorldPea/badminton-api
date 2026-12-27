@@ -16,6 +16,9 @@ export type DraftInput = Conditions & { action: BookingAction };
 
 export const priceQuestion = '这个金额指整单原价上限，还是卡价条件？请写明，例如“原价上限 400 元”或“整单卡价不超过 380 元”。';
 
+/** 缺口只约束捡漏分支，“要两块，差一块才盯”中的一块不能覆盖需求量。 */
+export const watchGap = /(?:^|[,。;!\n])\s*(?:正好|恰好|刚好|只)?(?:差|缺|少)\s*([一二两三四1-4])\s*(?:块|片|个场)(?=\s*(?:才|就|再)(?:帮我)?(?:挂)?(?:捡漏|盯|蹲))/;
+
 const court = '[ABV]\\s*(?:10|[1-9])(?!\\d)';
 const courtList = `${court}(?:[\\s、,和与及/>›]*${court})*`;
 const holidays: Record<string, string> = { 元旦: '01-01', 平安夜: '12-24', 圣诞节: '12-25', 跨年夜: '12-31' };
@@ -238,6 +241,7 @@ export function readChange(
     mention('window', start >= 13 && end <= 23 && !new RegExp(clock).test(rest) ? [[`${start}:00`, `${end}:00`]] : []);
   }
 
+  rest = rest.replace(watchGap, ',');
   const counting = rest;
   const relative = /加|多|少|减|再/.test(rest);
   const blocks = take('(?<![\\d.第])([一二两三四1-4])\\s*(?:块|片|个?场(?![次馆球]))(?!钱)(?:场地?)?').map(m => count[m[1]] ?? Number(m[1]));
@@ -419,7 +423,26 @@ const span = `(?<![\\d.:/-])(${period})?\\s*(${hour})\\s*(${unit})?\\s*(?:[-–�
   `\\s*(?:(${unit})|(?!\\s*(?:[块片个元人天月日号折次秒分%]|场(?!地))))`;
 const moment = `(${period})?\\s*(${hour})\\s*(${unit})`;
 
-function numberOf(text: string): number {
+/** 只拦截明确并列的日期或时段。一个日期有多种解释、备选或改口都不代表要订多次。 */
+export function multipleSlots(message: string): boolean {
+  const text = plain(message);
+  if (correcting.test(text) || /或|还是|选一|挑一|择一|其中|任[选一意]|都[行可]|均可|哪[天个]|同一天|没空|不行|不是|举例|比如|假设|如果我说/.test(text))
+    return false;
+  const together = (pattern: string) => {
+    const parts = [...text.matchAll(new RegExp(pattern, 'g'))];
+    return parts.some((part, i) => {
+      const next = parts[i + 1];
+      if (!next || part[0].trim() === next[0].trim()) return false;
+      const join = text.slice(part.index + part[0].length, next.index).trim();
+      const after = text.slice(next.index + next[0].length).trimStart();
+      return /^(?:和|与|及|、|还有|以及)$/.test(join) ||
+        (!join && /^(?:[两2]天(?!后)|都要|各订|分别)/.test(after));
+    });
+  };
+  return together(day) || together(span);
+}
+
+export function numberOf(text: string): number {
   if (/\d/.test(text)) return Number(text);
   const digit = (c: string) => c === '两' ? 2 : '零一二三四五六七八九'.indexOf(c);
   const [tens, ones] = text.includes('十') ? text.split('十') : ['0', text];
@@ -526,7 +549,7 @@ function arrange(text: string, list: string[]): string[] | undefined {
 }
 
 /** 读出一条消息点名的场地。before 是之前说过的场地，补充、去掉和调序都在它上面改。 */
-function readList(found: ReturnType<typeof readCourts>, before: string[] | undefined, edited: string[] | undefined): Said<string[]> | undefined {
+export function readList(found: ReturnType<typeof readCourts>, before: string[] | undefined, edited: string[] | undefined): Said<string[]> | undefined {
   const { text, typed, zones, excluded, doubtful } = found;
   const sure = (list: string[]) => !list.some(c => doubtful.includes(c) || doubtful.includes(c[0] + '区'));
   const moving = before && typed.length > 0 && typed.length < before.length && typed.every(c => before.includes(c)) && /优先|先|第一|前|后/.test(text);
@@ -535,7 +558,8 @@ function readList(found: ReturnType<typeof readCourts>, before: string[] | undef
   const loose = text.split(/[,。;!?\n]/).filter(c => !/时间|时段|日期|几点|价|钱|块数/.test(c)).join();
   const anything = /(?:其他|其它|别的|剩下|全部|所有|哪里)[^,不别]{0,6}(?:行|可以|随|都)(?![^,]*[不别])/.test(loose);
   if (!typed.length && !zones.length) {
-    if (doubtful.length) return { ok: sure, label: `${doubtful.join('、')}以外的场地` };
+    // 只有含义不明的场号时，不能把名单以外的场地当作允许范围。
+    if (doubtful.length) return { part: true, ok: () => false };
     if (before && /倒序|反过来|反着/.test(loose)) return { options: [before.toReversed()] };
     if (before && /优先|[换调改][^,]{0,4}顺序/.test(loose))
       return { label: before.join('、'), ok: list => sure(list) && list.toSorted().join() === before.toSorted().join() };
@@ -556,22 +580,36 @@ function readList(found: ReturnType<typeof readCourts>, before: string[] | undef
 }
 
 /** 读出一条消息里的块数。被否定的、说单价的不算，“各一块”按场地数算。 */
-function readCount(change: ReturnType<typeof readChange>, courts: string[] | undefined, before: number | undefined): Said<number> | undefined {
+export function readCount(change: ReturnType<typeof readChange>, courts: string[] | undefined, before: number | undefined): Said<number> | undefined {
   if (change.reference) return { options: [change.values.courtsNeeded!] };
   const all = courts ? { options: [courts.length] } : {};
-  const text = change.counting.replace(/不要?拆[场开分]*|不用拆|分别/g, ' ');
-  if (/各|一边|都要|全要|都订|全订/.test(text)) return all;
+  const text = change.counting.replace(/不要?拆[场开分]*|不用拆|(?:不要?|别)换场|分别/g, ' ');
   const number = '([一二两三四1-4])';
   const toCount = (n: string) => count[n] ?? Number(n);
+  const block = `${number}\\s?(?:[块片](?!钱)|个?场(?![次馆球]))`;
+  const demand = new RegExp(`[订约要需来选找]\\s?${block}`);
+  // 已说要几块时，“各自打满两小时”不等于每个候选各订一块。
+  const each = text.includes('各自') && (!demand.test(text) || new RegExp(`各自[^,。;!?\\n]*${block}`).test(text));
+  if (each || /各(?!自)|一边|都要(?!在?同一[块片])|全要|都订|全订/.test(text)) return all;
   const choice = text.match(/[一二两三四1-4]选([一二两三四1-4])/);
   if (choice) return { options: [toCount(choice[1])] };
   const [, spoken] = text.match(new RegExp(`数量\\s?[:为是]?\\s?${number}(?!\\d)`)) ?? [];
   if (spoken) return { options: [toCount(spoken)] };
-  const block = `${number}\\s?(?:[块片](?!钱)|个?场(?![次馆球]))`;
   const unread = /(?<!第)[\d一二两三四五六七八九几多单双俩]\s?(?:[块片](?!钱)|个?场(?![次馆球]))|俩|两个(?!人|小时|钟)|场地?要/;
-  // “不接受只剩一块”“少一块都不行”说的不是要几块。
-  const clauses = text.split(/[,。;!?\n]/).filter(c => !/不|别|没|少|剩|至少|起码/.test(c));
-  const said = clauses.join();
+  // “就这三块”单独限定候选时，数字须与本轮点名的场地吻合。“就要这三块”仍是需求。
+  const listed = courts?.length && courts.every(c => change.typed.includes(c));
+  let clauses = text.split(/[,。;!?\n]/);
+  if (listed && (demand.test(text) || /先看|再看|候选/.test(text)) && !correcting.test(text)) {
+    clauses = clauses.filter(c => {
+      const size = c.trim().match(/^就这\s?([一二两三四1-4])\s?[块片](?:场地?)?(?:候选)?$/)?.[1];
+      return !size || toCount(size) !== courts.length;
+    });
+  }
+  // “订一块要多少钱”里的“少”不是缺口。单问“一块多少钱”仍按单价处理。
+  let said = clauses.map(c => demand.test(c) ? c.replace(/多少钱/g, ' ') : c)
+    .filter(c => !/不|别|没|少|剩|至少|起码/.test(c)).join();
+  const requested = said.match(demand)?.[1];
+  if (requested && toCount(requested) === 1) said = said.replace(/同一\s?[块片](?!钱)/g, ' ');
   const pair = said.match(new RegExp(`${number}\\s?(?:[-–~到至或、]|或者|还是)\\s?${block}`));
   const found = pair ? pair.slice(1).map(toCount) : [...said.matchAll(new RegExp(`(?<![\\d.第])${block}`, 'g'))].map(m => toCount(m[1]));
   const priced = change.prices.blocks.filter(n => n > 1);
@@ -581,7 +619,7 @@ function readCount(change: ReturnType<typeof readChange>, courts: string[] | und
   if (totals.length > 1) return { options: totals, pick: !correcting.test(said) };
   // “B7 一块，B4 一块”是分开说的，不能只算一块。
   if (totals.length && (totals[0] > 1 || found.length < 2 || !courts || courts.length < 2)) return { options: totals };
-  return totals.length || unread.test(text) ? {} : undefined;
+  return totals.length || clauses.some(c => unread.test(c)) ? {} : undefined;
 }
 
 const actionWords = [
@@ -670,6 +708,11 @@ export function readRequest(messages: { role: string; content: string }[], confi
       .replace(/(\d{4})\s?[/.年]\s?(\d{1,2})\s?[/.月]\s?(\d{1,2})(?!\d)\s?日?/g, '$1-$2-$3')
       .replace(/([今明后])儿/g, '$1天')
       .replace(/明年\s?(\d{1,2})\s?月\s?(\d{1,2})\s?[日号]?/g, `${year + 1}-$1-$2`)
+      // 跨年后的首个星期从元旦（含当天）算起，不能直接取离今天最近的星期。
+      .replace(/(?:跨完年|跨年后)(?:碰上|遇到)?的?(?:头一|第一|首)个((?:周|星期|礼拜)[一二三四五六日天])/g, (_, weekday: string) => {
+        const first = datesOf(weekday, `${year}-01-01`)[0];
+        return first >= today ? first : datesOf(weekday, `${year + 1}-01-01`)[0];
+      })
       .replace(/(?<![\d.])(1[0-2]|0?[1-9])\.(3[01]|[12]\d|0?[1-9])(?![\d.]|\s?(?:元|块|折|%|小时|个|倍))/g, '$1月$2日')
       // 开售、截止和“周五前告诉我”里的时间不是打球时间，已认出的开抢和截止时刻由 readChange() 取走。
       .replace(new RegExp(`${day}\\s?${dayPart}?\\s?(?:${clock})?\\s?(?:准点|定时)?\\s?(?:开抢|开售|放场|截止|停止|之?前(?!面|一))`, 'g'), ' ')

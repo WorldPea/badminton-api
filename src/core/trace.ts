@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
+import { redact } from './diagnostics.ts';
 import type { TraceEvent, TraceSink, TraceStep } from './types.ts';
 
 const directory = new URL('../../data/agent-traces/', import.meta.url);
@@ -14,7 +15,16 @@ export function startTrace(sink?: TraceSink) {
       // 追踪失败不能改变助手的结果，也不能产生未处理的 Promise 拒绝。
       try {
         const ms = Math.round(performance.now() - started);
-        const pending = sink({ requestId, at: new Date().toISOString(), ms, ...step });
+        const base = { requestId, at: new Date().toISOString(), ms, outcome: step.outcome };
+        const tool = step.type !== 'request' && step.tool
+          ? (/^[A-Za-z0-9_.:/-]{1,128}$/.test(step.tool) && redact(step.tool) === step.tool ? step.tool : 'unknown')
+          : undefined;
+        const usage = step.type === 'model' && step.usage
+          ? { inputTokens: step.usage.inputTokens, outputTokens: step.usage.outputTokens } : undefined;
+        const event: TraceEvent = step.type === 'request' ? { ...base, type: step.type, rounds: step.rounds }
+          : step.type === 'tool' ? { ...base, type: step.type, round: step.round, tool: tool ?? 'unknown' }
+          : { ...base, type: step.type, round: step.round, tool, usage };
+        const pending = sink(event);
         Promise.resolve(pending).catch(() => {});
       } catch {}
     };

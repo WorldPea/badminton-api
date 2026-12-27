@@ -108,6 +108,9 @@ test('恢复等待中的预约启动监控，取消记录留存，不向平台�
   await until(() => file.md().includes('取消'));
   const entries = file.events();
   assert.equal(entries[0].restored, true);
+  assert.equal(entries[0].runtime.node, process.version);
+  assert.match(file.md(), /任务恢复.*Node v/);
+  assert.match(file.md(), /复盘记录已写入/);
   assert.equal(entries.at(-1).kind, 'end');
   assert.equal(counts.reads + counts.samples + counts.bookings, 0);
   assertNoMobile(entries);
@@ -232,6 +235,58 @@ test('复盘目录不可写不影响建单，不重发也不补采', async () =>
   assert.equal(counts.bookings, 1);
   assert.equal(task.status, 'success');
   assert.equal(counts.samples, 0);
+  assert.ok(s.view()[0].logs.some(l => /复盘不可用/.test(l.text)));
+  assert.doesNotMatch(JSON.stringify(task.logs), /private-order|private-key/);
+});
+
+test('与网页和 CLI 同一组场地及上限，调度、任务和复盘都记为 B4 原价 500 元，没有扣卡', async t => {
+  const dir = makeDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { deps } = setup(dir);
+  const courts = ['B7', 'B4'];
+  const writes: string[] = [];
+  const s = new Scheduler({
+    ...deps, sampleDelays: [0, 0],
+    getApi: observe => ({
+      config: { ...DEFAULT_CONFIG, cardPay: true }, accountKey: async () => 'private-account',
+      api: createApi(new MtopClient({ c:'test', xCentreToken:'test', altySsoToken:'' }, {
+        observe,
+        transport: async url => {
+          const name = new URL(url).searchParams.get('api')!.split('.').at(-1)!;
+          const success = (data: unknown) => ({ status: 200, setCookies: [], text: JSON.stringify({ ret:['SUCCESS'], data }) });
+          if (name === 'price') return success({ records: courts.map(name => ({
+            name, rowList: [{ ...cell, startTime:'14:00', endTime:'16:00', inventory: name === 'B4' ? 1 : 0, price:50000 }],
+          })) });
+          if (name === 'info') return success({});
+          writes.push(name);
+          return success({ order: { orderId:'private-order-9876', status:'UNPAID', price:50000 } });
+        },
+      })),
+    }),
+  });
+  const task = s.create({ ...input(true), fast:true, maxPrice:50000, plan:{ windows:[['14:00','16:00']], courts, courtsNeeded:1 } });
+  const file = files(dir, task.id);
+  await until(() => file.md().includes('已建单'));
+  assert.deepEqual(writes, ['create']);
+  assert.equal(task.bookedCourt, 'B4');
+  assert.match(file.md(), /已建单.*B4 14:00–16:00.*待付款.*¥500/);
+  assert.match(file.md(), /原价上限 ¥500，手动付款/);
+  assert.doesNotMatch(file.md() + file.raw() + JSON.stringify(task.logs), /private-|13800000000/);
+});
+
+test('报告写入失败可与没有交易事件区分，已落盘的原始记录仍可用', async t => {
+  const dir = makeDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { deps, counts } = setup(dir);
+  const s = new Scheduler(deps);
+  const task = s.create({ ...input(), releaseAt: Date.now() + 600_000 });
+  const file = files(dir, task.id);
+  fs.mkdirSync(file.base + '.md.tmp', { recursive: true });
+  s.cancel(task.id);
+  await until(() => s.view()[0].logs.some(l => l.text.includes('复盘报告不可用')));
+  assert.equal(file.events().at(-1).outcome, '已取消');
+  assert.equal(file.md(), '');
+  assert.equal(counts.bookings + counts.reads + counts.samples, 0);
 });
 
 test('重启时隔开意外截断的尾行，恢复事件及待核对结果不丢失', async () => {
@@ -351,6 +406,7 @@ test('原位调整待执行任务后同一份复盘保留历次计划，未开�
   assert.deepEqual(file.events().map(e => [e.kind,e.courtsNeeded,e.maxCardPayment,e.restored]),
     [['plan',1,22000,true],['plan',2,44000,false]]);
   assert.match(file.md(), /监控已启用，等待结果/);
+  assert.match(file.md(), /任务恢复.*调整/);
   assert.match(file.md(), /2 块优先.*1 块兜底/);
   assert.match(file.md(), /B7 → B4/);
   assert.doesNotMatch(file.md(), /B3/);

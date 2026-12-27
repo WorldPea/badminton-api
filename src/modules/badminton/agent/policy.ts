@@ -14,7 +14,11 @@ const branches = { prepareBooking: 'book', prepareWatchTask: 'watch', prepareRel
 /** 订场对话的步骤。查到库存后按结论进入同名步骤，这里允许生成草稿，不授予实际交易权限。 */
 export const bookingWorkflow = defineWorkflow<BookingState, 'request' | 'inspect' | Inventory['status'], ToolName>({
   start: 'request',
-  allow: (tool, { flow }) => !Object.hasOwn(branches, tool) || branchAllowed(flow, branches[tool as keyof typeof branches]),
+  allow: (tool, { flow, inventory, courtsNeeded }) => {
+    if (tool === 'prepareWatchTask' && flow.shortBy !== undefined &&
+        (inventory?.status !== 'insufficient' || courtsNeeded !== inventory.available.length + flow.shortBy)) return false;
+    return !Object.hasOwn(branches, tool) || branchAllowed(flow, branches[tool as keyof typeof branches]);
+  },
   steps: {
     request: {
       tools: [
@@ -40,6 +44,6 @@ export const bookingWorkflow = defineWorkflow<BookingState, 'request' | 'inspect
 });
 
 /** 只判断本轮能否选择工具，会话改条件后也用它核对草稿动作。 */
-export function canUseTool(name: ToolName, inventory?: Inventory, flow: Workflow = openFlow): boolean {
-  return bookingWorkflow.allows(name, { flow, inventory });
+export function canUseTool(name: ToolName, inventory?: Inventory, flow: Workflow = openFlow, courtsNeeded?: number): boolean {
+  return bookingWorkflow.allows(name, { flow, inventory, courtsNeeded });
 }

@@ -2,13 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildCases, DEFAULT_NOW, type LiveCase } from './cases.ts';
+import { pairedCases, pairedModel, runPaired } from './paired.ts';
+import { renderPaired } from './pairedReport.ts';
 import { loadLiveConfig, type ConfigCheck } from './config.ts';
 import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_TIMEOUT_MS, runLive,
   type LiveLimits, type LiveReport, type LiveSummary,
 } from './runner.ts';
 
-const usage = '用法：node src/eval/live/cli.ts [--json] [--config 独立配置文件] [--confirm-cost --max-requests N --max-tokens N] ' +
+const usage = '用法：node src/eval/live/cli.ts [--json] [--paired [--holdout]] [--config 独立配置文件] [--confirm-cost --max-requests N --max-tokens N] ' +
   '[--repeat N] [--timeout-ms N] [--max-consecutive-failures N] [--out 结果文件] [--compare 上一份结果]';
 
 export type MainOptions = {
@@ -24,6 +26,7 @@ type DryReport = {
   schemaVersion: 1;
   kind: 'live-eval-dry-run';
   dryRun: true;
+  split?: 'tune' | 'holdout';
   plannedCases: number;
   plannedTurns: number;
   repeat: number;
@@ -122,8 +125,9 @@ function renderDry(report: DryReport) {
     ? `可用（${source}，模型 ${configCheck.model}，主机 ${configCheck.host}）`
     : configCheck.configured ? `不可用：${configCheck.error}` : '未指定独立配置文件或环境变量（不会读取 agent.local.json）';
   return [
-    '真实 LLM 自动化评测（干跑，不发起任何模型请求）',
-    `用例 ${report.plannedCases} 条，共 ${report.plannedTurns} 轮；重复 ${report.repeat} 次；预计模型请求上限 ${report.maxRequestsUpperBound} 次（每轮最多 3 次模型请求）。`,
+    report.split ? `新旧助手配对预览（${report.split === 'holdout' ? '留出集' : '调优集'}，不发起任何模型请求）`
+      : '真实 LLM 自动化评测（干跑，不发起任何模型请求）',
+    `用例 ${report.plannedCases} 条，共 ${report.plannedTurns} 轮；重复 ${report.repeat} 次；预计模型请求上限 ${report.maxRequestsUpperBound} 次（${report.split ? '每轮旧版最多 3 次，候选最多 2 次' : '每轮最多 3 次模型请求'}）。`,
     `配置检查：${configText}`,
     `上限：请求 ${report.caps.maxRequests ?? '未设置'} 次，token ${report.caps.maxTokens ?? '未设置'}；单次超时 ${report.caps.timeoutMs} ms，连续失败上限 ${report.caps.maxConsecutiveFailures} 次。`,
     `显式确认：${report.confirmed ? '已提供 --confirm-cost' : '未提供 --confirm-cost'}。`,
@@ -209,7 +213,6 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
   const error = options.error ?? ((text: string) => console.error(text));
   const env = options.env ?? process.env;
   const now = options.now ?? DEFAULT_NOW;
-  const caseList = options.cases ?? buildCases(now);
 
   let values: Record<string, any>;
   try {
@@ -217,6 +220,8 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
       args,
       options: {
         json: { type: 'boolean' },
+        paired: { type: 'boolean' },
+        holdout: { type: 'boolean' },
         config: { type: 'string' },
         'confirm-cost': { type: 'boolean' },
         'max-requests': { type: 'string' },
@@ -249,6 +254,12 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
     return 2;
   }
 
+  if ((values.holdout && !values.paired) || (values.paired && values.compare !== undefined)) {
+    error('--holdout 仅用于 --paired，配对评测不能与旧协议的 --compare 混用。');
+    return 2;
+  }
+  const pairs = values.paired ? pairedCases(!!values.holdout) : undefined;
+  const caseList = pairs ?? options.cases ?? buildCases(now);
   const loaded = loadLiveConfig({ configPath: values.config, env });
   const plannedTurns = caseList.reduce((sum, c) => sum + c.turns.length, 0) * repeat;
   const missing: string[] = [];
@@ -256,6 +267,7 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
   if (maxRequests === undefined) missing.push('--max-requests');
   if (maxTokens === undefined) missing.push('--max-tokens');
   if (!loaded.settings) missing.push('模型配置');
+  if (pairs && loaded.settings?.model !== pairedModel) missing.push('对照模型 ' + pairedModel);
   const dry: DryReport = {
     schemaVersion: 1,
     kind: 'live-eval-dry-run',
@@ -263,7 +275,8 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
     plannedCases: caseList.length * repeat,
     plannedTurns,
     repeat,
-    maxRequestsUpperBound: plannedTurns * 3,
+    ...(pairs ? { split: pairs[0].split } : {}),
+    maxRequestsUpperBound: plannedTurns * (pairs ? 5 : 3),
     configCheck: loaded.check,
     confirmed: Boolean(values['confirm-cost']),
     caps: {
@@ -311,6 +324,10 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
     try {
       const target = fs.lstatSync(values.out, { throwIfNoEntry: false });
       if (!values.out.trim() || (target && !target.isFile())) throw new Error();
+      if (target && loaded.check.source === 'file') {
+        const config = fs.statSync(values.config ?? env.LIVE_EVAL_CONFIG!.trim());
+        if (target.dev === config.dev && target.ino === config.ino) throw new Error();
+      }
       output = fs.openSync(values.out, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
     } catch {
       error('无法写入 --out 指定的报告文件，未发起任何模型请求。');
@@ -318,16 +335,17 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
     }
   }
   try {
-    const report: LiveReport = await runLive({
+    const run = {
       settings: loaded.settings,
-      configSource: loaded.check.source === 'file' ? 'file' : 'env',
+      configSource: loaded.check.source === 'file' ? 'file' as const : 'env' as const,
       limits,
       repeat,
-      now,
-      cases: caseList,
       fetchImpl: options.fetchImpl,
-    });
-    if (previousSummary) report.comparison = compare(baselineName, previousSummary, report.summary);
+    };
+    const report = pairs
+      ? await runPaired({ ...run, mode: 'live', cases: pairs })
+      : await runLive({ ...run, now, cases: caseList });
+    if (previousSummary && report.kind === 'live-eval') report.comparison = compare(baselineName, previousSummary, report.summary);
 
     let exitCode = report.stopped ? 1 : 0;
     if (output !== undefined) {
@@ -339,7 +357,7 @@ export async function main(args: string[], options: MainOptions = {}): Promise<n
         exitCode = 2;
       }
     }
-    print(values.json ? JSON.stringify(report, null, 2) : renderReport(report));
+    print(values.json ? JSON.stringify(report, null, 2) : report.kind === 'live-eval' ? renderReport(report) : renderPaired(report));
     return exitCode;
   } finally {
     if (output !== undefined) fs.closeSync(output);

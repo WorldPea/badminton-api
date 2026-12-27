@@ -113,7 +113,7 @@ flowchart TD
 
 ## 运行边界
 
-- [服务入口](../src/server.ts) 加载启用的模块并监听端口。启用 [订场模块](../src/modules/badminton/index.ts) 时会创建调度器并恢复本地任务。调试订场对话时直接导入 [Agent 入口](../src/modules/badminton/agent/index.ts)，注入模拟模型和场馆读取函数。
-- [CLI](../src/cli.ts) 独立运行，和网页共用部分预约逻辑。服务进程内的重复建单保护不能协调独立 CLI 和小程序的操作。
+- [服务入口](../src/server.ts) 加载已启用模块。订场模块先取得数据目录的执行权，端口监听成功后才初始化调度器并恢复本地任务。调试订场对话时直接导入 [Agent 入口](../src/modules/badminton/agent/index.ts)，注入模拟模型和场馆读取函数。
+- [CLI](../src/cli.ts) 的真实建单与网页共用[执行权和在途保护](scheduler.md#同一份任务只由一个进程执行)。独立数据目录、旧版程序和小程序不受该标记约束。
 - [订场配置](../src/config.ts) 负责场馆配置、凭据和订单记录。[通用核心](../src/core/index.ts) 单独读取根目录的 `agent.local.json`。模型密钥不通过网页配置。
 - [日期计算](../src/shared/time.ts) 只处理时间与日期。[通用工具](../src/util.ts) 保留旧的时间函数导出，并提供终端输出、通知等能力。

@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { DEFAULT_CONFIG } from './config.ts';
 import { sessionId } from './core/session.ts';
+import { agentSettings } from './modules/badminton/agent/client.ts';
+import { localAnswer } from './modules/badminton/agent/conversation.ts';
 
 const read = (file: string) => readFileSync(new URL('../public/' + file, import.meta.url), 'utf8');
 
 /** 用页面原有的 api() 发请求，只替换 fetch。secure 为 false 时模拟无法生成随机标识的环境。 */
-async function open(secure = true) {
+async function open(secure = true, tasks: unknown[] = [], candidate?: {
+  reply: (id: string, messages: unknown) => Promise<unknown>;
+  editMaxPrice: (id: string, maxPrice: number) => Promise<unknown>;
+}) {
   const elements = new Map();
   const el = (id: string) => {
     if (!elements.has(id)) elements.set(id, {
@@ -30,13 +36,18 @@ async function open(secure = true) {
     async fetch(path: string, options: { headers: Record<string, string>; body?: string } = { headers: {} }) {
       if (path === '/api/state') return new Promise(() => {});
       paths.push(path);
-      if (path === '/api/tasks') return { ok: true, json: async () => ({ tasks: [] }) };
+      if (path === '/api/tasks') return { ok: true, json: async () => ({ tasks }) };
       const body = JSON.parse(options.body!);
       if (path === '/api/agent/max-price') {
         caps.push(body);
+        await candidate?.editMaxPrice(body.session, body.maxPrice);
         return { ok: true, json: async () => ({ maxPrice: body.maxPrice }) };
       }
       requests.push({ path, headers: { ...options.headers }, body });
+      if (path === '/api/agent' && candidate) {
+        const result = await candidate.reply(options.headers['X-Agent-Session'], body.messages);
+        return { ok: true, json: async () => result };
+      }
       const reply = path === '/api/task' ? { task: { id: 'task1', ...body, maxPrice: 40000 } } : replies.shift();
       return reply.error ? { ok: false, status: 400, json: async () => reply } : { ok: true, json: async () => reply };
     },
@@ -58,8 +69,8 @@ async function open(secure = true) {
   run(read('agent.js'));
   paths.length = 0;
   el('agent-open').onclick();
-  const send = (text: string, reply: unknown) => {
-    replies.push(reply);
+  const send = (text: string, reply?: unknown) => {
+    if (!candidate) replies.push(reply);
     el('agent-input').value = text;
     return el('agent-compose').onsubmit({ preventDefault() {} });
   };
@@ -70,7 +81,7 @@ async function open(secure = true) {
   };
   const granted = () => ['agent-auto', 'agent-fast', 'agent-pay'].filter(id => el(id).checked);
   const session = () => requests.at(-1)!.headers['X-Agent-Session'];
-  return { el, log, paths, requests, replies, caps, send, grant, granted, session, submit: () => el('agent-run').onclick() };
+  return { el, log, paths, requests, replies, caps, send, grant, granted, session, run, submit: () => el('agent-run').onclick() };
 }
 
 const release = {
@@ -78,6 +89,84 @@ const release = {
   params: { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2, maxPrice: 400, mode: 'release', daysBefore: 2, at: '07:00:00' },
 };
 const ask = { action: 'ask', text: '哪天？' };
+
+async function taskView(extra: object, liveStatus?: string) {
+  const task = {
+    id: 'sample', date: release.params.date, status: 'failed', message: '没抢到', confirm: true,
+    plan: { windows: [release.params.window], courts: ['B7'], courtsNeeded: 1 },
+    releaseAt: Date.parse('2099-12-17'), finishedAt: Date.now(), maxPrice: 50000, logs: [], ...extra,
+  };
+  const { run, el, log } = await open(true, [task]);
+  if (liveStatus) run(`state.orderLive.set('demo', {order:{status:${JSON.stringify(liveStatus)}}})`);
+  run(`state.mode = 'schedule';
+    patchHTML = (box, html) => { box.innerHTML = html; };
+    renderTasks({ tasks: [${JSON.stringify(task)}] })`);
+  await el('agent-tasks').onclick();
+  return { html: el('tasks').innerHTML, alert: el('tasks-count').className, canClear: !el('tasks-clear-done').hidden, reply: log.at(-1)! };
+}
+
+test('已结束但有在途标记或旧版未知提示时，列表、助手和清理都要求核对', async () => {
+  for (const extra of [{ creatingAt: 1 }, { message: '建单结果未知' }, { message: '没拿到结果' }]) {
+    const view = await taskView(extra);
+    assert.match(view.html, /需立即核对.*?结果未知/s);
+    assert.match(view.html, /已核对，移除/);
+    if (extra.creatingAt) assert.doesNotMatch(view.html, /请求发出后/);
+    assert.match(view.alert, /has-alert/);
+    assert.match(view.reply, /建单结果未知/);
+    assert.equal(view.canClear, false);
+  }
+});
+
+test('等待或建单中仍显示进行中，不提前警告结果未知', async () => {
+  for (const status of ['waiting', 'running']) {
+    const view = await taskView({ status, creatingAt: 1 });
+    assert.match(view.html, /进行中.*?不能取消/s);
+    assert.doesNotMatch(view.html, /结果未知|data-remove/);
+    assert.doesNotMatch(view.alert, /has-alert/);
+    assert.match(view.reply, /1 个进行中的任务/);
+    assert.doesNotMatch(view.reply, /结果未知/);
+    assert.equal(view.canClear, false);
+  }
+});
+
+test('取消未确认保留重试入口，列表和助手不误报已取消或可能已建单', async () => {
+  const view = await taskView({ message: '取消未确认，本次运行已停止。请检查存储后重试取消。' });
+  assert.match(view.html, /需立即核对.*取消未确认/s);
+  assert.match(view.html, /data-cancel="sample">重试取消/);
+  assert.doesNotMatch(view.html, /data-remove|已取消|可能已下单/);
+  assert.match(view.alert, /has-alert/);
+  assert.match(view.reply, /取消未确认/);
+  assert.doesNotMatch(view.reply, /建单结果未知|支付结果未知/);
+  assert.equal(view.canClear, false);
+});
+
+test('支付未知仅在核实已付或已关闭后解除提醒和移除保护', async () => {
+  const task = { status: 'success', creatingAt: 1, orderId: 'demo', paymentUnknown: true };
+  for (const live of [undefined, 'UNPAID', 'PAID', 'CLOSED', 'saved-closed']) {
+    const saved = live === 'saved-closed';
+    const view = await taskView({ ...task, orderClosed: saved }, saved ? undefined : live);
+    const pending = !live || live === 'UNPAID';
+    assert.equal(view.html.includes('支付结果未知'), pending, live);
+    assert.equal(view.html.includes('已核对，移除'), pending, live);
+    assert.equal(view.alert.includes('has-alert'), pending, live);
+    assert.equal(view.reply.includes('支付结果未知'), pending, live);
+    assert.equal(view.canClear, !pending, live);
+    if (saved) assert.match(view.html, /已关闭或已退款/);
+  }
+});
+
+test('重新打开页面后，查单已确认的实付金额不依赖订单缓存，保留超时日志', async () => {
+  const task = { status: 'success', orderId: 'demo', paymentUnknown: false,
+    message: '查单确认已支付，实付 ¥440', logs: [{ at: 1, text: '储值卡支付待核对（系统超时）' }] };
+  for (const cached of [undefined, 'UNPAID']) {
+    const view = await taskView(task, cached);
+    assert.match(view.html, /查单确认已支付，实付 ¥440/);
+    assert.doesNotMatch(view.html, /付款情况不明|储值卡已自动付款|已核对，移除/);
+    assert.doesNotMatch(view.reply, /支付结果未知/);
+    assert.equal(view.canClear, true);
+  }
+  assert.match((await taskView(task, 'CLOSED')).html, /已关闭/);
+});
 
 test('同一对话沿用一个随机会话标识，只放在请求头，正文仍只有消息', async () => {
   const page = await open();
@@ -119,6 +208,23 @@ test('新对话和提交方案后换新标识并清空历史', async () => {
   await page.send('定时抢场', release);
   assert.ok(page.session() && ![first, second].includes(page.session()));
   assert.equal(page.requests.at(-1)!.body.messages.length, 1);
+});
+
+test('切换助手前点新对话撤下未提交卡，清空授权，原提交按钮不再生效', async () => {
+  const page = await open();
+  await page.send('定时抢场', release);
+  const id = page.session();
+  page.grant();
+  assert.deepEqual(page.granted(), ['agent-auto', 'agent-fast', 'agent-pay']);
+  page.el('agent-new').onclick();
+  assert.equal(page.el('agent-card').hidden, true);
+  assert.deepEqual(page.granted(), []);
+  assert.equal(page.el('agent-limit').value, '');
+  await page.submit();
+  assert.deepEqual(page.paths, ['/api/agent']);
+  await page.send('帮我订场', ask);
+  assert.notEqual(page.session(), id);
+  assert.deepEqual(page.requests.at(-1)!.body.messages, [{ role: 'user', content: '帮我订场' }]);
 });
 
 test('提交后没收到有效结果时同样换新标识，不能接着已提交的方案改条件', async () => {
@@ -236,6 +342,63 @@ test('手改上限先写回会话，只带会话标识和金额，不带授权',
   assert.equal(page.caps[1].maxPrice, 400, '改回原来的金额也要写回');
   assert.deepEqual(page.granted(), []);
   assert.equal(page.el('agent-limit').value, '');
+});
+
+test('候选会话接收网页的插问和手改上限，快捷改间隔保留条件并清空授权', async () => {
+  const { createPlanAssistant } = await import('./modules/badminton/agent/planSession.ts');
+  const now = Date.parse('2099-12-15T09:00:00+08:00');
+  const app = createPlanAssistant({ now: () => now });
+  const settings = agentSettings({ baseUrl: 'https://model.invalid', model: 'offline', apiKey: 'private-key' });
+  const { date, window, courts, courtsNeeded } = release.params;
+  const steps = [
+    { name: 'planBooking', args: { operation: 'new', mode: 'watch', date, window, courts, courtsNeeded, watchText: '帮我捡漏' } },
+    { name: 'explain', args: { topic: 'capability' } },
+  ];
+  const requests: unknown[] = [];
+  const send: typeof fetch = async (_, init) => {
+    requests.push(JSON.parse(String(init?.body)).messages.slice(1));
+    const { name, args } = steps.shift() ?? assert.fail('额外的模型请求');
+    const call = { id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } };
+    return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [call] } }] });
+  };
+  let reads = 0;
+  const unexpected = async () => { reads++; assert.fail('直接捡漏与只改间隔无需查询场馆'); };
+  const page = await open(true, [], {
+    reply: (id, messages) => app.reply(id, settings, DEFAULT_CONFIG, messages, {
+      send, now, reads: { matrix: unexpected, quote: unexpected },
+    }),
+    editMaxPrice: (id, price) => app.editMaxPrice(id, DEFAULT_CONFIG, price),
+  });
+  page.run(`Date.now = () => ${now}`);
+  const opening = '2099-12-19 14 到 16 点，按 B7、B4 要两块，帮我捡漏';
+  await page.send(opening);
+  const id = page.session();
+  assert.ok(id);
+  assert.equal(sessionId(id), id);
+  const summary = page.el('agent-summary').textContent;
+  assert.match(summary, /捡漏.*2 块.*B7 › B4.*间隔 10 秒/s);
+  page.grant();
+  assert.deepEqual(page.granted(), ['agent-auto', 'agent-pay']);
+  await page.send('你能做什么');
+  assert.equal(page.log.at(-1), localAnswer('capability'));
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.deepEqual(page.granted(), []);
+  assert.equal(page.el('agent-limit').value, '');
+
+  page.grant();
+  page.el('agent-max').value = '380';
+  await page.send('捡漏间隔改成 15 秒');
+  assert.deepEqual(page.requests.map(r => r.headers['X-Agent-Session']), [id, id, id]);
+  for (const { body } of page.requests) assert.deepEqual(Object.keys(body), ['messages']);
+  assert.deepEqual(page.caps, [{ session: id, maxPrice: 380 }]);
+  assert.deepEqual(page.paths, ['/api/agent', '/api/agent', '/api/agent/max-price', '/api/agent']);
+  assert.equal(page.el('agent-summary').textContent, summary.replace('间隔 10 秒', '间隔 15 秒'));
+  assert.equal(Number(page.el('agent-max').value), 380);
+  assert.deepEqual(page.granted(), []);
+  assert.equal(page.el('agent-limit').value, '');
+  assert.equal(page.el('agent-run').textContent, '挂只探路任务');
+  assert.equal(reads, 0);
+  assert.deepEqual(requests, [[{ role: 'user', content: opening }], [{ role: 'user', content: '你能做什么' }]]);
 });
 
 test('追问期间的普通问答不丢失追问上下文', async () => {

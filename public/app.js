@@ -16,6 +16,7 @@ const state = {
   orderLive: new Map(),
   ordersSeq: 0,
   matrixSeq: 0,
+  tasksSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -585,7 +586,7 @@ async function saveDefaults() {
         courts: [...state.selectedCourts],
         courtsNeeded: state.courtsNeeded,
         daysBefore: Number($('task-days').value),
-        time: `${$('task-at').value || '07:00'}:00`,
+        time: releaseTime() || '07:00:00',
       }),
     });
     state.config = res.config;
@@ -722,11 +723,9 @@ function actionForOrder(o) {
   return { text: '退款', danger: true, disabled: false, title: '查询实时状态并尝试退款' };
 }
 
-/** 本地时间 12-08 15:01 */
+/** 场馆时间 12-08 15:01 */
 function shortTime(ms) {
-  const d = new Date(ms);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return Number.isFinite(ms) ? clockText(ms, true).slice(0, 11) : '—';
 }
 
 /** 查单结果里值得一说的：实付、退款、支付截止 */
@@ -780,11 +779,12 @@ async function addTask(watch) {
     payload.intervalMs = Math.round(Number($('watch-interval').value) * 1000);
     if (state.watchUntilManual) {
       payload.until = $('watch-until').value;
-      if (!(Date.parse(`${payload.until}:00+08:00`) > Date.now())) return toast('截止时刻必须晚于当前时间');
+      if (!(Date.parse(`${payload.until}:00${tz()}`) > nowMs())) return toast('截止时刻必须晚于当前时间');
     }
   } else {
     payload.daysBefore = Number($('task-days').value);
-    payload.at = `${$('task-at').value}:00`;
+    payload.at = releaseTime();
+    if (!payload.at) return toast('请填写开售时刻');
     payload.fast = $('task-fast').checked;
     const margin = $('task-margin').value.trim();
     if (margin !== '') payload.snipeMarginMs = Number(margin);
@@ -807,12 +807,9 @@ async function addTask(watch) {
 }
 
 const HOUR_MS = 3600_000;
-/** 目标日期 + 窗口开始的毫秒时刻（北京时间） */
-const watchStartMs = () => Date.parse(`${$('task-date').value}T${$('from').value}:00+08:00`);
-/** 毫秒 → datetime-local 的值（北京时间 YYYY-MM-DDTHH:mm） */
-const toLocalInput = (ms) => new Date(ms + 8 * HOUR_MS).toISOString().slice(0, 16);
-
-const watchEndMs = () => Date.parse(`${$('task-date').value}T${$('to').value}:00+08:00`);
+const watchStartMs = () => epochAt($('task-date').value, $('from').value);
+const watchEndMs = () => epochAt($('task-date').value, $('to').value);
+const toLocalInput = (ms) => venueIso(ms).slice(0, 16);
 
 function isWeekendDate(dateStr) {
   const day = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
@@ -844,7 +841,7 @@ function syncWatchUntil() {
   const start = watchStartMs();
   if (!Number.isFinite(start)) return;
   const line = watchAnchorMs() - 24 * HOUR_MS - refundBufferMs($('task-date').value);
-  $('watch-until').value = toLocalInput(line > Date.now() ? line : start);
+  $('watch-until').value = toLocalInput(line > nowMs() ? line : start);
 }
 
 /** 预览捡漏任务的截止与轮询间隔，截止已过时提醒 */
@@ -858,7 +855,7 @@ function updateWatchPreview() {
     return;
   }
   const until = $('watch-until').value;
-  const untilMs = Date.parse(`${until}:00+08:00`);
+  const untilMs = Date.parse(`${until}:00${tz()}`);
   const interval = Math.max(3, Number($('watch-interval').value) || 10);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
   if ($('weekend-plan').checked) {
@@ -879,7 +876,7 @@ function updateWatchPreview() {
   }
   const untilDate = until.slice(0, 10);
   const untilText = `${untilDate.slice(5)} ${weekday(untilDate)} ${until.slice(11)}`;
-  const isPast = untilMs <= Date.now();
+  const isPast = untilMs <= nowMs();
   const lastHour = watchAnchorMs() > watchStartMs();
   const refundLine = watchAnchorMs() - 24 * HOUR_MS;
   const pastRefundLine = untilMs > refundLine;
@@ -1110,20 +1107,23 @@ async function loadOrders({ forceLive = false } = {}) {
 }
 
 function addDaysStr(dateStr, deltaDays) {
-  const base = new Date(`${dateStr}T00:00:00+08:00`);
-  const next = new Date(base.getTime() + deltaDays * 86_400_000);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${next.getFullYear()}-${p(next.getMonth() + 1)}-${p(next.getDate())}`;
+  const date = new Date(`${dateStr}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + deltaDays);
+  return date.toISOString().slice(0, 10);
+}
+
+function releaseTime() {
+  const at = $('task-at').value;
+  return at.length === 5 ? at + ':00' : at;
 }
 
 /** 根据「提前几天开售」和「开售时刻」，计算下一次尚未开售的目标日期 */
-function nextUpcomingTargetDate(daysBefore, atHHMM) {
+function nextUpcomingTargetDate(daysBefore, at) {
   const today = state.header?.today;
   if (!today) return '';
   const days = Math.max(0, Number(daysBefore) || 0);
-  const at = atHHMM || '07:00';
-  const todayReleaseMs = Date.parse(`${today}T${at}:00+08:00`);
-  const releaseOffset = Number.isFinite(todayReleaseMs) && Date.now() < todayReleaseMs ? 0 : 1;
+  const todayReleaseMs = epochAt(today, at || '07:00');
+  const releaseOffset = Number.isFinite(todayReleaseMs) && nowMs() < todayReleaseMs ? 0 : 1;
   return addDaysStr(today, days + releaseOffset);
 }
 
@@ -1143,10 +1143,10 @@ function syncTargetDateFromRelease({ force = false } = {}) {
   let curReleaseMs = NaN;
   if (/^\d{4}-\d{2}-\d{2}$/.test(curDate)) {
     const relDate = addDaysStr(curDate, -days);
-    curReleaseMs = Date.parse(`${relDate}T${at}:00+08:00`);
+    curReleaseMs = epochAt(relDate, at);
   }
   // 未手动锁死未来日期，或当前日期按新提前天数算已经过期时，自动更新为下一次即将开售的目标日期
-  if (force || !state.taskDateManual || !Number.isFinite(curReleaseMs) || curReleaseMs <= Date.now()) {
+  if (force || !state.taskDateManual || !Number.isFinite(curReleaseMs) || curReleaseMs <= nowMs()) {
     const nextDate = nextUpcomingTargetDate(days, at);
     if (nextDate) $('task-date').value = nextDate;
     if (force) state.taskDateManual = false;
@@ -1167,9 +1167,9 @@ function updateTaskReleasePreview() {
   const days = Math.max(0, Number($('task-days').value) || 0);
   const at = $('task-at').value || '07:00';
   const releaseDate = addDaysStr(dateStr, -days);
-  const releaseMs = Date.parse(`${releaseDate}T${at}:00+08:00`);
+  const releaseMs = epochAt(releaseDate, at);
   const prefix = `目标 ${dateStr.slice(5)} ${weekday(dateStr)}`;
-  const isPast = Number.isFinite(releaseMs) && releaseMs <= Date.now();
+  const isPast = Number.isFinite(releaseMs) && releaseMs <= nowMs();
   el.classList.toggle('warn', isPast);
   if (isPast) {
     el.textContent = `${prefix} · 开售时间 ${releaseDate.slice(5)} ${weekday(releaseDate)} ${at}（已开售，挂上即开抢）`;
@@ -1201,7 +1201,7 @@ async function refreshAll() {
       setCourtsNeeded(plan.courtsNeeded);
 
       $('task-days').value = header.config.release.daysBefore;
-      $('task-at').value = header.config.release.time.slice(0, 5);
+      $('task-at').value = header.config.release.time;
       for (const id of ['book-max', 'task-max', 'watch-max']) {
         $(id).value = $(id).max = String(header.config.maxPrice / 100);
       }

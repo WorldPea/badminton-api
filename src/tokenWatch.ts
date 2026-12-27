@@ -4,6 +4,7 @@ import { createApi } from './api.ts';
 import { DATA_DIR, loadConfig, loadCredentials, saveCredentials } from './config.ts';
 import { LoginExpiredError, MtopClient } from './mtop.ts';
 import { beep, log, notify } from './util.ts';
+import { redact } from './core/diagnostics.ts';
 
 /**
  * 登录态寿命探活：定时打一个需要登录的轻接口，成功后追加到 data/token-life.log，
@@ -33,7 +34,7 @@ function arg(name: string, fallback: number): number {
 
 function append(line: string): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.appendFileSync(LOG_PATH, line + '\n');
+  fs.appendFileSync(LOG_PATH, redact(line) + '\n');
 }
 
 function stamp(d = new Date()): string {
@@ -46,7 +47,7 @@ async function report(): Promise<void> {
     return;
   }
   const lines = fs.readFileSync(LOG_PATH, 'utf8').trim().split('\n');
-  console.log(lines.slice(-10).join('\n'));
+  console.log(lines.slice(-10).map(redact).join('\n'));
   const ok = lines.filter((l) => l.includes('OK')).length;
   const fail = lines.filter((l) => l.includes('FAIL')).length;
   console.log(`\n共 ${lines.length} 次探测：OK ${ok}，FAIL ${fail}`);
@@ -101,7 +102,7 @@ async function main(): Promise<void> {
   log(`跑满 ${maxHours} 小时仍未失效，继续挂着就再加 --max-hours`);
 }
 
-main().catch((error: unknown) => {
-  console.error(error);
+main().catch(() => {
+  console.error('登录态探测失败，请检查本地配置和记录目录。');
   process.exit(1);
 });

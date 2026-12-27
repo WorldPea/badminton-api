@@ -16,31 +16,87 @@ function workspace(ctx: TestContext) {
   return dir;
 }
 
-test('命令行只接受显式确认，--now 只查询一次，未授权不扣卡', (ctx) => {
-  const dir = workspace(ctx);
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--input-type=module','-e', `
+function book(dir: string, scenario: string, ...args: string[]) {
+  return spawnSync(process.execPath, ['--input-type=module','-e', `
+    import fs from 'node:fs';
     import child from 'node:child_process';
     import { syncBuiltinESMExports } from 'node:module';
-    import { MtopClient } from './src/mtop.ts';
+    import { MtopClient, MtopError } from './src/mtop.ts';
     import { saveCredentials, saveConfig, DEFAULT_CONFIG } from './src/config.ts';
     child.execFileSync = () => {};
     child.spawn = () => ({ unref() {} });
     syncBuiltinESMExports();
+    globalThis.fetch = async () => { throw new Error('测试禁止联网'); };
+    const scenario = ${JSON.stringify(scenario)};
     saveConfig({ ...DEFAULT_CONFIG, cardPay:true, contactMobile:'13800000000' });
     saveCredentials({ c:'test', xCentreToken:'test' });
+    if (scenario === 'log-failure') fs.mkdirSync('data/orders.jsonl');
+    const saved = () => fs.existsSync('data/tasks.json') ? JSON.parse(fs.readFileSync('data/tasks.json', 'utf8')) : [];
     MtopClient.prototype.call = async name => {
       console.log('call', name);
       if (name.endsWith('detail')) return {data:{name:'test'}};
+      if (name.endsWith('reserve.matrix.price') && scenario === 'switched') saveCredentials({ c:'new', xCentreToken:'new' });
+      if (name.endsWith('reserve.matrix.price') && scenario === 'card-disabled') saveConfig(DEFAULT_CONFIG);
+      if (name.endsWith('reserve.matrix.price') && scenario === 'cap-lowered') saveConfig({...DEFAULT_CONFIG,maxPrice:10000});
+      if (name.endsWith('queryById')) return {data:{order:{orderId:'demo',status: scenario === 'closed' ? 'CLOSED' : 'UNPAID'}}};
+      if (name.endsWith('reserve.matrix.price') && scenario === 'page-contract') return { data: {
+        records: ['B7','B4'].map(name => ({ name, rowList: [{
+          startTime:'14:00',endTime:'16:00',inventory:name==='B4'?1:0,price:50000,commodityId:'sku',pieceId:1,
+          reserveId:'slot-'+name,inSell:'AVALIABLE_FOR_SALE',
+        }] })),
+      } };
       if (name.endsWith('reserve.matrix.price')) return { data: {records: [{name:'B7', rowList:[{
-        startTime:'10:00',endTime:'12:00',inventory:1,price:25000,commodityId:'test',pieceId:1,reserveId:'test',inSell:'AVALIABLE_FOR_SALE'
+        startTime:'10:00',endTime:'12:00',inventory:1,price:25000,commodityId:'test',pieceId:1,reserveId:'test',inSell:'AVALIABLE_FOR_SALE',
+        curUserOrder: scenario === 'existing' ? { status:'UNPAID' } : null
       }]}]}};
-      if (name.endsWith('order.create')) return {data: {order:{orderId:'demo',status:'UNPAID',price:25000}}, raw:{}};
-      if (name.endsWith('user.my.info')) return {data:{}};
+      if (name.endsWith('user.my.info')) return {data:scenario === 'no-account' ? {} : {mobile:'13900001111'}};
+      if (name.endsWith('optimumDiscountCalculate')) return {data:{discountInOrderDetail:{
+        originPrice:25000,discountedPrice:22000,discountItems:[{discountType:'CARDS',code:'test'}],
+      }}};
+      if (name.endsWith('order.create')) {
+        if (saved().some(t => t.accountKey && t.creatingAt && !t.orderId)) console.log('已保存建单标记');
+        if (scenario === 'record-failure') fs.mkdirSync('data/tasks.json.tmp');
+        if (scenario === 'timeout') throw new Error('建单超时');
+        if (scenario === 'taken') throw new MtopError('已售罄', name, ['FAIL_BIZ_PIECE_INVENTORY_NONE']);
+        if (scenario === 'page-contract') return {data:{order:{orderId:'private-order-9876',companyId:1,status:'UNPAID',price:50000}},raw:{}};
+        return {data:{order:{orderId:'demo',companyId:1,status:'UNPAID',price:25000}}, raw:{}};
+      }
+      if (name.endsWith('startCardPay')) {
+        if (saved().some(t => t.orderId === 'demo')) console.log('已先保存订单');
+        if (scenario === 'pay-timeout') throw new Error('支付超时');
+        return {data:{status:'PAID',payment:22000}};
+      }
       throw new Error('unexpected request');
     };
-    process.argv.splice(1,0,'cli.ts','book','--now','--fast','--courts-needed','1');
+    process.argv.splice(1,0,'cli.ts','book','--now','--fast','--date','2099-12-19','--courts-needed','1');
     await import('./src/cli.ts');
   `, '--', ...args], { cwd: dir, encoding: 'utf8', timeout: 4000 });
+}
+
+test('矩阵 JSON 保留本人订单字段和状态，隐藏原单、手机号和嵌套凭据', ctx => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { MtopClient } from './src/mtop.ts';
+    import { saveCredentials } from './src/config.ts';
+    saveCredentials({ c: 'test', xCentreToken: 'test' });
+    MtopClient.prototype.call = async () => ({ data: { records: [{ name: 'B4', rowList: [
+      { price: 50000, curUserOrder: null },
+      { price: 50000, curUserOrder: { status: 'UNPAID', orderId: 'private-order',
+        mobile: '13800000000', items: [{ token: 'private-login' }] } },
+    ] }] } });
+    process.argv.splice(1, 0, 'cli.ts', 'matrix', '--date', '2099-12-19', '--json');
+    await import('./src/cli.ts');
+  `], { cwd: workspace(ctx), encoding: 'utf8', timeout: 4000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-|13800000000/);
+  const [empty, own] = JSON.parse(result.stdout)[0].rowList;
+  assert.equal(empty.curUserOrder, null);
+  assert.equal(own.price, 50000);
+  assert.deepEqual(own.curUserOrder, { status: 'UNPAID', orderId: '***', mobile: '***', items: [{ token: '***' }] });
+});
+
+test('命令行只接受显式确认，--now 只查询一次，未授权不扣卡', (ctx) => {
+  const dir = workspace(ctx);
+  const run = (...args: string[]) => book(dir, 'normal', ...args);
   for (const flag of ['--confirm=false','--max-price=oops','--max-price=1000']) {
     const res = run(flag);
     assert.equal(res.status, 1, flag);
@@ -49,11 +105,135 @@ test('命令行只接受显式确认，--now 只查询一次，未授权不扣�
   const dry = run();
   assert.equal(dry.status, 0, dry.stderr);
   assert.equal(dry.stdout.match(/reserve\.matrix\.price/g)?.length, 1);
-  assert.doesNotMatch(dry.stdout, /order\.create/);
+  assert.doesNotMatch(dry.stdout, /order\.create|user\.my\.info/);
+  assert.equal(fs.existsSync(path.join(dir, 'data/tasks.json')), false);
   const real = run('--confirm');
   assert.equal(real.status, 0, real.stderr);
   assert.match(real.stdout, /order\.create/);
+  assert.match(real.stdout, /已保存建单标记/);
   assert.doesNotMatch(real.stdout, /optimumDiscount|startCardPay/);
+
+  const again = run('--confirm');
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /已有|核对/);
+  assert.doesNotMatch(again.stdout, /stadium\.detail|matrix\.price|order\.create/);
+  const afterClose = book(dir, 'closed', '--confirm');
+  assert.equal(afterClose.status, 0, afterClose.stderr);
+  assert.match(afterClose.stdout, /queryById/);
+});
+
+test('与网页同一组场地和上限，命令行只选 B4，保留业务原单但隐藏诊断中的单号', ctx => {
+  const dir = workspace(ctx);
+  const args = ['--confirm', '--window', '14:00-16:00', '--courts', 'B7,B4', '--max-price'];
+  const over = book(dir, 'page-contract', ...args, '500.01');
+  assert.equal(over.status, 1);
+  assert.doesNotMatch(over.stdout, /call mtop/);
+  const result = book(dir, 'page-contract', ...args, '500');
+  assert.equal(result.status, 0, result.stderr);
+  const [saved] = JSON.parse(fs.readFileSync(path.join(dir, 'data/tasks.json'), 'utf8'));
+  assert.equal(saved.maxPrice, 50000);
+  assert.equal(saved.bookedCourt, 'B4');
+  assert.equal(saved.orderId, 'private-order-9876');
+  assert.equal(saved.cardPay, false);
+  assert.doesNotMatch(result.stdout + result.stderr + JSON.stringify(saved.logs), /private-order|startCardPay|13800000000/);
+});
+
+test('命令行建单遇到无效显式参数时不会回退默认值', ctx => {
+  const dir = workspace(ctx);
+  for (const flag of ['--date', '--date=2099-02-31', '--courts=,,', '--courts-needed=bad', '--window=10:00-12:00-extra',
+    '--days-before=oops', '--days-before=1.5', '--at=oops', '--timeout=NaN', '--timeout=1e308', '--mobile',
+    '--window=09:60-11:60', '--window=10:00:59-12:00', '--courts-needed=1.5']) {
+    const res = book(dir, 'normal', '--confirm', flag);
+    assert.equal(res.status, 1, flag);
+    assert.doesNotMatch(res.stdout, /call mtop/, flag);
+  }
+  assert.equal(book(dir, 'normal', '--confirm').status, 0, '参数错误仍会释放执行权');
+});
+
+test('命令行确认后若停用扣卡或收紧原价上限，则停止发单', ctx => {
+  const dir = workspace(ctx);
+  for (const scenario of ['card-disabled', 'cap-lowered']) {
+    const res = book(dir, scenario, '--confirm', '--max-price', '250', '--card-max', '220');
+    assert.equal(res.status, 1, scenario);
+    assert.match(res.stderr, /配置|上限/);
+    assert.doesNotMatch(res.stdout, /order\.create|startCardPay/);
+  }
+});
+
+test('命令行无法核实账号或已有本人订单时停止，明确场次拒绝不阻止下次授权', ctx => {
+  const dir = workspace(ctx);
+  for (const scenario of ['no-account', 'existing', 'switched']) {
+    const stopped = book(dir, scenario, '--confirm');
+    assert.equal(stopped.status, 1, scenario);
+    assert.match(stopped.stderr, /账号|已有|本人订单/);
+    assert.doesNotMatch(stopped.stdout, /order\.create|startCardPay/);
+  }
+  const taken = book(dir, 'taken', '--confirm');
+  assert.equal(taken.status, 1);
+  assert.match(taken.stdout, /已保存建单标记/);
+  assert.equal(book(dir, 'normal', '--confirm').status, 0);
+});
+
+test('命令行建单超时或支付超时均不重发，新的进程也不得重新建单', async ctx => {
+  for (const scenario of ['timeout', 'pay-timeout']) {
+    await ctx.test(scenario, t => {
+      const dir = workspace(t);
+      const res = book(dir, scenario, '--confirm', '--max-price', '250', '--card-max', '220', '--timeout', '2');
+      assert.equal(res.stdout.match(/order\.create/g)?.length, 1, res.stderr);
+      assert.match(res.stdout, /已保存建单标记/);
+      assert.match(res.stdout + res.stderr, /核对/);
+      assert.equal(res.stdout.match(/startCardPay/g)?.length ?? 0, scenario === 'timeout' ? 0 : 1);
+      if (scenario === 'pay-timeout') assert.match(res.stdout, /已先保存订单/);
+      const [saved] = JSON.parse(fs.readFileSync(path.join(dir, 'data/tasks.json'), 'utf8'));
+      assert.equal(saved.maxPrice, 25000);
+      assert.equal(saved.maxCardPayment, 22000);
+      if (scenario === 'timeout') assert.ok(saved.creatingAt && !saved.orderId);
+      else assert.ok(saved.orderId === 'demo' && saved.paymentUnknown);
+      const again = book(dir, 'normal', '--confirm');
+      assert.equal(again.status, 1);
+      assert.doesNotMatch(again.stdout, /order\.create|startCardPay/);
+    });
+  }
+});
+
+test('命令行只有单独授权扣卡且报价合规时才可自动支付', ctx => {
+  const dir = workspace(ctx);
+  for (const args of [['--card-max','220'], ['--confirm','--max-price','200','--card-max','220'], ['--confirm','--card-max','219.99']]) {
+    const denied = book(dir, 'normal', ...args);
+    assert.equal(denied.status, 1);
+    assert.doesNotMatch(denied.stdout, /order\.create|startCardPay/);
+  }
+  const paid = book(dir, 'normal', '--confirm', '--max-price', '250', '--card-max', '220');
+  assert.equal(paid.status, 0, paid.stderr);
+  assert.match(paid.stdout, /已先保存订单/);
+  assert.equal(paid.stdout.match(/startCardPay/g)?.length, 1);
+});
+
+test('命令行建单后订单日志写入失败，明确提示核对并阻止再次建单', ctx => {
+  const dir = workspace(ctx);
+  const res = book(dir, 'log-failure', '--confirm');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /已建单.*核对/);
+  assert.doesNotMatch(res.stderr, /EISDIR|orders\.jsonl/);
+  assert.equal(res.stdout.match(/order\.create/g)?.length, 1);
+  const retry = book(dir, 'normal', '--confirm');
+  assert.equal(retry.status, 1);
+  assert.doesNotMatch(retry.stdout, /order\.create/);
+});
+
+test('命令行保存订单号失败时停止扣款，旧的在途标记仍保护原单', ctx => {
+  const dir = workspace(ctx);
+  const res = book(dir, 'record-failure', '--confirm', '--card-max', '220');
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /核对/);
+  assert.match(res.stdout, /已保存建单标记/);
+  assert.doesNotMatch(res.stdout, /startCardPay/);
+  const [task] = JSON.parse(fs.readFileSync(path.join(dir, 'data/tasks.json'), 'utf8'));
+  assert.ok(task.creatingAt && !task.orderId);
+  fs.rmdirSync(path.join(dir, 'data/tasks.json.tmp'));
+  const retry = book(dir, 'normal', '--confirm');
+  assert.equal(retry.status, 1);
+  assert.doesNotMatch(retry.stdout, /order\.create|startCardPay/);
 });
 
 function cancel(dir: string, kind: string, ...args: string[]) {

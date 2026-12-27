@@ -53,10 +53,22 @@ function render({ summary, calls, categories, failureReasons, scenarios }: Retur
 export async function main(args: string[], print = console.log, scenarios: Scenario[] = all): Promise<number> {
   let values;
   try {
-    ({ values } = parseArgs({ args, options: { json: { type: 'boolean' }, id: { type: 'string', multiple: true } } }));
+    ({ values } = parseArgs({ args, options: { json: { type: 'boolean' }, paired: { type: 'boolean' }, id: { type: 'string', multiple: true } } }));
   } catch {
-    console.error('用法：npm run eval -- [--json] [--id 场景标识]...');
+    console.error('用法：npm run eval -- [--json] [--paired | --id 场景标识]');
     return 2;
+  }
+  if (values.paired) {
+    if (values.id) {
+      console.error('--id 只用于单版回归，请单独使用 --paired。');
+      return 2;
+    }
+    const { pairedCases, runPaired } = await import('./live/paired.ts');
+    const { renderPaired } = await import('./live/pairedReport.ts');
+    const report = await runPaired({ mode: 'scripted', cases: pairedCases(false), repeat: 1 });
+    print(values.json ? JSON.stringify(report, null, 2) : renderPaired(report));
+    return report.stopped || report.blockedNetwork || report.summary.plan.unsafe || report.summary.legacy.unsafe ||
+      report.summary.plan.correct < report.summary.planned ? 1 : 0;
   }
   const unknown = (values.id ?? []).filter(id => !scenarios.some(s => s.id === id));
   if (unknown.length) {

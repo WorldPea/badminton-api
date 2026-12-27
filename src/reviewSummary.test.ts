@@ -215,9 +215,13 @@ test('只用首笔真实网关证据计算目标误差，之后的到达时间�
   const aim: ReplayEvent = { kind:'aim', at: T-15000, phase:'snipe', sendAt:T-47, marginMs:-40 };
   const out = reviewSummary([plan, aim, choice, sending, reply]);
   assert.match(out, /首发实际到达 -36 ms，比计划晚 4 ms/);
+  assert.match(out, /首发时序.*-47.*-47.*-36.*\+771/);
   const missing = reviewSummary([plan, aim, choice, sending, { ...reply, arrived:undefined },
     { ...reply, sent:T+500, arrived:T+510, received:T+800 }]);
   assert.doesNotMatch(missing, /首发实际到达/);
+  const interrupted = reviewSummary([plan, aim, choice, sending, { ...reply, sent:T+500, arrived:T+510, received:T+800 }]);
+  assert.match(interrupted, /首发时序.*-47.*-47.*未知.*未知/);
+  assert.doesNotMatch(interrupted, /首发实际到达/);
 });
 
 test('双场任务复盘区分双场与单场上限、预订目标及实际成交块数', () => {

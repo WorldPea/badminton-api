@@ -77,6 +77,8 @@ export type Workflow = {
   /** conditional 时用户说过的分支。 */
   book: boolean;
   watch: boolean;
+  /** 用户明确指定的捡漏缺口，不改变实际所需块数。 */
+  shortBy?: number;
   release: boolean;
   /** 要求来自最新一条消息，而不是沿用上文。 */
   latest: boolean;
@@ -103,7 +105,7 @@ export type AgentReply =
   | (BookingDraft & { inventory?: Inventory });
 
 /** 决定本轮开放哪些工具的全部依据。 */
-export type BookingState = { flow: Workflow; inventory?: Inventory };
+export type BookingState = { flow: Workflow; inventory?: Inventory; courtsNeeded?: number };
 
 /** reply 直接交给页面，feedback 是回传给模型的库存摘要。 */
 export type ToolOutcome = { reply: AgentReply } | { feedback: JsonObject };

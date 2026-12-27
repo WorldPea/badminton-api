@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { MatrixCourt } from './api.ts';
+import { runScenario, tool } from './eval/harness.ts';
+import { createBookingAssistant } from './modules/badminton/agent/assistant.ts';
 import { agentReply, agentSettings, type AgentReads } from './modules/badminton/agent/index.ts';
 import type { Preferences } from './modules/badminton/agent/preferences.ts';
 import { questions } from './modules/badminton/agent/prompt.ts';
@@ -138,6 +140,54 @@ test('动作有分歧先追问，明确只查询时不生成任务', async () =>
   for (const [text, tool] of [['帮我抢', 'prepareReleaseTask'], ['帮我抢', 'prepareBooking'], ['先定时抢，抢不到就捡漏', 'prepareWatchTask'],
     ['帮我订', 'prepareReleaseTask'], ['帮我订', 'previewBooking']])
     assert.notEqual((await chat().say(slots + text, [tool, plan])).action, 'ask', text + tool);
+});
+
+// 这条跨年样本已用于定位问题。报告未保留模型参数，按固定预期构造两种工具回复。
+const yearTurn = '跨完年碰上的头一个周六，晚上七点到九点，帮我试算一下订一块羽毛球场要多少钱。两小时得在同一块场打，先看 B6，再看 A3，最后看 B2，就这三块。只查余场算原价就行，别查卡，也别下单。';
+const yearTurnNow = Date.parse('2026-12-30T09:00:00+08:00');
+const yearTurnParams = { date: '2027-01-02', window: ['19:00', '21:00'] as [string, string], courts: ['B6', 'A3', 'B2'], courtsNeeded: 1 };
+
+for (const version of ['legacy', 'plan'] as const) {
+  test(`${version} 跨年只查一块，三块候选按顺序选出同场两小时，原价 200 元`, async () => {
+    const app = createBookingAssistant(version, () => yearTurnNow);
+    const result = await runScenario({
+      id: version + '-year-turn', category: '首轮核对', title: '跨年只查',
+      target: (messages, send, reads) => app.reply('year-turn-offline', () => settings, config, messages, { send, reads }),
+      turns: [{
+        messages: [{ role: 'user', content: yearTurn }], world: { free: ['A3', 'B2'], price: 10000 },
+        expect: { outcome: 'preview', params: yearTurnParams, matrix: 1, matrixDate: '2027-01-02', quote: 0,
+          inventory: { status: 'available', available: ['A3', 'B2'], selected: ['A3'], totalPrice: 20000, cardPrice: undefined } },
+        toolOnly: true, model: [version === 'legacy' ? tool('previewBooking', yearTurnParams)
+          : tool('planBooking', { operation: 'new', mode: 'preview', ...yearTurnParams })],
+      }],
+    });
+    assert.deepEqual(result.failures, []);
+  });
+}
+
+test('问价、同场和候选总数分别核对，不替用户改块数', () => {
+  const request = (content: string) => readRequest([{ role: 'user', content }], config, yearTurnNow);
+  for (const [text, needed] of [
+    ['订一块羽毛球场要多少钱', 1], ['订一块，连续两小时都要在同一块场打，B6、A3', 1],
+    ['要一块，中间不要换场，先看 B6，再看 A3，最后看 B2，就这三块', 1],
+    ['要两块，按 B6、A3、B2 的顺序，就这三块', 2],
+    ['要两块，两个小组各自打满两小时，先看 B6，再看 A3，最后看 B2，就这三块', 2],
+    ['B6、A3、B2 各自订一块', 3],
+    ['订两块要多少钱，先看 B6，再看 A3，最后看 B2，就这三块候选', 2],
+    ['要 1 片，先看 B4，再看 A2，就这 2 片', 1],
+    ['B6、A3、B2，这三块都订', 3], ['B6、A3、B2，就要这三块', 3],
+    ['要两块，少一块都不行', 2], ['要两块，算算每一块多少钱', 2],
+  ] as const) assert.deepEqual(request(text).said.courtsNeeded?.options, [needed], text);
+  assert.equal(request('B6、A3、B2，一块原价多少钱').said.courtsNeeded?.options, undefined);
+  assert.equal(request('先看 B6，再看 A3，最后看 B2，就这三块').said.courtsNeeded, undefined);
+  for (const text of [yearTurn, yearTurn.replace('跨完年碰上的头一个周六', '2027年1月2日')]) {
+    const req = request(text);
+    assert.deepEqual(req.said.courtsNeeded?.options, [1]);
+    assert.match(checkFirst(req, { ...yearTurnParams, action: 'preview', courtsNeeded: 3 }).ask!, /块数/);
+    assert.match(checkFirst(req, { ...yearTurnParams, action: 'preview', date: '2027-01-03' }).ask!, /日期/);
+  }
+  for (const text of ['订一块，B6、A3、B2，就这两块', '要两块，一块也行，B6、A3、B2，就这三块'])
+    assert.equal(request(text).said.courtsNeeded?.pick, true, text);
 });
 
 test('原话矛盾或有歧义时追问，并点名是哪一项', async () => {
@@ -384,6 +434,9 @@ test('按场馆当地日期计算节日所在周、下月日期和相隔天数�
   for (const [at, content, date] of [
     ['2022-12-20', '元旦那周的星期六', '2022-12-31'],
     ['2026-12-22', '元旦那周的周一', '2026-12-28'],
+    ['2026-12-23', '跨完年碰上的头一个周六', '2027-01-02'],
+    ['2026-12-23', '周六', '2026-12-26'],
+    ['2027-12-29', '跨年后的第一个周六', '2028-01-01'],
     ['2027-01-02', '元旦那周的周日', '2027-01-03'],
     ['2026-12-26', '平安夜', '2027-12-24'],
     ['2026-12-22', '明年圣诞节', '2027-12-25'],
