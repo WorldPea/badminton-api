@@ -20,15 +20,22 @@ type Call = {
 /** 加载真实页面脚本。流式接口由测试控制每一段，reply 指定时直接返回该响应。 */
 async function open(html: string, scripts: string[], { legacy = false, setup = '' } = {}) {
   const elements = new Map<string, any>();
-  const element = (attrs = '') => ({
-    checked: false, disabled: /\bdisabled\b/.test(attrs), hidden: /\bhidden\b/.test(attrs), value: '', textContent: '', dataset: {}, children: [] as any[],
-    get childElementCount(): number { return this.children.length; },
-    classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, querySelectorAll: () => [], addEventListener() {}, showModal() {}, close() {}, scrollIntoView() {},
-    focused: 0, focus() { this.focused++; },
-    appendChild(child: any) { this.children.push(child); },
-    replaceChildren() { this.children = []; },
-    set innerHTML(value: string) { if (/回复|<b>/.test(value)) throw new Error('只能展示纯文本'); },
-  });
+  const element = (attrs = '') => {
+    const listeners = new Map<string, ((...args: any[]) => void)[]>();
+    return {
+      checked: false, disabled: /\bdisabled\b/.test(attrs), hidden: /\bhidden\b/.test(attrs), value: '', textContent: '', dataset: {}, children: [] as any[],
+      style: {} as Record<string, string>, scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+      get childElementCount(): number { return this.children.length; },
+      classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, querySelectorAll: () => [],
+      addEventListener(type: string, fn: (...args: any[]) => void) { (listeners.get(type) ?? listeners.set(type, []).get(type)!).push(fn); },
+      dispatch(type: string) { for (const fn of listeners.get(type) ?? []) fn(); },
+      showModal() {}, close() {}, scrollIntoView() {},
+      focused: 0, focus() { this.focused++; },
+      appendChild(child: any) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+      set innerHTML(value: string) { if (/回复|<b>/.test(value)) throw new Error('只能展示纯文本'); },
+    };
+  };
   for (const [, id, attrs] of read(html).matchAll(/\bid="([^"]+)"([^>]*)>/g)) elements.set(id, element(attrs));
   const el = (id: string) => {
     if (!elements.has(id)) elements.set(id, element());
@@ -396,4 +403,38 @@ test('通用助手页可以停止，断线、服务端错误和旧浏览器都�
   assert.deepEqual(plain.call.headers, { 'Content-Type': 'application/json' });
   assert.equal(old.log().at(-1), '笔记内容');
   old.idle();
+});
+
+test('向上翻看历史时不强行拉回底部，点回到底部或发新消息再归位', async () => {
+  const page = await booking();
+  const scroll = page.el('agent-scroll');
+  const toBottom = page.el('agent-to-bottom');
+  scroll.clientHeight = 400;
+  scroll.scrollHeight = 1000;
+  scroll.scrollTop = 600;
+  scroll.dispatch('scroll');
+  assert.equal(toBottom.hidden, true);
+
+  // 模拟用户向上翻看历史，流式输出和最终回复都不强行把滚动条拉回底部。
+  const { done, call } = await page.start('捡漏是什么');
+  assert.equal(scroll.scrollTop, 1000);
+  scroll.scrollTop = 120;
+  scroll.dispatch('scroll');
+  assert.equal(toBottom.hidden, false);
+
+  call.emit('progress', { stage: 'model' });
+  call.emit('delta', { text: '捡漏会反复查询。' });
+  await tick();
+  assert.equal(scroll.scrollTop, 120);
+  assert.equal(toBottom.hidden, false);
+
+  call.emit('result', chatReply);
+  await done;
+  assert.equal(scroll.scrollTop, 120);
+  assert.equal(toBottom.hidden, false);
+
+  // 点击“回到底部”后立即归位并隐藏按钮。
+  toBottom.onclick();
+  assert.equal(scroll.scrollTop, 1000);
+  assert.equal(toBottom.hidden, true);
 });

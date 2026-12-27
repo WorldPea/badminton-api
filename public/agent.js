@@ -17,26 +17,53 @@
   let pending = null;
   const live = $('agent-live');
   const stopButton = $('agent-stop');
+  const scrollBox = $('agent-scroll');
+  const toBottom = $('agent-to-bottom');
   const stages = { accepted: '正在解析需求…', model: '正在等待模型回复…', inventory: '正在查询场次…', quote: '正在查询卡价…' };
 
-  function bottom() {
-    $('agent-scroll').scrollTop = $('agent-scroll').scrollHeight;
+  function scrollGap() {
+    return (scrollBox.scrollHeight || 0) - (scrollBox.scrollTop || 0) - (scrollBox.clientHeight || 0);
+  }
+
+  function nearBottom() {
+    return scrollGap() < 80;
+  }
+
+  function syncToBottom() {
+    if (!toBottom) return;
+    const overflow = (scrollBox.scrollHeight || 0) - (scrollBox.clientHeight || 0) > 40;
+    toBottom.hidden = !overflow || scrollGap() < 80;
+  }
+
+  function bottom(force = true, smooth = false) {
+    if (!force && !nearBottom()) return syncToBottom();
+    if (smooth && scrollBox.scrollTo) scrollBox.scrollTo({ top: scrollBox.scrollHeight, behavior: 'smooth' });
+    else scrollBox.scrollTop = scrollBox.scrollHeight;
+    syncToBottom();
+  }
+
+  function resizeInput() {
+    if (!input.style) return;
+    input.style.height = 'auto';
+    if (input.scrollHeight) input.style.height = Math.min(input.scrollHeight, 120) + 'px';
   }
 
   function say(text, className = '') {
+    const follow = className === 'agent-user' || nearBottom();
     const line = document.createElement('div');
     line.className = className;
     line.textContent = text;
     $('agent-log').appendChild(line);
-    bottom();
+    bottom(follow);
   }
 
   function progress(text = '') {
+    const follow = nearBottom();
     busy = Boolean(text);
     $('agent-progress').textContent = text;
     for (const id of ['agent-new', 'agent-tasks', 'agent-send']) $(id).disabled = busy;
     $('agent-start').hidden = $('agent-log').childElementCount > 0;
-    bottom();
+    bottom(follow);
   }
 
   function discard() {
@@ -55,15 +82,14 @@
 
   /** 实时进度和文字只用于展示，返回的最终结果才算数。 */
   function showEvent(event, data) {
-    const box = $('agent-scroll');
-    const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    const follow = nearBottom();
     if (event === 'delta') {
       live.textContent += data.text;
       live.hidden = false;
     }
     const text = event === 'delta' ? '正在生成回答…' : stages[data.stage];
     if (text) $('agent-progress').textContent = text;
-    if (follow) bottom();
+    bottom(follow);
   }
 
   function streaming(on) {
@@ -133,6 +159,7 @@
     $('agent-max').value = max;
     card.hidden = false;
     syncCard();
+    bottom(true);
   }
 
   // 取消、退款只定位到原页面，确认和执行仍使用原有流程。
@@ -245,7 +272,7 @@
     const action = immediate ? '立即建单' : order ? '挂自动建单任务' : '挂只探路任务';
     $('agent-run').textContent = action + (pay ? '并授权扣卡' : '');
     $('agent-run').className = order ? 'danger' : 'primary';
-    bottom();
+    bottom(nearBottom());
   }
 
   function showDraft(draft) {
@@ -286,6 +313,7 @@
     $('agent-max').placeholder = `建单必填，最高 ${money(state.config.maxPrice)}`;
     card.hidden = false;
     syncCard();
+    bottom(true);
   }
 
   // 手改的原价上限先写回服务端草稿和对话文字，之后只改其他条件时才不会恢复成旧值。
@@ -314,6 +342,7 @@
     if (!localTasks) {
       discard();
       input.value = '';
+      resizeInput();
     }
     say(text, 'agent-user');
     progress(localTasks ? '正在读取任务…' : '正在解析需求，按需查询场次…');
@@ -426,8 +455,11 @@
     }
   }
 
-  $('agent-open').onclick = () => { dialog.showModal(); input.focus(); bottom(); };
+  $('agent-open').onclick = () => { dialog.showModal(); resizeInput(); input.focus(); bottom(true); };
   $('agent-close').onclick = () => dialog.close();
+  scrollBox.addEventListener?.('scroll', syncToBottom, { passive: true });
+  if (toBottom) toBottom.onclick = () => bottom(true, true);
+  input.addEventListener?.('input', resizeInput);
   $('agent-auto').onchange = $('agent-pay').onchange = syncCard;
   $('agent-run').onclick = run;
   stopButton.onclick = stop;
@@ -437,7 +469,9 @@
     resetChat();
     $('agent-log').replaceChildren();
     input.value = '';
+    resizeInput();
     progress();
+    bottom(true);
     input.focus();
   };
   $('agent-tasks').onclick = () => chat('查看当前任务', true);
@@ -452,6 +486,6 @@
     }
   };
   for (const button of dialog.querySelectorAll('[data-example]')) {
-    button.onclick = () => { input.value = button.dataset.example; input.focus(); };
+    button.onclick = () => { input.value = button.dataset.example; resizeInput(); input.focus(); };
   }
 })();
