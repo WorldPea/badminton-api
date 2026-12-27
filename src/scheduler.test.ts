@@ -843,9 +843,10 @@ test('首发写完后才预取，准点重试共享预取，明确拒单时只�
         choices: ['B7','B4'].map(c => ({ window, courts: [c] })),
       };
       const releaseAt = Date.now() + 180000;
-      const clock = { rtt: 12, now: () => releaseAt + (Date.now() - started) + age,
+      // 首发、预取和重试共用只向前走的模拟时间，避免落盘耗时让首发时间晚于预取。
+      let elapsed = 0;
+      const clock = { rtt: 12, now: () => releaseAt + elapsed,
         waitUntil: async () => true, calibrate: async (n: number) => ({ offset: 0, rtt: 12, samples: n }) };
-      let started = Date.now(), age = 0;
       const events: string[] = [];
       const orders: string[] = [];
       const matrix = (open: boolean) => ({ records: plan.courts.map(name => ({
@@ -869,7 +870,6 @@ test('首发写完后才预取，准点重试共享预取，明确拒单时只�
         createOrder: async ({data}: {data:{reserveItems:string}}) => {
           orders.push(JSON.parse(data.reserveItems)[0].reserveId);
           if (orders.length === 1) {
-            started = Date.now();
             events.push('首发');
             await first.promise;
             if (scene === '首发未知') throw Error('timeout');
@@ -908,14 +908,16 @@ test('首发写完后才预取，准点重试共享预取，明确拒单时只�
         written();
         if (retry) {
           if (scene === '重试前的快照晚到') {
+            elapsed = 100;
             await until(() => !!signal);
-            age += 10;
+            elapsed += 10;
           }
           first.resolve();
           await until(() => orders.length === 2);
           assert.deepEqual(orders, ['B7-14', 'B7-14']);
           assert.equal(signal?.aborted ?? false, false);
         }
+        if (!signal) elapsed = 100;
         await until(() => !!signal);
       }
       if (!['还在查','首发成功','首发未知','重试成功','重试未知'].includes(scene)) {
@@ -924,7 +926,7 @@ test('首发写完后才预取，准点重试共享预取，明确拒单时只�
         prefetch.resolve(next);
         await new Promise(r => setImmediate(r));
       }
-      if (scene === '已过期') age = 1500;
+      if (scene === '已过期') elapsed = 1500;
       assert.deepEqual(orders, retry ? ['B7-14','B7-14'] : ['B7-14']);
       if (retry) second.resolve();
       else first.resolve();
