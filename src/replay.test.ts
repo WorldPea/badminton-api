@@ -149,6 +149,51 @@ test('校时保留每个已有样本含失败，不增加校时次数', async ()
   assert.doesNotMatch(JSON.stringify(samples), /private-/);
 });
 
+test('系统时间偏慢且在建单期间回拨，复盘仍与调度同钟，网关和订单时间不再校时', async ctx => {
+  const dir = makeDir();
+  const file = files(dir, 'clock');
+  const T = Math.ceil(performance.timeOrigin) + 20000;
+  let local = T - 1000;
+  let wall = local - 89;
+  ctx.mock.method(performance, 'now', () => local - performance.timeOrigin);
+  ctx.mock.method(Date, 'now', () => wall);
+  const replay = new Replay(path.join(dir, 'replays'), {
+    ...input(true), id: 'clock', releaseAt: T, createdAt: wall, status: 'waiting', attempts: 0, logs: [],
+    timeoutMs: 120000, intervalMs: 300,
+  }, false);
+  const clock = new ServerClock(async () => ({
+    status: 200, setCookies: [], text: JSON.stringify({ data: { t: T - 1080 } }),
+  }));
+  const estimate = await clock.calibrate(1, false, replay.observer('calibration'));
+  replay.add('calibration', { kind: 'clock', ...estimate });
+  local = T + 24;
+  wall = local - 89;
+  const api = createApi(new MtopClient({ c: '', xCentreToken: '', altySsoToken: '' }, {
+    observe: replay.observer('snipe'),
+    transport: async url => {
+      assert.equal(new URL(url).searchParams.get('t'), String(T - 65));
+      local += 3123;
+      wall -= 5000;
+      return { status: 200, setCookies: [], text: JSON.stringify({
+        ret: ['SUCCESS'], traceId: 'abcd1234' + (T - 37), data: { order: { status: 'UNPAID', gmtCreate: T + 3000 } },
+      }) };
+    },
+  }));
+  assert.equal(clock.now() - T, -56);
+  await api.createOrder({ data: {}, sign: '' });
+  assert.equal(clock.now() - T, 3067);
+  replay.add('finish', { kind: 'end', outcome: '已建单' });
+  ctx.mock.restoreAll();
+  await until(() => file.md().includes('已建单'));
+  assert.match(file.md(), /-56 \/ -37 \/ \+3067 \| 3123/);
+  const events = file.events();
+  const [sent, reply] = events.filter(e => e.api === 'trade.order.create');
+  assert.equal(sent.sent, reply.sent);
+  assert.equal(reply.created, T + 3000);
+  assert.equal(events.find(e => e.phase === 'calibration').sent, T - 1000);
+  assert.equal(events.at(-1).at, T + 3147);
+});
+
 test('成功和建单未知均在任务结束后补两次快照，补采异常不回到交易流程', async ctx => {
   for (const mode of ['ordered','unknown','probe-fail'] as const) {
     await ctx.test(mode, async () => {

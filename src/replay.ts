@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { localNow } from './clock.ts';
 import type { Task } from './scheduler.ts';
 import type { BookingChoice } from './select.ts';
 import type { RequestObservation } from './requestObservation.ts';
@@ -68,7 +69,7 @@ export class Replay {
     if (this.failed) return;
     if (data.kind === 'clock') this.offsetMs = data.offset;
     if (data.kind === 'end') this.ended = true;
-    this.queue.push({ ...data, phase, at: Date.now(), offsetMs: this.offsetMs });
+    this.queue.push({ ...data, phase, at: Math.round(localNow()), offsetMs: this.offsetMs });
     if (!this.flushing) {
       this.flushing = true;
       setImmediate(() => void this.flush());

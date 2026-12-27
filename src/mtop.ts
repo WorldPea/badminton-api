@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { observeRequest, type RequestObservation } from './requestObservation.ts';
+import { observationTiming, observeRequest, type RequestObservation } from './requestObservation.ts';
 import { defaultTransport, type Transport, type TransportResponse } from './transport.ts';
 
 /**
@@ -204,11 +204,11 @@ export class MtopClient {
       let res: TransportResponse;
       try {
         const pending = this.transport(url, { method, headers, body, timeoutMs: this.timeoutMs });
-        if (this.observe) observeRequest(this.observe, api, data, { sent: started });
+        if (this.observe) observeRequest(this.observe, api, data, observationTiming(begin));
         res = await pending;
       } catch (error) {
         if (this.observe) observeRequest(this.observe, api, data, {
-          sent: started, received: Date.now(), elapsedMs: performance.now() - begin,
+          ...observationTiming(begin, performance.now()),
           code: error instanceof Error && error.name === 'TimeoutError' ? 'TIMEOUT' : 'NETWORK_ERROR',
         });
         throw error;
@@ -216,7 +216,7 @@ export class MtopClient {
       const received = Date.now();
       this.lastLatencyMs = received - started;
       const timing = this.observe
-        ? { sent: started, received, elapsedMs: performance.now() - begin, status: res.status }
+        ? { ...observationTiming(begin, performance.now()), status: res.status }
         : undefined;
 
       const text = res.text;

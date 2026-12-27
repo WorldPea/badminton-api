@@ -30,6 +30,13 @@ export type RequestObservation = {
   orderStatus?: string;
 };
 
+/** 与调度的 localNow() 使用同一时间基准，校时偏差只在生成报告时加一次。 */
+export function observationTiming(start: number, end?: number) {
+  const sent = Math.round(performance.timeOrigin + start);
+  if (end === undefined) return { sent };
+  return { sent, received: Math.round(performance.timeOrigin + end), elapsedMs: end - start };
+}
+
 const prefix = 'mtop.sports.centre.c.';
 const endpoints = new Set([
   'front.get.stadium.detail', 'user.my.info', 'reserve.queryDailySummary', 'reserve.matrix.price',

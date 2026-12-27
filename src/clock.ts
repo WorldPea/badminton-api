@@ -1,4 +1,4 @@
-import type { RequestObservation } from './requestObservation.ts';
+import { observationTiming, type RequestObservation } from './requestObservation.ts';
 import { mtopPool, MTOP_ORIGIN, type Transport, defaultTransport } from './transport.ts';
 
 /**
@@ -74,7 +74,6 @@ export class ServerClock {
   async calibrate(n: number, merge = false, observe?: (event: RequestObservation & { sampleOffset?: number }) => void): Promise<ClockEstimate> {
     const fresh: ClockSample[] = [];
     for (let i = 0; i <= n; i++) {
-      const sent = Date.now();
       const start = performance.now();
       let sample: ClockSample | undefined;
       try {
@@ -85,8 +84,8 @@ export class ServerClock {
       }
       if (observe) {
         try {
-          observe({ kind: 'request', api: 'mtop.common.gettimestamp', sent, received: Date.now(),
-            elapsedMs: performance.now() - start, sampleOffset: sample?.offset, code: sample ? 'SUCCESS' : 'NETWORK_ERROR' });
+          observe({ kind: 'request', api: 'mtop.common.gettimestamp', ...observationTiming(start, performance.now()),
+            sampleOffset: sample?.offset, code: sample ? 'SUCCESS' : 'NETWORK_ERROR' });
         } catch { /* 监控不能改变校时结果 */ }
       }
     }

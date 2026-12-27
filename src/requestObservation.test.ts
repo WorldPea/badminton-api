@@ -142,11 +142,17 @@ test('异常格式不透传到复盘，观察器异步失败不会干扰请求',
   assert.doesNotMatch(JSON.stringify(events), /private/);
 });
 
-test('超时保留原异常且终态只有一次，失败消息不泄漏', async () => {
+test('超时保留原异常和单调计时，终态只有一次，失败消息不泄漏', async ctx => {
+  const start = Math.ceil(performance.timeOrigin) + 1000;
+  let now = start;
+  ctx.mock.method(performance, 'now', () => now - performance.timeOrigin);
+  ctx.mock.method(Date, 'now', () => start - 89);
   const err = Object.assign(new Error('private-timeout'), { name: 'TimeoutError' });
-  const { api, events } = fixture(async () => { throw err; });
+  const { api, events } = fixture(async () => { now += 1500; throw err; });
   await assert.rejects(api.createOrder(order), reason => reason === err);
   assert.deepEqual(events.map(e => [e.kind, e.code]), [['sending', undefined], ['request', 'TIMEOUT']]);
+  assert.deepEqual(events.map(e => [e.sent, e.received]), [[start, undefined], [start, start + 1500]]);
+  assert.equal(events[1].elapsedMs, 1500);
   assert.equal(events[1].arrived, undefined);
   assert.doesNotMatch(JSON.stringify(events), /private/);
 });
