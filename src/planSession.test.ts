@@ -423,3 +423,58 @@ test('中文间隔也走快捷修改，不能通过引用旧摘要修改已挂�
   assert.equal(calls.matrix, 0);
   assert.equal((await say('把已挂任务的间隔改成 12 秒', { ...modify, intervalSeconds: 12 })).action, 'ask');
 });
+
+test('多轮零散逐项追问即使模型误调 ask 也能稳步补齐，不泄露旧值也不死循环', async () => {
+  const { say, requests, calls } = fixture();
+  assert.deepEqual(await say('订29号的场地', askAction), { action: 'ask', text: questions.window });
+  assert.deepEqual(await say('14到16', askDate), { action: 'ask', text: questions.courts });
+  assert.match(requests.at(-1).messages[0].content, /已确定：日期、操作方式/);
+  assert.doesNotMatch(requests.at(-1).messages[0].content, /订29号|14:00|B7/);
+
+  assert.deepEqual(await say('B7', askDate), { action: 'ask', text: questions.courtsNeeded });
+  assert.match(requests.at(-1).messages[0].content, /已确定：日期、时段、操作方式/);
+  assert.doesNotMatch(requests.at(-1).messages[0].content, /订29号|14:00|14到16/);
+  const result = await say('1', askAction);
+  assert.deepEqual(params(result, 'book'), {
+    date: '2026-12-29', window: ['14:00', '16:00'], courts: ['B7'], courtsNeeded: 1,
+  });
+  assert.equal(calls.matrix, 1);
+});
+
+test('先说日期再说定时抢等乱序逐项追问、裸日号、小写场号和冗余旧模式都能正常推进', async () => {
+  // 场景一：首轮只说日期，次轮先补操作方式，再逐项补齐，全程即使模型误调 ask 也推进到出卡。
+  const a = fixture();
+  assert.deepEqual(await a.say('30号', askAction), { action: 'ask', text: questions.window });
+  assert.deepEqual(await a.say('定时抢', askDate), { action: 'ask', text: questions.window });
+  assert.deepEqual(await a.say('14到16', askAction), { action: 'ask', text: questions.courts });
+  assert.deepEqual(await a.say('B7, B6', askDate), { action: 'ask', text: questions.courtsNeeded });
+  const scheduled = await a.say('两块', askAction);
+  assert.deepEqual(params(scheduled, 'release'), {
+    date: '2026-12-30', window: ['14:00', '16:00'], courts: ['B7', 'B6'], courtsNeeded: 2,
+    mode: 'release', daysBefore: 2, at: '07:00:00',
+  });
+  assert.equal(a.calls.matrix, 0);
+
+  // 场景二：追问日期时回复裸数字“30”；追问场地时模型误填 new、小写场号和重复旧 mode。
+  const b = fixture();
+  assert.deepEqual(await b.say('定时抢', askDate), { action: 'ask', text: questions.date });
+  assert.deepEqual(await b.say('30', askAction), { action: 'ask', text: questions.window });
+  assert.deepEqual(await b.say('14到16', { operation: 'new', mode: 'release', window: ['14:00', '16:00'] }), { action: 'ask', text: questions.courts });
+  assert.deepEqual(await b.say('b7', { operation: 'supplement', mode: 'release', courts: ['b7'] }), { action: 'ask', text: questions.courtsNeeded });
+  const one = await b.say('单场', { operation: 'supplement', mode: 'release', courtsNeeded: 1 });
+  assert.deepEqual(params(one, 'release'), {
+    date: '2026-12-30', window: ['14:00', '16:00'], courts: ['B7'], courtsNeeded: 1,
+    mode: 'release', daysBefore: 2, at: '07:00:00',
+  });
+});
+
+test('多轮追问兜底不放过带否定、疑问、多余条件或越权字段的消息', async () => {
+  const f = fixture();
+  assert.deepEqual(await f.say('订29号的场地', askAction), { action: 'ask', text: questions.window });
+  assert.deepEqual(await f.say('14到16', askDate), { action: 'ask', text: questions.courts });
+  for (const text of ['B7可以吗？', '不要B7', 'B7或者B6，改成明天', 'B7，预算200元']) {
+    assert.deepEqual(await f.say(text, askAction), { action: 'ask', text: questions.action }, text);
+  }
+  await assert.rejects(f.say('B7', async () => tool({ field: 'date', cardPay: true }, 'ask')), /未能识别/);
+  assert.equal(f.calls.matrix, 0);
+});

@@ -4,7 +4,7 @@ import { AgentLoopError } from '../../../core/loop.ts';
 import { unavailable } from './client.ts';
 import { localAnswer } from './conversation.ts';
 import { executePlan, futurePrice } from './planExecution.ts';
-import { checkPlan, checkedView, independentBooking, initialPlan, requiresTaskCardPrice, windowSupplement } from './planGuard.ts';
+import { checkPlan, checkedView, independentBooking, initialPlan, partialNewPlan, pendingSupplement, requiresTaskCardPrice } from './planGuard.ts';
 import { planInstructions, planSession, type PlanContext } from './planTools.ts';
 import type { PlanToolName } from './planTypes.ts';
 import { badReply, bookingError, history } from './prompt.ts';
@@ -37,8 +37,12 @@ export async function runPlan(
       execute(call, signal) {
         // 只处理单字段追问。纠正后仍经过计划工具的参数、权限和业务校验。
         if (call.name === 'ask' && Object.keys(call.args).length === 1) {
-          const booking = fresh && call.args.field === 'unsupported' ? independentBooking(text, config, now)
-            : state?.pending === 'window' && call.args.field === 'date' ? windowSupplement(text, config, now) : undefined;
+          const booking = fresh
+            ? (call.args.field === 'unsupported' ? independentBooking(text, config, now) : undefined) ??
+              partialNewPlan(text, config, now)
+            : state?.pending
+              ? pendingSupplement(state.pending, state.known ?? [], text, config, now)
+              : undefined;
           if (booking) return session.execute({ name: 'planBooking', args: booking }, signal);
         }
         return session.execute(call, signal);

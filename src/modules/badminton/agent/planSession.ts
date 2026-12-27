@@ -5,6 +5,7 @@ import { explainPlan } from './planChat.ts';
 import { executePlan, futurePrice } from './planExecution.ts';
 import { onlyLook, requiresTaskCardPrice } from './planGuard.ts';
 import { currentText, runPlan } from './planner.ts';
+import type { PlanField } from './planTools.ts';
 import { normalizeInterval } from './planTiming.ts';
 import { missingField, preview, resolvePlan, updatePlan, type Missing, type SavedPlan } from './planUpdate.ts';
 import { bookingError, questions } from './prompt.ts';
@@ -49,6 +50,16 @@ async function respond(
     return reply;
   }
 
+  const known: PlanField[] | undefined = pending ? (() => {
+    const resolved = resolvePlan(pending);
+    return ([
+      resolved.date && 'date',
+      resolved.window && 'window',
+      resolved.courts?.length && 'courts',
+      resolved.courtsNeeded && 'courtsNeeded',
+      resolved.mode && 'mode',
+    ].filter(Boolean) as PlanField[]);
+  })() : undefined;
   const settings = typeof source === 'function' ? source() : source;
   const reply = await runPlan(settings, config, text, now, { ...options, deadline }, {
     async explain(topic) {
@@ -73,7 +84,7 @@ async function respond(
       }
       return result;
     },
-  }, { pending: pending?.missing, draft: !!draft, selected: !pending && !!draft?.selected?.length, topic: chat?.topic });
+  }, { pending: pending?.missing, known, draft: !!draft, selected: !pending && !!draft?.selected?.length, topic: chat?.topic });
   // 追问未产生新方案，但明确的只查要求仍然有效。
   if (reply.action === 'ask' && onlyLook.test(text.replace(/\s/g, ''))) {
     if (value.pending) value.pending = { ...value.pending, plan: preview(value.pending.plan) };

@@ -32,7 +32,10 @@ export function mergeCourts(
   for (const c of typed) excluded.delete(c);
   for (const c of found.excluded) excluded.add(c);
   const allowed = (c: string) => !excluded.has(c) && !excluded.has(c[0] + '区');
-  if (found.doubtful.length || typed.some(c => !allowed(c)) || patch.excludeCourts?.some(c => !excluded.has(c)))
+  const normalizeList = (list?: string[]) => list?.map(c => typeof c === 'string' ? c.trim().toUpperCase() : c);
+  const patchCourts = normalizeList(patch.courts);
+  const patchExcluded = normalizeList(patch.excludeCourts);
+  if (found.doubtful.length || typed.some(c => !allowed(c)) || patchExcluded?.some(c => !excluded.has(c)))
     return questions.courts;
 
   const previous = old?.courts;
@@ -60,10 +63,10 @@ export function mergeCourts(
       courts = next;
     } else if (typed.length || zones.length || /[调换改].{0,3}顺序/.test(found.text)) return questions.courts;
 
-    if (patch.courts) {
-      if (!validCourts(patch.courts)) return questions.courts;
+    if (patchCourts) {
+      if (!validCourts(patchCourts)) return questions.courts;
       // 模型可回传完整白名单或本轮明确增改的场号，历史排除不因模型重发旧值而消失。
-      const proposed = patch.courts.filter(c => !found.excluded.includes(c) && !found.excluded.includes(c[0] + '区'));
+      const proposed = patchCourts.filter(c => !found.excluded.includes(c) && !found.excluded.includes(c[0] + '区'));
       if (!same(proposed, courts) && !same(proposed, typed)) return questions.courts;
     }
   }

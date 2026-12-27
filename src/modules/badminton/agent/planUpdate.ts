@@ -64,7 +64,8 @@ export function updatePlan(
   config: AgentConfig, now: number, readPreferences?: AgentOptions['readPreferences'], missing?: Missing,
 ): SavedPlan | string {
   const text = plain(original);
-  const fresh = input.operation === 'new';
+  // 追问待补条件中途，模型误填 new 且用户未说重新开始时，按补充继续合并，避免中断追问。
+  const fresh = input.operation === 'new' && (!missing || startsOver(text));
   if (unsupportedTarget.test(text)) return questions.unsupported;
   if (!fresh && !previous) return '当前没有有效草稿，请重新说明订场条件。';
   if (fresh && previous && !startsOver(text)) return '要修改原方案还是重新开始？请说明要变更的条件。';
@@ -100,6 +101,13 @@ export function updatePlan(
     }
   }
   const branches = patch.ifAvailable || patch.ifInsufficient || patch.ifNotOnSale;
+  const redundantMode = Boolean(
+    old && !query && patch.mode && patch.mode === old.mode && !branches && patch.shortBy === undefined &&
+    !patch.bookText && !patch.watchText && !patch.releaseText && !gaps.length &&
+    !deniesAction(text, 'book') && !deniesAction(text, 'watch') && !deniesAction(text, 'release') &&
+    !/试算|查|看看|如果|假如|要是|的话|不够|不足|没开售|未开售|预订|预约|下单|建单|捡漏|定时|开抢|抢场/.test(text.replace(/\s/g, '')),
+  );
+  if (redundantMode) delete patch.mode;
   if (patch.mode || branches || patch.shortBy !== undefined || patch.bookText || patch.releaseText || patch.watchText) {
     if (!patch.mode && branches && old?.mode === 'conditional') patch.mode = 'conditional';
     const issue = checkActions(patch, original, text, flow, gaps);
@@ -116,7 +124,8 @@ export function updatePlan(
   const timing = checkTiming({ ...patch, date: patch.date ?? old?.date }, text, config, now);
   if (timing.question) return timing.question;
   const scope = timing.remaining.replace(gap, ' ');
-  const request = readRequest([{ role: 'user', content: scope }], config, now);
+  const bareDay = missing === 'date' && /^(?:0?[1-9]|[12]\d|3[01])$/.test(scope.trim());
+  const request = readRequest([{ role: 'user', content: bareDay ? scope.trim() + '号' : scope }], config, now);
   const said = request.said;
   if (patch.date !== undefined && (!validDate(patch.date) || said.date?.pick || !said.date?.options?.includes(patch.date)))
     return questions.date;

@@ -189,6 +189,124 @@ export function windowSupplement(text: string, config: AgentConfig, now: number)
   if (validWindow(window)) return { operation: 'supplement', window };
 }
 
+const simpleDatePattern = /^(?:今天|明天|后天|大后天|(?:[这本下]个?)?(?:周|星期|礼拜)[一二三四五六日天]|元旦|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[日号])$/;
+const complexWords = /[?;；\n]|不要?|别|勿|没|无|非|取消|撤销|算了|暂停|或者?|还是|如果|假如|要是|的话|不够|不足|够就|差|缺|少|才|原价|卡价|上限|预算|元|折|每[次轮块]|改[到成]|换[到成]|除|外/;
+const complexTail = new RegExp(`[,，]|${complexWords.source}`);
+
+function exactDate(original: string, config: AgentConfig, now: number, allowBareDay: boolean): string | undefined {
+  const raw = plain(original).trim().replace(/[。!！]+$/, '').trim();
+  if (!raw || discussing.test(raw) || unsupportedTarget.test(raw) || complexTail.test(raw)) return;
+  const compact = raw.replace(/\s/g, '');
+  if (allowBareDay && /^(?:0?[1-9]|[12]\d|3[01])$/.test(compact)) {
+    const date = only(readRequest(messages(compact + '号'), config, now).said.date);
+    return validDate(date) ? date : undefined;
+  }
+  const stripped = compact.replace(/^(?:想|要|就|选|在)/, '').replace(/的?(?:场地?|球场)$/, '');
+  if (!simpleDatePattern.test(stripped)) return;
+  const date = only(readRequest(messages(stripped), config, now).said.date);
+  return validDate(date) ? date : undefined;
+}
+
+function exactCourts(original: string): string[] | undefined {
+  const raw = plain(original).trim().replace(/[。!！]+$/, '').trim();
+  if (!raw || discussing.test(raw) || unsupportedTarget.test(raw) || complexWords.test(raw)) return;
+  const stripped = raw.replace(/^(?:按|选|要|就|优先|用|场地|顺序|候选|只要)+/, '').replace(/(?:顺序|优先|场地?|吧)+$/, '').trim();
+  if (!/^(?:[ABV]\s?(?:10|[1-9]))(?:[\s、,，/和与>›]+(?:[ABV]\s?(?:10|[1-9])))*$/i.test(stripped)) return;
+  const found = readCourts(original);
+  if (found.doubtful.length || found.excluded.length || found.zones.length || !validCourts(found.typed)) return;
+  return found.typed;
+}
+
+function exactCount(original: string): number | undefined {
+  const compact = plain(original).replace(/\s/g, '').replace(/[。!！]+$/, '');
+  if (!compact || discussing.test(compact) || unsupportedTarget.test(compact) || complexTail.test(compact)) return;
+  const named = /^(?:只要|要|订|约|需要|来|就|选|同时要?|一共)?(单|双)场$/.exec(compact);
+  if (named) return named[1] === '单' ? 1 : 2;
+  const match = /^(?:只要|要|订|约|需要|来|就|选|同时要?|一共)?([一二两三四1-4])(?:块|片|个?场)?$/.exec(compact);
+  if (!match) return;
+  const value = numberOf(match[1]);
+  return value >= 1 && value <= 4 ? value : undefined;
+}
+
+function exactAction(original: string): Pick<BookingPlan, 'mode' | 'bookText' | 'watchText' | 'releaseText'> | undefined {
+  const quote = original.trim().replace(/[。!！]+$/, '').trim();
+  const compact = plain(quote).replace(/\s/g, '');
+  if (!compact || discussing.test(compact) || unsupportedTarget.test(compact) || complexTail.test(compact)) return;
+  if (/^(?:(?:我?想|我要|帮我|请)?(?:先|只|仅)?(?:试算|查一下|查余场|查场地|查查|看看|算一下))$/.test(compact))
+    return { mode: 'preview' };
+  if (/^(?:(?:我?想|我要|帮我|请)?(?:直接|立即|马上|现在)?(?:订场|订|预订|预约|下单|建单))$/.test(compact) && words.book.test(quote))
+    return { mode: 'book', bookText: quote };
+  if (/^(?:(?:我?想|我要|帮我|请)?(?:挂个?|开个?)?(?:定时|准点)(?:开抢|抢场?|任务))$/.test(compact) && words.release.test(quote))
+    return { mode: 'release', releaseText: quote };
+  if (/^(?:(?:我?想|我要|帮我|请)?(?:直接|挂个?|开个?)?(?:捡漏|蹲场|盯场)(?:任务)?)$/.test(compact) && words.watch.test(quote))
+    return { mode: 'watch', watchText: quote };
+}
+
+/** 追问缺失项时模型误调 ask，本轮若为纯粹且无歧义的缺项回复则转为 supplement，不改已确认字段。 */
+export function pendingSupplement(
+  missing: keyof typeof questions, known: readonly string[], original: string, config: AgentConfig, now: number,
+): BookingPlan | undefined {
+  const has = (field: string) => known.includes(field);
+  const tryField = (field: string): BookingPlan | undefined => {
+    if (has(field)) return;
+    if (field === 'window') return windowSupplement(original, config, now);
+    if (field === 'date') {
+      const date = exactDate(original, config, now, missing === 'date');
+      return date ? { operation: 'supplement', date } : undefined;
+    }
+    if (field === 'courts') {
+      const courts = exactCourts(original);
+      return courts ? { operation: 'supplement', courts } : undefined;
+    }
+    if (field === 'courtsNeeded') {
+      const courtsNeeded = exactCount(original);
+      return courtsNeeded ? { operation: 'supplement', courtsNeeded } : undefined;
+    }
+    if (field === 'mode') {
+      const action = exactAction(original);
+      return action ? { operation: 'supplement', ...action } : undefined;
+    }
+  };
+  const primary = missing === 'action' ? 'mode' : missing;
+  const order = [primary, ...(['date', 'window', 'courts', 'courtsNeeded', 'mode'].filter(f => f !== primary))];
+  for (const field of order) {
+    const patch = tryField(field);
+    if (patch) return patch;
+  }
+}
+
+/** 首轮只说了单个简单条件（或“动作+日期”）而模型误调 ask 时，先保存已说清的条件进入追问。 */
+export function partialNewPlan(original: string, config: AgentConfig, now: number): BookingPlan | undefined {
+  const raw = original.trim().replace(/[。!！]+$/, '').trim();
+  const compact = plain(raw).replace(/\s/g, '');
+  if (!compact || discussing.test(compact) || unsupportedTarget.test(compact) || complexTail.test(compact)) return;
+  const actionDate = [
+    ['book', /^(?:请)?(?:帮我|给我)?(?:直接|立即|马上)?(订|预订|预约)(.+?)(?:的?(?:场地?|球场))?$/],
+    ['release', /^(?:请)?(?:帮我|给我)?(?:挂个?)?(定时(?:开抢|抢场?)?|准点(?:开抢|抢场?))(.+?)(?:的?(?:场地?|球场))?$/],
+    ['watch', /^(?:请)?(?:帮我|给我)?(?:挂个?)?(捡漏)(.+?)(?:的?(?:场地?|球场))?$/],
+    ['preview', /^(?:请)?(?:帮我|给我)?(?:先|只)?(试算|查一下|查|看看)(.+?)(?:的?(?:余场|场地?|场次))?$/],
+  ] as const;
+  for (const [mode, pattern] of actionDate) {
+    const match = pattern.exec(compact);
+    if (!match) continue;
+    const date = exactDate(match[2], config, now, false);
+    if (!date) continue;
+    if (mode === 'preview') return { operation: 'new', mode, date };
+    const quote = match[1];
+    if (!original.includes(quote) || !words[mode].test(quote)) continue;
+    const key = mode === 'book' ? 'bookText' : mode === 'release' ? 'releaseText' : 'watchText';
+    return { operation: 'new', mode, date, [key]: quote };
+  }
+  const date = exactDate(original, config, now, false);
+  if (date) return { operation: 'new', date };
+  const window = windowSupplement(original, config, now)?.window;
+  if (window) return { operation: 'new', window };
+  const courts = exactCourts(original);
+  if (courts) return { operation: 'new', courts };
+  const action = exactAction(original);
+  if (action) return { operation: 'new', ...action };
+}
+
 /** 逐项从原话独立取值，不猜场地、金额或未说出的动作。 */
 function explicitBooking(original: string, text: string, config: AgentConfig, now: number): BookingPlan | undefined {
   const bookText = simpleBooking(text);
