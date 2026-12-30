@@ -9,6 +9,7 @@
   },
   "scripts": {
     "serve": "node src/server.ts",
+    "web-account": "node src/webAccount.ts",
     "doctor": "node src/cli.ts doctor",
     "token": "node src/cli.ts token",
     "matrix": "node src/cli.ts matrix",

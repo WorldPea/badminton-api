@@ -13,7 +13,7 @@ where node >nul 2>nul
 if errorlevel 1 goto nonode
 node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)"
 if errorlevel 1 goto oldnode
-node -e "const h=require('http');const r=h.get('http://127.0.0.1:8790/api/modules',{timeout:2000},res=>{let s='';res.on('data',c=>s+=c);res.on('end',()=>{try{process.exit(res.statusCode===200&&Array.isArray(JSON.parse(s).modules)?10:20)}catch{process.exit(20)}})});r.on('timeout',()=>{r.destroy();process.exit(20)});r.on('error',e=>process.exit(e&&e.code==='ECONNREFUSED'?0:20))"
+node -e "const h=require('http');const r=h.get('http://127.0.0.1:8790/api/modules',{timeout:2000},res=>{if(res.statusCode===401&&res.headers['x-badminton-login']==='required')process.exit(10);let s='';res.on('data',c=>s+=c);res.on('end',()=>{try{process.exit(res.statusCode===200&&Array.isArray(JSON.parse(s).modules)?10:20)}catch{process.exit(20)}})});r.on('timeout',()=>{r.destroy();process.exit(20)});r.on('error',e=>process.exit(e&&e.code==='ECONNREFUSED'?0:20))"
 if errorlevel 20 goto portbusy
 if errorlevel 10 goto running
 

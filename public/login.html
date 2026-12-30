@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <title>登录 · 羽毛球订场助手</title>
+    <link rel="stylesheet" href="/login.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <svg width="52" height="52" viewBox="0 0 48 48" aria-hidden="true">
+          <g transform="rotate(38 24 24)" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" fill="none">
+            <path d="M17 29 9 9l5-5 5 5 5-5 5 5 5-5 5 5-8 20Z" />
+            <path d="m19 9 3 20m7-20-3 20M14 21h20" />
+            <path d="M17 34h14a7 7 0 0 1-14 0Z" fill="currentColor" />
+          </g>
+        </svg>
+        <h1>羽毛球订场助手</h1>
+        <p>请使用助手账号登录，无需输入乐动力密码。</p>
+      </header>
+      <form method="post" action="/login">
+        <label for="username">账号</label>
+        <input id="username" name="username" type="text" autocomplete="username"
+          autocapitalize="none" autocorrect="off" spellcheck="false" required />
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+        <p role="alert"><!--login-error--></p>
+        <button type="submit">登录</button>
+      </form>
+    </main>
+  </body>
+</html>

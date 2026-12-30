@@ -19,6 +19,7 @@ port_status=0
 node -e '
 const http = require("http");
 const req = http.get("http://127.0.0.1:8790/api/modules", { timeout: 2000 }, (res) => {
+  if (res.statusCode === 401 && res.headers["x-badminton-login"] === "required") process.exit(10);
   let body = "";
   res.on("data", (c) => (body += c));
   res.on("end", () => {
@@ -49,7 +50,7 @@ echo "抢场期间别关这个窗口。运行期间电脑不会自动睡眠，�
 (
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.5
-    if curl -sf --max-time 1 "$URL/api/modules" >/dev/null 2>&1; then
+    if curl -sf --max-time 1 "$URL/" >/dev/null 2>&1; then
       open "$URL"
       exit 0
     fi

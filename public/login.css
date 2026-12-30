@@ -1,0 +1,70 @@
+:root {
+  color-scheme: dark;
+  --accent: #2fd68e;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: radial-gradient(ellipse at 50% 0, #10251f, transparent 65%), #0b0d10;
+  color: #e8ecf1;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+}
+
+main {
+  width: min(100%, 404px);
+  padding: 32px clamp(20px, 6vw, 36px) 36px;
+  background: #111419;
+  border: 1px solid #2e353f;
+  border-radius: 14px;
+  box-shadow: 0 20px 64px #0004;
+}
+
+header { text-align: center; margin-bottom: 26px; }
+svg { display: block; margin: 0 auto; color: var(--accent); }
+h1 { margin: 12px 0 6px; font-size: 24px; }
+p { margin: 0; font-size: 14px; color: #a3adba; text-wrap: balance; }
+
+label { display: block; margin-bottom: 7px; }
+input + label { margin-top: 18px; }
+input, button {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 16px;
+}
+
+input {
+  padding: 10px 12px;
+  color: inherit;
+  background: #0c0f13;
+  border: 1px solid #606b79;
+}
+
+input:focus, button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+[role="alert"] { margin-top: 14px; color: #ff8787; overflow-wrap: anywhere; }
+[role="alert"]:empty { display: none; }
+
+button {
+  margin-top: 24px;
+  border: 0;
+  background: var(--accent);
+  color: #03140b;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover { background: #3fe39c; }
+button:active { background: #2abe7f; }

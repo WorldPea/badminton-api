@@ -128,6 +128,7 @@ function createSyntheticRepo(options: { withSensitiveUntracked?: boolean } = {})
     writeFile(repo, 'data/handoff/inside-data.md', 'secret handoff in data');
     writeFile(repo, 'data/agent.local.json', '{"apiKey":"sk-insideData1234567890"}');
     writeFile(repo, 'data/mcp.local.json', '{"token":"mcp-secret-in-data"}');
+    writeFile(repo, 'data/web-account.local.json', '{"username":"test","hash":"test-only"}');
     writeFile(repo, 'data/notes.local/private.md', 'private note in data');
 
     writeFile(repo, 'agent.local.json', '{"apiKey":"sk-fakeRootKey1234567890"}');
@@ -420,6 +421,12 @@ test('启动脚本端口检测逻辑正确区分空闲、服务已运行与其�
   await new Promise<void>((resolve) => ownServer.listen(0, '127.0.0.1', resolve));
   t.after(() => ownServer.close());
   const ownPort = (ownServer.address() as net.AddressInfo).port;
+  const loginServer = http.createServer((_req, res) => {
+    res.writeHead(401, { 'X-Badminton-Login': 'required' }).end();
+  });
+  await new Promise<void>(resolve => loginServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => loginServer.close());
+  const loginPort = (loginServer.address() as net.AddressInfo).port;
 
   // 2. 其他 HTTP 程序：返回 404 或非 JSON -> 退出码 20
   const otherHttp = http.createServer((_req, res) => {
@@ -454,6 +461,7 @@ test('启动脚本端口检测逻辑正确区分空闲、服务已运行与其�
 
     assert.equal(await runProbe(freePort), 0, `${snippet.name}: 空闲端口应返回 0`);
     assert.equal(await runProbe(ownPort), 10, `${snippet.name}: 本服务已运行应返回 10`);
+    assert.equal(await runProbe(loginPort), 10, `${snippet.name}: 已启用网页登录时也能识别本服务`);
     assert.equal(await runProbe(otherHttpPort), 20, `${snippet.name}: 其他 HTTP 占用应返回 20`);
     assert.equal(await runProbe(otherTcpPort), 20, `${snippet.name}: 其他 TCP 占用应返回 20`);
   }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sessionHeader, sessionId } from './core/session.ts';
 import { runtime, runtimeLabel } from './core/runtime.ts';
+import { webLogin } from './core/webLogin.ts';
 import { loadModules, type BusinessModule } from './modules.ts';
 
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -13,6 +14,7 @@ const PUBLIC_DIR = path.join(root, 'public');
 
 const PORT = Number(process.argv[process.argv.indexOf('--port') + 1]) || 8790;
 const HOST = '127.0.0.1';
+const authorize = webLogin(process.argv.includes('--require-login'), process.env.BADMINTON_WEB_ORIGIN);
 
 const modules = await loadModules();
 const enabled = [...modules.values()];
@@ -118,18 +120,31 @@ function serveStatic(res: http.ServerResponse, pathname: string): void {
       'Content-Type': MIME[path.extname(pathname)] ?? 'application/octet-stream',
       'Cache-Control': 'no-store',
     });
-    res.end(data);
+    if (authorize && pathname.endsWith('.html')) {
+      res.end(data.toString().replace('<!--web-logout-->',
+        '<form method="post" action="/logout"><button type="submit" class="ghost">退出登录</button></form>'));
+    } else {
+      res.end(data);
+    }
   });
 }
 
 let stopping = false;
 const server = http.createServer(async (req, res) => {
   if (stopping) return json(res, 503, { error: '服务正在停止' });
-  const url = new URL(req.url ?? '/', `http://${HOST}:${PORT}`);
+  const url = URL.parse(req.url ?? '/', `http://${HOST}:${PORT}`);
+  if (!url) return json(res, 400, { error: '请求地址无效' });
+  if (authorize) {
+    try {
+      if (!await authorize(req, res, url.pathname)) return;
+    } catch {
+      return json(res, 500, { error: '登录校验失败，请稍后重试。' });
+    }
+  }
 
   if (!url.pathname.startsWith('/api/')) return serveStatic(res, url.pathname);
 
-  if (req.method === 'POST') {
+  if (!authorize && req.method === 'POST') {
     // 只接受本页发来的请求，挡住其他站点借浏览器打本地服务
     const origin = req.headers.origin;
     if (origin && origin !== `http://${HOST}:${PORT}`) {
@@ -198,6 +213,7 @@ server.once('listening', () => {
   });
   const address = server.address();
   console.log(`open http://${HOST}:${address && typeof address === 'object' ? address.port : PORT}`);
+  console.log(authorize ? '网页登录已启用' : '未配置网页账号，仅限本机使用');
   console.log(`[运行版本] ${runtimeLabel(runtime)}`);
 });
 try {

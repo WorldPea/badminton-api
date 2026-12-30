@@ -36,7 +36,7 @@ function toast(message) {
 }
 
 async function api(path, options) {
-  const res = await fetch(path, {
+  const res = await (globalThis.webFetch || fetch)(path, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });

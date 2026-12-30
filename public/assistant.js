@@ -4,7 +4,7 @@
   const nav = $('module-nav');
   let modules;
   try {
-    const response = await fetch('/api/modules');
+    const response = await (globalThis.webFetch || fetch)('/api/modules');
     if (response.ok) modules = (await response.json()).modules;
   } catch {
     // 未能确认启用的助手时，不能把问题发给默认模块。
@@ -72,7 +72,7 @@
       live.hidden = false;
       status.textContent = '正在生成回答…';
     } });
-    const response = await fetch(path, {
+    const response = await (globalThis.webFetch || fetch)(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ messages }),

@@ -2,7 +2,7 @@
 (async () => {
   const nav = document.getElementById('module-nav');
   try {
-    const response = await fetch('/api/modules');
+    const response = await (globalThis.webFetch || fetch)('/api/modules');
     if (!response.ok) return;
     const { modules } = await response.json();
     for (const mod of modules) {

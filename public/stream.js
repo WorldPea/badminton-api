@@ -1,3 +1,18 @@
+// 两个页面共用。只在网页会话失效时跳转，乐动力的 401 仍由业务页面处理。原请求不重放。
+globalThis.webFetch = async (path, options) => {
+  const response = await fetch(path, options);
+  if (response.status === 401 && response.headers?.get('X-Badminton-Login') === 'required') {
+    location.replace('/login');
+    throw new Error('请重新登录订场助手。');
+  }
+  return response;
+};
+if (globalThis.document?.querySelector?.('form[action="/logout"]')) {
+  globalThis.addEventListener('pageshow', event => {
+    if (event.persisted) location.reload();
+  });
+}
+
 // 两个聊天页共用。浏览器不能读取流时不定义 streamAgent，页面沿用原来的 JSON 请求。
 if (typeof TextDecoder === 'function' && typeof AbortController === 'function' &&
     typeof Response === 'function' && 'body' in Response.prototype) {
@@ -9,7 +24,7 @@ if (typeof TextDecoder === 'function' && typeof AbortController === 'function' &
     const lost = text => Object.assign(new Error(text), { lost: true });
     let response;
     try {
-      response = await fetch(path, {
+      response = await webFetch(path, {
         method: 'POST', signal,
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json', ...headers },
         body: JSON.stringify({ messages }),
