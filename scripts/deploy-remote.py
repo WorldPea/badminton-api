@@ -49,6 +49,35 @@ def _http_ok():
         connection.close()
 
 
+def _model_link(folder):
+    link = folder / "agent.local.json"
+    target = ROOT / "shared" / link.name
+    if not link.is_symlink() or not target.is_file() or link.resolve() != target:
+        raise _Error("订场助手模型配置缺失或链接异常，请核对 shared/agent.local.json")
+
+
+def _check_model(folder, uid, gid):
+    _model_link(folder)
+    if not uid or not gid:
+        raise _Error("不能以 root 身份检查订场助手模型配置")
+    # 用网页服务的权限和实际配置解析器验证，不调用模型或启动调度。
+    probe = """
+import { setKnownModuleIds } from './src/core/models.ts';
+import { loadAgentSettings } from './src/core/client.ts';
+setKnownModuleIds(['badminton', 'knowledge', 'mcp']);
+loadAgentSettings('badminton');
+"""
+    try:
+        result = subprocess.run(
+            [ROOT / "bin/node", "--input-type=module", "-e", probe], cwd=folder,
+            user=uid, group=gid, extra_groups=[], env={}, timeout=5,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise _Error("无法以网页服务身份检查订场助手模型配置") from None
+    if result.returncode:
+        raise _Error("订场助手模型配置无效或网页服务不可读，请检查配置和权限")
+
+
 def _tasks(restoring=False):
     path = DATA / "tasks.json"
     waiting = {}
@@ -142,6 +171,8 @@ def _running(folder, *, preflight=False):
             if (owner.is_symlink() or len(files) != 1 or files[0].is_symlink() or not files[0].is_file()
                     or not re.fullmatch(f"server-{pid}-[0-9a-f-]{{36}}", files[0].name)):
                 raise _Error("订场执行标记与网页进程不符，请先核对")
+            identity = (PROC / pid).stat()
+            _check_model(folder, identity.st_uid, identity.st_gid)
     if not _http_ok():
         raise _Error("网页服务或登录保护检查未通过")
 
@@ -158,7 +189,7 @@ def check():
         old = _preflight()
         if WEB_SNAPSHOT.fullmatch(old.name):
             return f"当前为手工发布的 {old.name}，仅允许切换到运行文件完全相同的正式包"
-        return f"云端预检通过，网页和监控均运行 {old.name}"
+        return f"云端预检通过，网页和监控均运行 {old.name}，订场助手模型配置有效"
     except _Error:
         raise
     except Exception:
@@ -187,6 +218,7 @@ def _unpack(archive, revision, stage, old):
             (folder / config.name).symlink_to(target)
         elif config.exists():
             raise _Error("版本内存在未独立保存的配置，请先核对")
+    _model_link(folder)
     return folder
 
 

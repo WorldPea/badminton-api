@@ -23,8 +23,9 @@ function scenario(name: string, code: string) {
 }
 
 const fixture = String.raw`
-import io, json, sys, time, unittest, zipfile
+import io, json, subprocess, sys, time, unittest, zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 # 即使脚本修改了调用方式，也不允许测试执行真实 systemctl 或联网。
 def offline(event, args):
@@ -34,7 +35,10 @@ sys.addaudithook(offline)
 ns = {}
 exec(Path(sys.argv[1]).read_text(), ns)
 root = Path.cwd()
-data, proc = root / 'shared', root / 'proc'
+data, proc = root / 'data', root / 'proc'
+model = root / 'shared/agent.local.json'
+model.parent.mkdir()
+model.write_text('private-config')
 current, releases = root / 'current', root / 'releases'
 old, new = releases / 'abc1234', releases / 'def5678'
 data.mkdir()
@@ -83,10 +87,20 @@ with zipfile.ZipFile(io.BytesIO(bundle(old.name))) as z:
 (releases / 'badminton-api').rename(old)
 current.symlink_to(old)
 (old / 'data').symlink_to(data)
+(old / 'agent.local.json').symlink_to(model)
 ctl('start', api, watch)
 calls.clear()
 http_ok = ns['_http_ok']
 ns.update(ROOT=root, DATA=data, PROC=proc, _ctl=ctl, _http_ok=lambda: True)
+node = patch('subprocess.run').start()
+node.return_value.returncode = 0
+# 模拟服务身份，避免测试环境使用 root 时触发保护。
+validate = ns['_check_model']
+def check_model(folder, uid, gid):
+    identity = (proc / '101').stat()
+    assert (uid, gid) == (identity.st_uid, identity.st_gid)
+    validate(folder, 501, 502)
+ns['_check_model'] = check_model
 time.sleep = lambda _: None
 check, deploy = ns['check'], ns['deploy']
 waiting = dict(id='test', status='waiting', logs=[], releaseAt=int(time.time()*1000)+3600000, timeoutMs=120000)
@@ -96,14 +110,62 @@ scenario('预检只读，切换后两个服务使用同一版本和原数据，�
 tasks.write_text(json.dumps([waiting]))
 before = tasks.read_bytes()
 assert old.name in check() and not calls and current.resolve() == old
+assert node.call_args.kwargs['cwd'] == old
 deploy(bundle(), new.name)
 assert current.resolve() == new and (current / 'data').resolve() == data
+assert node.call_args.kwargs['cwd'] == new
+assert (new / 'agent.local.json').resolve(strict=True) == model
+assert model.read_text() == 'private-config'
 assert tasks.read_bytes() == before and old.exists()
 assert all((proc / p / 'cwd').resolve() == new for p in ('101', '102'))
 assert new.name in check()
 calls.clear()
 deploy(bundle(), new.name)
 assert not calls
+`);
+
+scenario('模型配置缺失、链接断开、版本内私有副本均在停机前拒绝', `
+link = old / 'agent.local.json'
+for mode in ('missing', 'copy', 'broken'):
+    link.unlink(missing_ok=True)
+    if mode == 'copy': link.write_text(model.read_text())
+    if mode == 'broken': link.symlink_to(root / 'missing')
+    for action in [check, lambda: deploy(bundle(), new.name)]:
+        with raises(RuntimeError) as error:
+            action()
+        assert '模型配置' in str(error.exception)
+assert not calls and not node.called
+`);
+
+scenario('使用服务身份校验订场模型，配置错误、权限不足或 root 身份时不发布、不暴露内容', `
+with raises(RuntimeError):
+    validate(old, 0, 0)
+assert not node.called
+node.return_value.returncode = 1
+for action in [check, lambda: deploy(bundle(), old.name), lambda: deploy(bundle(), new.name)]:
+    with raises(RuntimeError) as error:
+        action()
+    assert '模型配置' in str(error.exception)
+opts = node.call_args.kwargs
+assert (opts['user'], opts['group'], opts['extra_groups']) == (501, 502, [])
+assert opts['stdout'] == opts['stderr'] == subprocess.DEVNULL
+assert 'private-config' not in repr(node.call_args)
+node.side_effect = PermissionError('private-config')
+with raises(RuntimeError) as error:
+    check()
+assert '模型配置' in str(error.exception) and 'private-config' not in str(error.exception)
+assert not calls
+`);
+
+scenario('新版服务无法读取模型配置，回退后再用旧版校验', `
+def probe(*args, cwd, **kwargs):
+    return subprocess.CompletedProcess(args, int(cwd == new))
+node.side_effect = probe
+with raises(RuntimeError):
+    deploy(bundle(), new.name)
+assert any(call.kwargs['cwd'] == new for call in node.call_args_list)
+assert node.call_args.kwargs['cwd'] == current.resolve() == old
+assert (current / 'agent.local.json').resolve() == model
 `);
 
 const webSnapshot = `
@@ -114,6 +176,7 @@ with zipfile.ZipFile(io.BytesIO(archive)) as z:
 (releases / 'badminton-api').rename(web)
 (web / 'build-info.json').write_text(json.dumps(dict(version='0.1.0', revision=old.name, dirty=True)))
 (web / 'data').symlink_to(data)
+(web / 'agent.local.json').symlink_to(model)
 (data / 'web-account.local.json').touch()
 (old / 'src/tokenWatch.ts').write_bytes((web / 'src/tokenWatch.ts').read_bytes())
 current.unlink()
@@ -202,7 +265,6 @@ assert owner.exists() and all((proc / p / 'cwd').resolve() == old for p in ('101
 `);
 
 scenario('只访问本机模块接口，配置登录后必须返回明确的登录提示', `
-from unittest.mock import patch
 with patch('http.client.HTTPConnection') as http:
     response = http.return_value.getresponse.return_value
     response.status = 200
@@ -221,7 +283,7 @@ with patch('http.client.HTTPConnection') as http:
 `);
 
 scenario('异常分发包在停服前被拒绝', `
-for bad in [bundle('abc1234'), bundle(dirty=True), bundle(extra='data/tasks.json'),
+for bad in [bundle('abc1234'), bundle(dirty=True), bundle(extra='agent.local.json'), bundle(extra='data/tasks.json'),
             bundle(extra='../other'), b'broken']:
     with raises(RuntimeError):
         deploy(bad, new.name)
