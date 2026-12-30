@@ -129,6 +129,7 @@ function createSyntheticRepo(options: { withSensitiveUntracked?: boolean } = {})
     writeFile(repo, 'data/agent.local.json', '{"apiKey":"sk-insideData1234567890"}');
     writeFile(repo, 'data/mcp.local.json', '{"token":"mcp-secret-in-data"}');
     writeFile(repo, 'data/web-account.local.json', '{"username":"test","hash":"test-only"}');
+    writeFile(repo, 'data/web-sessions.local.json', '{"entries":[],"signature":"test-only"}');
     writeFile(repo, 'data/notes.local/private.md', 'private note in data');
 
     writeFile(repo, 'agent.local.json', '{"apiKey":"sk-fakeRootKey1234567890"}');

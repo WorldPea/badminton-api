@@ -1,10 +1,13 @@
-import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 
 const lifetime = 7 * 24 * 60 * 60;
+const maxSessions = 100;
 const accountFile = path.resolve(import.meta.dirname, '../../data/web-account.local.json');
+const sessionFile = path.resolve(import.meta.dirname, '../../data/web-sessions.local.json');
+type WebSession = { origin: string; expires: number };
 
 function derive(password: string, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -27,12 +30,15 @@ export async function setWebAccount(username: string, password: string) {
   }
   const salt = randomBytes(16);
   const hash = await derive(password, salt);
-  const account = { username, salt: salt.toString('hex'), hash: hash.toString('hex') };
   fs.mkdirSync(path.dirname(accountFile), { recursive: true, mode: 0o700 });
-  const tmp = accountFile + '.' + randomBytes(8).toString('hex') + '.tmp';
+  savePrivateFile(accountFile, { username, salt: salt.toString('hex'), hash: hash.toString('hex') });
+}
+
+function savePrivateFile(file: string, value: unknown) {
+  const tmp = file + '.' + randomBytes(8).toString('hex') + '.tmp';
   try {
-    fs.writeFileSync(tmp, JSON.stringify(account) + '\n', { mode: 0o600, flag: 'wx' });
-    fs.renameSync(tmp, accountFile);
+    fs.writeFileSync(tmp, JSON.stringify(value) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+    fs.renameSync(tmp, file);
   } finally {
     fs.rmSync(tmp, { force: true });
   }
@@ -49,6 +55,24 @@ function loadAccount(required: boolean) {
     if (!required && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
   }
   throw new Error('网页账号缺失或配置无效，请用 npm run web-account 设置后重启。');
+}
+
+function sessionKey(token: string) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function loadSessions(sign: (entries: unknown) => string) {
+  try {
+    const { entries, signature } = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+    if (Array.isArray(entries) && entries.length <= maxSessions && signature === sign(entries)) {
+      const now = Date.now();
+      return new Map<string, WebSession>(entries.filter(([, session]) =>
+        typeof session.origin === 'string' && Number.isSafeInteger(session.expires) && session.expires > now));
+    }
+  } catch {
+    // 首次启动或会话文件损坏时只允许重新登录，仍保留账号校验。
+  }
+  return new Map<string, WebSession>();
 }
 
 async function readForm(req: IncomingMessage) {
@@ -77,7 +101,24 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
   if (!account) return;
   const html = fs.readFileSync(new URL('../../public/login.html', import.meta.url), 'utf8');
   const css = fs.readFileSync(new URL('../../public/login.css', import.meta.url));
-  const sessions = new Map<string, { origin: string; expires: number }>();
+  // 重设账号会生成新的盐和密码校验值，旧会话即使仍在磁盘上也无法恢复。
+  const sign = (entries: unknown) => createHmac('sha256', account.hash)
+    .update(account.salt).update(account.username).update('\0').update(JSON.stringify(entries)).digest('hex');
+  let sessions = loadSessions(sign);
+  function updateSessions(remove: string | undefined, add?: [string, WebSession]) {
+    const next = new Map(sessions);
+    const now = Date.now();
+    for (const [key, session] of next) {
+      if (key === remove || session.expires <= now) next.delete(key);
+    }
+    if (add) {
+      if (next.size >= maxSessions) next.delete(next.keys().next().value!);
+      next.set(...add);
+    }
+    const entries = [...next];
+    savePrivateFile(sessionFile, { entries, signature: sign(entries) });
+    sessions = next;
+  }
   let attempts: number[] = [];
   let checking = false;
 
@@ -99,7 +140,8 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
     const name = secure ? '__Host-badminton' : 'badminton_' + port;
     const token = req.headers.cookie?.split(';').map(part => part.trim())
       .find(part => part.startsWith(name + '='))?.slice(name.length + 1) ?? '';
-    const session = sessions.get(token);
+    const key = token ? sessionKey(token) : '';
+    const session = sessions.get(key);
     const active = session?.origin === origin && session.expires > Date.now();
     const cookie = (value: string) => res.setHeader('Set-Cookie',
       `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${value ? lifetime : 0}${secure ? '; Secure' : ''}`);
@@ -138,14 +180,12 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
         checking = false;
       }
       attempts = [];
-      if (active) sessions.delete(token);
-      if (sessions.size >= 100) sessions.delete(sessions.keys().next().value!);
       const id = randomBytes(32).toString('base64url');
-      sessions.set(id, { origin, expires: Date.now() + lifetime * 1000 });
+      updateSessions(active ? key : undefined, [sessionKey(id), { origin, expires: Date.now() + lifetime * 1000 }]);
       cookie(id);
       redirect('/');
     } else if (req.method === 'POST' && pathname === '/logout') {
-      if (active) sessions.delete(token);
+      if (active) updateSessions(key);
       cookie('');
       redirect('/login');
     } else if (active) {

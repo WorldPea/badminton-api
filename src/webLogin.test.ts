@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -55,6 +55,27 @@ test('网页账号必须单独配置，错误、空配置与损坏文件不能�
   }
 });
 
+function client(port: number) {
+  const origin = 'http://127.0.0.1:' + port;
+  function request(route: string, headers: Record<string, string> = {}, body?: string) {
+    return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
+      const req = http.request(origin + route, {
+        method: body === undefined ? 'GET' : 'POST', headers,
+      }, res => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, text }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+  }
+  const login = (body = form(), headers = {}) => request('/login',
+    { origin, 'content-type': 'application/x-www-form-urlencoded', ...headers }, body);
+  return { origin, request, login };
+}
+
 test('真实网页服务在所有业务路由前校验登录，支持多台设备各自退出', async t => {
   const { root, auth, load } = await workspace(t);
   await auth.setWebAccount(username, password);
@@ -78,23 +99,7 @@ test('真实网页服务在所有业务路由前校验登录，支持多台设�
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const port = address.port;
-  const origin = 'http://127.0.0.1:' + port;
-  function request(route: string, headers: Record<string, string> = {}, body?: string) {
-    return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
-      const req = http.request(origin + route, {
-        method: body === undefined ? 'GET' : 'POST', headers,
-      }, res => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', chunk => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, text }));
-      });
-      req.on('error', reject);
-      req.end(body);
-    });
-  }
-  const login = (body = form(), headers = {}) => request('/login',
-    { origin, 'content-type': 'application/x-www-form-urlencoded', ...headers }, body);
+  const { origin, request, login } = client(port);
 
   await t.test('匿名只见登录页，直接访问订单、建单、退款、定时任务与流式对话均被拦截', async () => {
     for (const route of ['/', '/assistant.html', '/index.html', '/app.js']) {
@@ -148,6 +153,7 @@ test('真实网页服务在所有业务路由前校验登录，支持多台设�
     assert.ok(cookie !== other);
     for (const route of ['/', '/assistant.html']) assert.match((await request(route, { cookie })).text, /action="\/logout"/);
     assert.equal((await request('/data/web-account.local.json', { cookie })).status, 404);
+    assert.equal((await request('/data/web-sessions.local.json', { cookie })).status, 404);
     assert.equal((await request('/api/tasks', { cookie })).status, 200);
     assert.equal((await request('/api/book', { cookie }, '{}')).status, 403);
     assert.equal((await request('/api/agent', { cookie, origin }, 'invalid')).status, 400);
@@ -179,6 +185,26 @@ test('真实网页服务在所有业务路由前校验登录，支持多台设�
     assert.equal((await request('/api/task', { host, cookie, origin }, '{}')).status, 403);
   });
 
+  await t.test('会话写入失败时不签发新凭证，也不把退出误报为成功', async t => {
+    const cookie = (await login()).headers['set-cookie']![0].split(';')[0];
+    const file = fs.realpathSync(path.join(root, 'data/web-sessions.local.json'));
+    const saved = fs.readFileSync(file);
+    const rename = fs.renameSync;
+    const failure = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === file) throw new Error('模拟写入失败');
+      rename(from, to);
+    });
+    for (const res of [await login(), await request('/logout', { cookie, origin }, '')]) {
+      assert.equal(res.status, 500);
+      assert.ok(!res.headers['set-cookie']);
+    }
+    failure.mock.restore();
+    assert.ok(saved.equals(fs.readFileSync(file)));
+    assert.equal((await request('/api/modules', { cookie })).status, 200);
+    assert.equal((await request('/logout', { cookie, origin }, '')).status, 303);
+    assert.equal((await request('/api/modules', { cookie })).status, 401);
+  });
+
   await t.test('连续失败限速，等待一分钟后可以重新登录', async () => {
     for (let i = 0; i < 5; i++) assert.equal((await login(form(username, 'wrong'))).status, 401);
     const blocked = await login();
@@ -188,6 +214,94 @@ test('真实网页服务在所有业务路由前校验登录，支持多台设�
     const clock = t.mock.method(Date, 'now', () => later);
     assert.equal((await login()).status, 303);
     clock.mock.restore();
+  });
+});
+
+test('共享数据跨版本保留网页登录，退出、原到期时间和重设账号仍然生效', async t => {
+  const first = await workspace(t);
+  const second = await workspace(t);
+  const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'web-login-data-'));
+  t.after(() => fs.rmSync(shared, { recursive: true, force: true }));
+  for (const { root } of [first, second]) {
+    fs.symlinkSync(shared, path.join(root, 'data'), 'junction');
+    fs.writeFileSync(path.join(root, 'modules.local.json'), '{"modules":{"knowledge":true}}');
+    fs.writeFileSync(path.join(root, 'offline.mjs'), `
+      import http from 'node:http';
+      Date.now = () => Number(process.env.TEST_TIME);
+      const listen = http.Server.prototype.listen;
+      http.Server.prototype.listen = function () {
+        this.once('listening', () => process.send(this.address().port));
+        return listen.call(this, 0, '127.0.0.1');
+      };
+    `);
+  }
+  const start = Date.now();
+  const host = new URL(domain).host;
+  async function serve(cwd: string, day: number, check: (api: ReturnType<typeof client>) => Promise<void>) {
+    const child = fork('src/server.ts', ['--require-login'], {
+      cwd, execArgv: ['--import', './offline.mjs'], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      timeout: 10000, killSignal: 'SIGKILL',
+      env: { ...process.env, BADMINTON_WEB_ORIGIN: domain, TEST_TIME: String(start + day * 86400_000) },
+    });
+    const closed = once(child, 'close');
+    try {
+      const [port] = await Promise.race([once(child, 'message'), closed.then(() => [null])]);
+      assert.ok(typeof port === 'number', '隔离服务未成功监听');
+      await check(client(port));
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    }
+  }
+  const account = 'web-' + randomBytes(6).toString('hex');
+  const signIn = async (login: ReturnType<typeof client>['login']) => {
+    const res = await login(form(account), { host, origin: domain });
+    assert.equal(res.status, 303);
+    return res.headers['set-cookie']![0].split(';')[0];
+  };
+  await first.auth.setWebAccount(account, password);
+  let loggedOut = '', retained = '', recent = '';
+  await serve(first.root, 0, async ({ login }) => {
+    loggedOut = await signIn(login);
+    retained = await signIn(login);
+  });
+  const file = path.join(shared, 'web-sessions.local.json');
+  const saved = fs.readFileSync(file, 'utf8');
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  for (const cookie of [loggedOut, retained]) {
+    assert.ok(!saved.includes(cookie.slice(cookie.indexOf('=') + 1)), '会话文件不能保存原始 Cookie 值');
+  }
+  await serve(second.root, 6, async ({ request, origin }) => {
+    assert.equal((await request('/api/modules', { host, cookie: loggedOut })).status, 200);
+    const renamed = loggedOut.replace('__Host-badminton', 'badminton_' + new URL(origin).port);
+    assert.equal((await request('/api/modules', { cookie: renamed })).status, 401);
+    assert.equal((await request('/logout', { host, origin: domain, cookie: loggedOut }, '')).status, 303);
+  });
+  await serve(first.root, 6, async ({ request, login }) => {
+    assert.equal((await request('/api/modules', { host, cookie: loggedOut })).status, 401);
+    assert.equal((await request('/api/modules', { host, cookie: retained })).status, 200);
+    recent = await signIn(login);
+  });
+  await serve(second.root, 7, async ({ request }) => {
+    assert.equal((await request('/api/modules', { host, cookie: retained })).status, 401);
+    assert.equal((await request('/api/modules', { host, cookie: recent })).status, 200);
+  });
+  const original = fs.readFileSync(file, 'utf8');
+  const changed = JSON.parse(original);
+  changed.entries[0][1].expires = start + 14 * 86400_000;
+  for (const damaged of ['{', JSON.stringify(changed)]) {
+    fs.writeFileSync(file, damaged);
+    await serve(first.root, 7, async ({ request }) => {
+      for (const cookie of [retained, recent]) {
+        assert.equal((await request('/api/modules', { host, cookie })).status, 401);
+      }
+      assert.equal((await request('/login', { host })).status, 200);
+    });
+  }
+  fs.writeFileSync(file, original);
+  await second.auth.setWebAccount(account, password);
+  await serve(first.root, 7, async ({ request }) => {
+    assert.equal((await request('/api/modules', { host, cookie: recent })).status, 401);
   });
 });
 
