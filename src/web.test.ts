@@ -7,7 +7,7 @@ import { addDays, epochOf, releaseEpoch } from './shared/time.ts';
 const read = (file: string) => readFileSync(new URL('../public/' + file, import.meta.url), 'utf8');
 
 /** 跑实际页面脚本，隔离浏览器 DOM、定时器与 HTTP 请求。 */
-function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean }) {
+function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean }, timers?: Pick<typeof globalThis, 'setInterval' | 'setTimeout'>) {
   const elements = new Map();
   const el = (id: string) => {
     if (!elements.has(id)) elements.set(id, {
@@ -22,13 +22,17 @@ function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean
     el(id).checked = /\bchecked\b/.test(attrs);
   }
   const requests: any[] = [];
+  const paths: string[] = [];
   const questions: string[] = [];
   const ctx = vm.createContext({
     document: { getElementById: el, addEventListener() {}, querySelectorAll: () => [] },
     setInterval() {}, setTimeout() {}, clearTimeout() {}, clearInterval() {},
+    ...timers,
     confirm(q: string) { questions.push(q); return true; },
     async fetch(path: string, options: { body?: string }) {
+      paths.push(path);
       if (path === '/api/state') return new Promise(() => {});
+      if (path === '/api/tasks') return { ok: true, json: async () => ({ now: Date.now(), tzOffset: '+08:00', tasks: [] }) };
       const body = JSON.parse(options.body!);
       requests.push(body);
       return { ok: true, json: async () => ({
@@ -52,8 +56,42 @@ function page(mode = 'schedule', cardResult?: { paid: boolean; unknown?: boolean
     el(id).checked = value;
     el(id).onchange?.();
   };
-  return { run, el, check, questions, requests };
+  return { run, el, check, questions, requests, paths };
 }
+
+test('首页跨日空闲时只轮询本地任务，打开和手动刷新仍能查场', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: Date.parse('2030-01-01T16:00:00Z') });
+  const { run, el, paths } = page('schedule', undefined, { setInterval, setTimeout });
+  assert.deepEqual(paths, ['/api/state']);
+  run(`state.header = { today: '2030-01-01', stadium: {} };
+    Date.now = () => ${Date.now()};
+    loadTasks = fetchTasks; renderTasks = () => {};`);
+  t.mock.timers.tick(60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(paths.slice(1), ['/api/tasks']);
+  assert.equal(run('state.header.today'), '2030-01-02');
+  assert.equal(el('today-badge').textContent, '今天 2030-01-02');
+  el('refresh').onclick();
+  assert.equal(paths.at(-1), '/api/state');
+});
+
+test('首页按服务端的观察时长阈值提示登录风险，达到阈值不代表已失效', () => {
+  const { run, el } = page();
+  const badge = el('token-badge');
+  const render = (ageMinutes: number | null, estimateMinutes: number) => {
+    run(`state.header = { stadium: {}, credentials: ${JSON.stringify({ ageMinutes, estimateMinutes })} }; renderHeader()`);
+  };
+  render(8639, 8640);
+  assert.equal(badge.className, 'badge ok');
+  render(8640, 8640);
+  assert.equal(badge.className, 'badge warn');
+  assert.match(badge.textContent, /可能|风险/);
+  assert.doesNotMatch(badge.textContent, /已失效|已过期/);
+  render(8640, 8641);
+  assert.equal(badge.className, 'badge ok');
+  render(null, 8640);
+  assert.equal(badge.className, 'badge');
+});
 
 test('定时目标日期跨年、跨月、跨闰日不受设备时区影响', t => {
   const original = process.env.TZ;

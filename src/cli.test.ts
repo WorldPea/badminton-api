@@ -16,6 +16,64 @@ function workspace(ctx: TestContext) {
   return dir;
 }
 
+function importLogin(dir: string, scenario: string) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { createHash } from 'node:crypto';
+    import { MtopClient, LoginExpiredError } from './src/mtop.ts';
+    import { saveCredentials } from './src/config.ts';
+    const scenario = ${JSON.stringify(scenario)};
+    const old = { xCentreToken:'private-old', c:'gateway', updatedAt:'2026-01-01T00:00:00Z' };
+    if (scenario.startsWith('bound')) old.accountKey = createHash('sha256').update('13800000000').digest('hex');
+    if (scenario !== 'first') saveCredentials(old);
+    const token = scenario === 'repeat' ? old.xCentreToken : 'private-new';
+    const request = { url:'https://h5api.m.taobao.com/h5/test?c=sample', headers:[{ name:'x-centre-token', value:token }] };
+    fs.writeFileSync('mock.har',JSON.stringify({log:{entries:[{request,startedDateTime:'2026-02-01T00:00:00Z'}]}}));
+    MtopClient.prototype.call = async function(name) {
+      const previous = this.credentials.xCentreToken === old.xCentreToken;
+      if (name.endsWith('user.my.info')) {
+        if (previous && (scenario === 'old-expired' || scenario.startsWith('bound'))) throw new LoginExpiredError('test',['SESSION_EXPIRED']);
+        if (!previous && scenario === 'missing') return { data:{} };
+        return {data:{mobile:!previous && scenario.endsWith('other') ? '13900001111' : '13800000000'}};
+      }
+      if (name.endsWith('stadium.detail')) {
+        if (scenario === 'no-stadium') return {data:{}};
+        if (scenario === 'race') saveCredentials({ ...old, xCentreToken:'other-import' });
+        if (scenario === 'offline') throw new Error('private-network');
+        return {data:{name:'测试场馆'}};
+      }
+      throw new Error('不允许调用其他接口');
+    };
+    process.argv.splice(1,0,'cli.ts','token','--from-har','mock.har');
+    await import('./src/cli.ts');
+  `], { cwd:dir, encoding:'utf8', timeout:5000 });
+}
+
+test('手工导入先核实账号，首次与同账号可保存，重复导入不推迟预警', ctx => {
+  for (const scenario of ['first', 'same', 'repeat', 'bound-expired']) {
+    const dir = workspace(ctx);
+    const r = importLogin(dir, scenario);
+    assert.equal(r.status, 0, r.stderr);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data/credentials.json'), 'utf8'));
+    assert.match(saved.accountKey, /^[a-f0-9]{64}$/);
+    assert.equal(saved.xCentreToken, scenario === 'repeat' ? 'private-old' : 'private-new');
+    if (scenario === 'repeat') assert.equal(saved.updatedAt, '2026-01-01T00:00:00Z');
+    assert.doesNotMatch(r.stdout + r.stderr, /private-|13800000000|[a-f0-9]{64}/);
+  }
+});
+
+test('账号变更、无法核实、场馆失败或并发导入都不能替换已有登录', ctx => {
+  for (const scenario of ['other', 'bound-other', 'missing', 'old-expired', 'offline', 'race', 'no-stadium']) {
+    const dir = workspace(ctx);
+    const r = importLogin(dir, scenario);
+    assert.equal(r.status, 1, scenario);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-|13800000000|13900001111|[a-f0-9]{64}/);
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'data/credentials.json'), 'utf8'));
+    assert.equal(saved.xCentreToken, scenario === 'race' ? 'other-import' : 'private-old');
+    assert.equal(saved.c, 'gateway');
+  }
+});
+
 function book(dir: string, scenario: string, ...args: string[]) {
   return spawnSync(process.execPath, ['--input-type=module','-e', `
     import fs from 'node:fs';

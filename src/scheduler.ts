@@ -162,7 +162,7 @@ export type SchedulerDeps = {
   sampleDelays?: [number, number];
   /** 每次调用都重新读登录态和配置，允许等待期间重新导入同一账号的登录态。 */
   getApi: (observe?: (event: RequestObservation) => void, sample?: boolean, onOrderSent?: (read: PrefetchRead) => void) =>
-    { api: Api; config: AppConfig; accountKey?: () => Promise<string>; readInventory?: PrefetchRead };
+    { api: Api; config: AppConfig; accountKey?: () => Promise<string>; readInventory?: PrefetchRead; loginChanged?: () => boolean };
   recordOrder?: typeof appendOrderLog;
   onEvent?: (text: string) => void;
   notify?: (title: string, text: string) => void;
@@ -522,8 +522,11 @@ export class Scheduler extends TaskSchedule<Task> {
     }
   }
 
-  private async taskClient(task: Task, phase: Phase, onOrderSent?: (read: PrefetchRead) => void) {
-    const { api, config, accountKey, readInventory } = this.getApi(this.replays.get(task)?.observer(phase), false, onOrderSent);
+  private taskClient(task: Task, phase: Phase, onOrderSent?: (read: PrefetchRead) => void) {
+    return this.checkTaskClient(task, this.getApi(this.replays.get(task)?.observer(phase), false, onOrderSent));
+  }
+
+  private async checkTaskClient(task: Task, { api, config, accountKey, readInventory }: ReturnType<SchedulerDeps['getApi']>) {
     if (task.accountKey && (await accountKey?.()) !== task.accountKey) {
       throw new OrderRefusedError('登录账号与挂任务时不同，已停止，请核对账号');
     }
@@ -972,14 +975,18 @@ export class Scheduler extends TaskSchedule<Task> {
     const window = windowsText(task.plan);
     let pacingNoted = false;
     for (;;) {
+      let loginChanged: (() => boolean) | undefined;
       try {
         const canPrefetch = this.isFastRelease(task) && !!task.accountKey;
         let sent: number | undefined;
         let stopPrefetch: ReturnType<typeof startPrefetch> | undefined;
-        const { api, config } = await this.taskClient(task, watch ? 'watch' : 'poll', canPrefetch ? read => {
+        const client = this.getApi(this.replays.get(task)?.observer(watch ? 'watch' : 'poll'), false, canPrefetch ? read => {
           if (sent === undefined || stopPrefetch || !this.alive(task)) return;
           stopPrefetch = this.prefetchWhileCreating(task, config, read, budget);
         } : undefined);
+        // 账号核验本身也可能报失效，须在等待回包前记住这次请求的登录态。
+        loginChanged = client.loginChanged;
+        const { api, config } = await this.checkTaskClient(task, client);
         if (!this.alive(task)) return null;
         if (watch && !pacingNoted && this.watchSlowIntervalMs) {
           pacingNoted = true;
@@ -1071,7 +1078,7 @@ export class Scheduler extends TaskSchedule<Task> {
         task.loginPaused = true;
         this.note(task, '登录态失效，等待重新导入（npm run token）');
         this.notify('捡漏暂停', `${task.date} ${window}：登录态失效，重新导入后自动继续（npm run token）`);
-        const recovered = await this.waitLogin(task);
+        const recovered = await this.waitLogin(task, loginChanged);
         if (!this.alive(task) || !recovered) return null;
         task.loginPaused = false;
         this.note(task, '登录态恢复，继续捡漏');
@@ -1080,10 +1087,10 @@ export class Scheduler extends TaskSchedule<Task> {
   }
 
   /**
-   * 捡漏暂停期间每 30 秒重新读凭证并验证登录态；恢复返回 true。
+   * 捡漏暂停期间每 30 秒检查本地凭据，换入新登录态后再联网验证。
    * 被取消返回 false；超过 until 以失败结束并返回 false。期间随时可取消。
    */
-  private async waitLogin(task: Task): Promise<boolean> {
+  private async waitLogin(task: Task, loginChanged?: () => boolean): Promise<boolean> {
     const until = task.until ?? 0;
     for (;;) {
       if (Date.now() >= until) {
@@ -1095,12 +1102,15 @@ export class Scheduler extends TaskSchedule<Task> {
         this.finish(task, 'failed', '截止前登录态未恢复');
         return false;
       }
+      let candidate: ReturnType<SchedulerDeps['getApi']> | undefined;
       try {
-        const { api, config } = this.getApi(this.replays.get(task)?.observer('preflight'));
-        await api.stadiumDetail(config.stadiumId);
+        if (loginChanged && !loginChanged()) continue;
+        candidate = this.getApi(this.replays.get(task)?.observer('preflight'));
+        await candidate.api.stadiumDetail(candidate.config.stadiumId);
         return true;
-      } catch {
+      } catch (error) {
         if (!this.alive(task)) return false;
+        if (error instanceof LoginExpiredError) loginChanged = candidate?.loginChanged;
         this.note(task, `登录态仍未恢复，${Math.round(this.loginRetryMs / 1000)} 秒后再试`);
       }
     }
@@ -1126,12 +1136,31 @@ export class Scheduler extends TaskSchedule<Task> {
     return this.sleepUntil(task, startAt);
   }
 
-  /** 预检登录态，失败每 30 秒重试到离开售不足 40 秒；中途被取消返回 false */
+  /** 预检每 30 秒重试到离开售不足 40 秒。确认过期后只等本地会话更换。 */
   private async preflightLoop(task: Task): Promise<boolean> {
     let notified = false;
-    while (!(await this.preflight(task, !notified))) {
-      if (!this.alive(task)) return false;
-      notified = true;
+    let loginChanged: (() => boolean) | undefined;
+    while (this.alive(task)) {
+      let client: ReturnType<SchedulerDeps['getApi']> | undefined;
+      try {
+        if (!loginChanged || loginChanged()) {
+          client = this.getApi(this.replays.get(task)?.observer('preflight'));
+          const started = Date.now();
+          await client.api.stadiumDetail(client.config.stadiumId);
+          if (!this.alive(task)) return false;
+          this.note(task, `预检通过：登录态有效（${Date.now() - started}ms）`);
+          return true;
+        }
+      } catch (error) {
+        if (!this.alive(task)) return false;
+        if (error instanceof LoginExpiredError) loginChanged = client?.loginChanged;
+        const message = (error as Error).message;
+        this.note(task, `预检失败：${message}；${PREFLIGHT_RETRY_MS / 1000} 秒后再试`);
+        if (!notified) {
+          this.notify('抢场预检失败', `${task.date} ${windowsText(task.plan)}：${message}`);
+          notified = true;
+        }
+      }
       if (task.releaseAt - Date.now() < PREFLIGHT_RETRY_MS + 10_000) break;
       if (!(await this.sleepUntil(task, Date.now() + PREFLIGHT_RETRY_MS))) return false;
     }
@@ -1147,26 +1176,6 @@ export class Scheduler extends TaskSchedule<Task> {
       this.note(task, `连接预热完成（${Date.now() - started}ms）`);
     } catch (error) {
       this.note(task, `连接预热失败：${(error as Error).message}（继续准点开抢）`);
-    }
-  }
-
-  /** 用一个轻接口验证登录态；失败只提醒，不终止任务，留时间重新抓 token */
-  private async preflight(task: Task, shouldNotify: boolean): Promise<boolean> {
-    try {
-      const { api, config } = this.getApi(this.replays.get(task)?.observer('preflight'));
-      const started = Date.now();
-      await api.stadiumDetail(config.stadiumId);
-      if (!this.alive(task)) return false;
-      this.note(task, `预检通过：登录态有效（${Date.now() - started}ms）`);
-      return true;
-    } catch (error) {
-      if (!this.alive(task)) return false;
-      const message = (error as Error).message;
-      this.note(task, `预检失败：${message}；${PREFLIGHT_RETRY_MS / 1000} 秒后再试`);
-      if (shouldNotify) {
-        this.notify('抢场预检失败', `${task.date} ${windowsText(task.plan)}：${message}`);
-      }
-      return false;
     }
   }
 

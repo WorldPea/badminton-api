@@ -10,6 +10,8 @@ import {
   CONFIG_PATH,
   loadConfig,
   loadCredentials,
+  loginAgeMinutes,
+  renewGateway,
   saveCredentials,
   type AppConfig,
 } from './config.ts';
@@ -132,14 +134,7 @@ function clientOrFail(verbose = false) {
     throw new Error('还没有登录态。先运行：npm run token（需要 Proxyman 正在抓 h5api.m.taobao.com）');
   }
   const config = loadConfig();
-  const client = new MtopClient(credentials, {
-    verbose,
-    onRenew: (c) => {
-      if (!sameLogin(credentials)) return;
-      credentials.c = c;
-      saveCredentials(credentials);
-    },
-  });
+  const client = new MtopClient(credentials, { verbose, onRenew: renewGateway(credentials) });
   return { client, api: createApi(client), config, credentials };
 }
 
@@ -192,10 +187,8 @@ async function cmdDoctor(): Promise<void> {
   const { api, config, credentials } = clientOrFail(false);
 
   console.log(`[运行版本] ${runtimeLabel(runtime)}，data 目录就绪\n`);
-  const stale = credentials.updatedAt
-    ? Math.round((Date.now() - Date.parse(credentials.updatedAt)) / 60000)
-    : null;
-  console.log(`登录态：${stale === null ? '未知时间' : `${stale} 分钟前导入`}（来源 ${credentials.source ?? '未知'}）`);
+  const age = loginAgeMinutes(credentials);
+  console.log(`登录态：${age === null ? '未知时间' : `已观察 ${age} 分钟`}`);
   if (!config.contactMobile) console.log('⚠ data/config.json 里 contactMobile 还是空的，下单前必须填');
 
   await guard(async () => {
@@ -267,6 +260,15 @@ async function captureWithProxy(args: Args): Promise<Credentials> {
 
 async function cmdToken(args: Args): Promise<void> {
   const given = flagString(args, 'from-har');
+  const previous = loadCredentials();
+  let expectedAccount = previous?.accountKey;
+  if (previous && !expectedAccount) {
+    try {
+      expectedAccount = await bookingAccountKey(createApi(new MtopClient({ ...previous })));
+    } catch {
+      throw new Error('旧登录态未绑定账号且当前无法核实，请先人工核对。未修改登录信息。');
+    }
+  }
   let credentials: Credentials;
 
   if (args.flags.get('proxy')) {
@@ -293,13 +295,18 @@ async function cmdToken(args: Args): Promise<void> {
   const client = new MtopClient(credentials, { verbose: false });
   const api = createApi(client);
   const config = loadConfig();
-  const stadium = await guard(() => api.stadiumDetail(config.stadiumId));
-
-  // 网关可能在请求过程中续了 c，落盘时用最新的
-  credentials.c = client.credentials.c;
-  saveCredentials(credentials);
-  console.log(`✓ 登录态已保存（${credentials.xCentreToken.length} 字符，来源 ${credentials.source}）`);
-  console.log(`✓ 校验通过：${stadium.name}`);
+  try {
+    const stadium = await api.stadiumDetail(config.stadiumId);
+    if (!stadium?.name?.trim()) throw new Error('缺少场馆信息');
+    credentials.accountKey = await bookingAccountKey(api);
+  } catch {
+    throw new Error('登录态、场馆或账号校验失败，未修改登录信息');
+  }
+  if (expectedAccount && credentials.accountKey !== expectedAccount) {
+    throw new Error('登录账号与原订场账号不一致，未修改登录信息');
+  }
+  saveCredentials(credentials, previous);
+  console.log('✓ 场馆和账号校验通过，登录态已保存');
 }
 
 // ---------------------------------------------------------------- matrix

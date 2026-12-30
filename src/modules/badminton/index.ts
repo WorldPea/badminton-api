@@ -13,10 +13,12 @@ import {
 } from './bookingRequest.ts';
 import { sessionId } from '../../core/session.ts';
 import {
+  LOGIN_WARNING_MINUTES,
   loadConfig,
   loadCredentials,
+  loginAgeMinutes,
+  renewGateway,
   saveConfig,
-  saveCredentials,
   DATA_DIR,
   type AppConfig,
 } from '../../config.ts';
@@ -30,12 +32,6 @@ import type { RequestObservation } from '../../requestObservation.ts';
 import { availabilityGrid, cellOf, isBookable } from '../../select.ts';
 import { addDays, dateFromMs, formatMs, money, todayInTz } from '../../util.ts';
 
-/**
- * 登录态寿命没有测准（已观察到至少 5.5 小时，见 data/token-life*.log），这里的 2 小时只作页面展示用。
- * 挂任务时不再按它预估过期并告警：定时抢场开售前 5 分钟会真实预检，捡漏遇失效会暂停等重新导入。
- */
-const TOKEN_ESTIMATE_MINUTES = 120;
-
 type Json = Record<string, unknown>;
 
 let boundAccount: { token: string; key: string } | undefined;
@@ -48,20 +44,31 @@ function client(observe?: (event: RequestObservation) => void, sample = false, o
     transport: onOrderSent ? orderTransport(credentials, onOrderSent) : undefined,
     retryToken: !sample,
     timeoutMs: sample ? 3000 : undefined,
-    onRenew: sample ? undefined : (c) => {
-      credentials.c = c;
-      saveCredentials(credentials);
-    },
+    onRenew: sample ? undefined : renewGateway(credentials),
   });
   const api = createApi(mtop);
-  const accountKey = async () => {
-    if (boundAccount?.token === credentials.xCentreToken) return boundAccount.key;
+  const loginChanged = () => {
+    const current = loadCredentials();
+    return Boolean(current && current.xCentreToken !== credentials.xCentreToken);
+  };
+  const accountKey = async (fresh = false) => {
+    const cached = boundAccount?.token === credentials.xCentreToken ? boundAccount.key : undefined;
+    if (!fresh && cached) return cached;
     if (sample) throw new Error('账号已变化，停止补采');
-    const key = await bookingAccountKey(api);
+    const key = await bookingAccountKey(api).catch(error => {
+      if (!fresh || error instanceof LoginExpiredError) throw error;
+      throw new Error('无法核实订场账号，请检查网络和登录态后再挂任务');
+    });
+    if (fresh) {
+      const current = loadCredentials();
+      if (current?.xCentreToken !== credentials.xCentreToken) throw new Error('登录态已变化，请重新核对后再挂任务');
+      const expected = current.accountKey ?? credentials.accountKey ?? cached;
+      if (expected && key !== expected) throw new Error('当前登录账号与原订场账号不一致，未挂任务');
+    }
     boundAccount = { token: credentials.xCentreToken, key };
     return key;
   };
-  return { api, accountKey, readInventory: onOrderSent ? inventoryReader(credentials, 5000) : undefined };
+  return { api, accountKey, loginChanged, readInventory: onOrderSent ? inventoryReader(credentials, 5000) : undefined };
 }
 
 /**
@@ -313,17 +320,12 @@ export function createBadmintonModule(): BusinessModule {
       return {
         stadium,
         config: { ...config, serverChanKey: undefined },
-        credentials: credentials
-          ? (() => {
-              const refreshed = credentials.updatedAt ? Date.parse(credentials.updatedAt) : null;
-              return {
-                updatedAt: credentials.updatedAt,
-                source: credentials.source,
-                ageMinutes: refreshed ? Math.round((Date.now() - refreshed) / 60000) : null,
-                estimateMinutes: TOKEN_ESTIMATE_MINUTES,
-              };
-            })()
-          : null,
+        credentials: credentials ? {
+          updatedAt: credentials.updatedAt,
+          source: credentials.source,
+          ageMinutes: loginAgeMinutes(credentials),
+          estimateMinutes: LOGIN_WARNING_MINUTES,
+        } : null,
         days: days.map((d) => ({
           date: dateFromMs(d.date, config.release.tzOffset),
           canReserve: d.canReserve,
@@ -462,8 +464,12 @@ export function createBadmintonModule(): BusinessModule {
     'POST /api/task': async (body) => {
       const config = loadConfig();
       const target = bookingTarget(body, config, true);
-      const { permit, ...scope } = await bookingOptions(body, config, () => client().accountKey(), saveTask);
+      const newRelease = body.mode !== 'watch' && target.replaceId === undefined;
+      const getAccount = () => client().accountKey(newRelease);
+      const { permit, ...scope } = await bookingOptions(body, config, getAccount, saveTask);
       const details = taskDetails(body, config, target, scope);
+      // 只探路没有建单授权，复用同一次登录检查，但不把账号写入试算任务。
+      if (newRelease && !scope.accountKey) await getAccount();
       const task = saveTask.execute(permit, { details, replaceId: target.replaceId });
       return { task: visibleTask(task) };
     },

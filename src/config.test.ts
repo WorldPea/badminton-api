@@ -47,6 +47,80 @@ test('损坏的登录文件不会把原文带进报错', async t => {
   assert.throws(loadCredentials, error => error instanceof Error && !error.message.includes('private'));
 });
 
+const originalLogin = {
+  xCentreToken: 'session-a', c: 'gateway-a', altySsoToken: '',
+  source: 'har@2026-12-20T18:00:00.000Z', updatedAt: '2026-12-21T03:00:00+08:00',
+};
+
+test('预警按首次观察时间算满六天，时间未知不猜测过期', async t => {
+  const c = await fixture(t);
+  const now = Date.parse('2026-12-27T02:00:00+08:00');
+  assert.equal(c.LOGIN_WARNING_MINUTES, 8640);
+  assert.equal(c.loginAgeMinutes(originalLogin, now - 1), 8639);
+  assert.equal(c.loginAgeMinutes(originalLogin, now), 8640);
+  assert.equal(c.loginAgeMinutes({ ...originalLogin, source: 'har@unknown' }, now), 8580);
+  assert.equal(c.loginAgeMinutes({ ...originalLogin, source: undefined, updatedAt: 'invalid' }, now), null);
+  assert.equal(c.loginAgeMinutes({ ...originalLogin, ...JSON.parse('{"source":42}') }, now), 8580);
+  assert.equal(c.loginAgeMinutes({ ...originalLogin, ...JSON.parse('{"source":true,"updatedAt":[]}') }, now), null);
+});
+
+test('网关回包在导入之后才到，不能恢复旧登录或回退新网关令牌', async t => {
+  const c = await fixture(t);
+  c.saveCredentials(originalLogin);
+  const stale = c.loadCredentials()!;
+  const late = c.renewGateway(stale);
+  const fresh = { ...originalLogin, xCentreToken: 'session-b', accountKey: 'same' };
+  c.saveCredentials(fresh);
+  // MtopClient 在调用 onRenew 前已经更新了内存里的 c。
+  stale.c = 'late';
+  late(stale.c);
+  assert.deepEqual(c.loadCredentials(), fresh);
+  const second = c.renewGateway(c.loadCredentials()!);
+  const current = c.renewGateway(c.loadCredentials()!);
+  current('c2');
+  current('c3');
+  second('late');
+  assert.deepEqual(c.loadCredentials(), { ...fresh, c: 'c3' });
+});
+
+test('补记原账号保留最新网关信息，拒绝其他会话和其他账号', async t => {
+  const c = await fixture(t);
+  c.saveCredentials(originalLogin);
+  const pending = c.loadCredentials()!;
+  c.renewGateway(c.loadCredentials()!)('c2');
+  assert.ok(c.bindLoginAccount(pending, 'same'));
+  assert.ok(c.bindLoginAccount(pending, 'same'));
+  assert.equal(c.bindLoginAccount({ ...pending, xCentreToken: 'changed' }, 'same'), false);
+  assert.equal(c.bindLoginAccount(pending, 'another'), false);
+  assert.deepEqual(c.loadCredentials(), { ...originalLogin, c: 'c2', accountKey: 'same' });
+});
+
+test('登录凭据独占写入，竞争或替换失败时原文件完整可读', async t => {
+  const c = await fixture(t);
+  c.saveCredentials(originalLogin);
+  const renew = c.renewGateway(c.loadCredentials()!);
+  const rename = fs.renameSync;
+  let tested = false;
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (!tested) {
+      tested = true;
+      assert.deepEqual(c.loadCredentials(), originalLogin);
+      renew('late');
+      assert.deepEqual(c.loadCredentials(), originalLogin);
+    }
+    return rename(from, to);
+  });
+  const fresh = { ...originalLogin, xCentreToken: 'session-b' };
+  c.saveCredentials(fresh);
+  assert.ok(tested);
+  assert.deepEqual(c.loadCredentials(), fresh);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(c.CREDENTIALS_PATH).mode & 0o777, 0o600);
+  t.mock.method(fs, 'renameSync', () => { throw new Error('模拟替换失败'); });
+  assert.throws(() => c.saveCredentials(originalLogin));
+  assert.deepEqual(c.loadCredentials(), fresh);
+  assert.deepEqual(fs.readdirSync(c.DATA_DIR), ['credentials.json']);
+});
+
 test('读写配置共用同样的校验，非法更新不能覆盖有效文件', async t => {
   const { loadConfig, saveConfig, CONFIG_PATH } = await fixture(t);
   const config = loadConfig();

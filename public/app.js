@@ -74,16 +74,15 @@ function renderHeader() {
     badge.textContent = '无登录态';
     badge.className = 'badge warn';
   } else {
-    const age = credentials.ageMinutes;
-    if (age === null || age === undefined) {
+    const { ageMinutes: age, estimateMinutes } = credentials;
+    if (!Number.isFinite(age)) {
       badge.textContent = '登录态';
       badge.className = 'badge';
-    } else if (age >= 90) {
-      badge.textContent = `登录态已用 ${age} 分钟 · 建议重抓`;
-      badge.className = 'badge warn';
     } else {
-      badge.textContent = `登录态已用 ${age} 分钟`;
-      badge.className = 'badge ok';
+      const duration = age >= 1440 ? `${Math.floor(age / 1440)} 天` : `${age} 分钟`;
+      const warn = Number.isFinite(estimateMinutes) && age >= estimateMinutes;
+      badge.textContent = `登录态已观察 ${duration}${warn ? ' · 有过期风险' : ''}`;
+      badge.className = warn ? 'badge warn' : 'badge ok';
     }
   }
   const watchEl = $('watch');
@@ -1337,11 +1336,12 @@ setInterval(tickTasks, 1000);
 // 任务面板刷新链：平时 5 秒，开售前后和建单中每秒（见 tasks.js taskPollDelay）
 setTimeout(pollTasks, 5_000);
 
+// 跨日只更新场馆日期，避免页面空闲时每分钟查询场馆和余场。
 setInterval(() => {
-  api('/api/state')
-    .then((header) => {
-      state.header = header;
-      renderHeader();
-    })
-    .catch(() => {});
+  if (!state.header) return;
+  const today = venueIso(nowMs()).slice(0, 10);
+  if (today !== state.header.today) {
+    state.header.today = today;
+    $('today-badge').textContent = `今天 ${today}`;
+  }
 }, 60_000);

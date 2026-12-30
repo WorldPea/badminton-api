@@ -19,6 +19,7 @@ export type Credentials = {
   c: string;
   updatedAt?: string;
   source?: string;
+  accountKey?: string;
 };
 
 export type MtopEnvelope<T> = {
@@ -164,6 +165,7 @@ export class MtopClient {
     let renewed = false;
 
     for (;;) {
+      const sentC = this.credentials.c;
       const t = String(Date.now());
       const sign = md5(`${this.token}&${t}&${APP_KEY}&${payload}`);
       const params = new URLSearchParams({
@@ -171,7 +173,7 @@ export class MtopClient {
         appKey: APP_KEY,
         t,
         sign,
-        c: this.credentials.c,
+        c: sentC,
         dataType: 'json',
         api,
         v,
@@ -248,8 +250,10 @@ export class MtopClient {
       if (!renewed && TOKEN_ERRORS.some((e) => joined.includes(e))) {
         const nextC = typeof json.c === 'string' && json.c ? json.c : this.cFromSetCookie(res);
         if (nextC) {
-          this.credentials.c = nextC;
-          this.onRenew?.(nextC);
+          if (this.credentials.c === sentC) {
+            this.credentials.c = nextC;
+            this.onRenew?.(nextC);
+          }
           renewed = true;
           if (this.retryToken && !options.mutation) continue;
         }

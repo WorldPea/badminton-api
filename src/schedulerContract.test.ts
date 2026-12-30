@@ -189,6 +189,29 @@ test('取消保存未确认时退出必须保留执行标记，重试已落盘�
   assert.equal(s.canRelease(), true);
 });
 
+test('提前五分钟预检明确过期后不反复联网，换入新会话才继续验证', async t => {
+  const f = fixture(t, T - 310_000);
+  let version = 1;
+  const original = f.deps.getApi;
+  f.deps.getApi = () => {
+    const atStart = version;
+    return { ...original(), loginChanged: () => version !== atStart };
+  };
+  f.methods.stadiumDetail = () => {
+    if (version === 1) throw new LoginExpiredError('test', ['SESSION_EXPIRED']);
+    return {};
+  };
+  const s = new Scheduler(f.deps);
+  const task = s.create({ ...request, confirm: false });
+  for (const at of [-300000, -270000, -240000]) await f.at(at);
+  assert.deepEqual(f.calls, [['stadiumDetail', -300000]]);
+  version++;
+  await f.at(-210000);
+  assert.deepEqual(f.calls, [['stadiumDetail', -300000], ['stadiumDetail', -210000]]);
+  assert.deepEqual(f.notices, ['抢场预检失败']);
+  s.cancel(task.id);
+});
+
 test('普通任务预检、重试、预热、开抢时刻，预检连续失败只通知一次', async t => {
   const f = fixture(t, T - 310_000);
   let probes = 0;
@@ -543,6 +566,75 @@ test('捡漏登录失效暂停，30 秒后验证同账号，恢复沿用原截�
   assert.equal(task.status, 'success');
   assert.equal(task.until, T + 31000);
   assert.equal(task.logs.length, 6);
+});
+
+test('捡漏核验账号时失效，只在换入新登录后查场；再失效也不重复探测', async t => {
+  const f = fixture(t);
+  let session = 1;
+  f.deps.getApi = () => {
+    const current = session;
+    return {
+      api: f.api, config, loginChanged: () => current !== session,
+      accountKey: async () => {
+        if (current === 1) throw new LoginExpiredError('account', ['SESSION_EXPIRED']);
+        return 'same';
+      },
+    };
+  };
+  f.methods.stadiumDetail = () => {
+    if (session === 2) throw new LoginExpiredError('venue', ['SESSION_EXPIRED']);
+    return {};
+  };
+  const task = new Scheduler(f.deps).create({ ...request, mode: 'watch', until: T + 121000, confirm: false });
+  await f.at(0);
+  await f.at(30000);
+  assert.equal(task.loginPaused, true);
+  assert.deepEqual(f.calls, []);
+  session = 2;
+  await f.at(60000);
+  await f.at(90000);
+  assert.deepEqual(f.calls, [['stadiumDetail', 60000]]);
+  session = 3;
+  await f.at(120000);
+  assert.deepEqual(f.calls, [['stadiumDetail', 60000], ['stadiumDetail', 120000], ['matrixPrice', 120000]]);
+  assert.equal(task.status, 'success');
+  assert.equal(task.until, T + 121000);
+  assert.deepEqual(f.notices, ['捡漏暂停']);
+});
+
+test('捡漏查场失效后登录未变，等到原截止也不再联网', async t => {
+  const f = fixture(t);
+  f.deps.getApi = () => ({ api: f.api, config, loginChanged: () => false });
+  f.methods.matrixPrice = () => { throw new LoginExpiredError('matrix', ['SESSION_EXPIRED']); };
+  const task = new Scheduler(f.deps).create({ ...request, mode: 'watch', until: T + 61000, confirm: false, accountKey: undefined });
+  for (const ms of [0, 30000, 60000, 61000]) await f.at(ms);
+  assert.equal(task.status, 'failed');
+  assert.match(task.message!, /截止前登录态未恢复/);
+  assert.deepEqual(f.calls, [['matrixPrice', 0]]);
+});
+
+test('捡漏新会话验证遇网络错误可再试，换号后不能继续抢场', async t => {
+  const f = fixture(t);
+  let session = 1;
+  f.deps.getApi = () => {
+    const current = session;
+    return {
+      api: f.api, config, loginChanged: () => current !== session,
+      accountKey: async () => current === 1 ? 'same' : 'other',
+    };
+  };
+  f.methods.matrixPrice = () => { throw new LoginExpiredError('matrix', ['SESSION_EXPIRED']); };
+  f.methods.stadiumDetail = () => { throw new Error('网络超时'); };
+  const task = new Scheduler(f.deps).create({ ...request, mode: 'watch', until: T + 91000 });
+  await f.at(0);
+  await f.at(30000);
+  session = 2;
+  await f.at(60000);
+  f.methods.stadiumDetail = () => ({});
+  await f.at(90000);
+  assert.equal(task.status, 'failed');
+  assert.match(task.message!, /登录账号与挂任务时不同/);
+  assert.deepEqual(f.calls, [['matrixPrice', 0], ['stadiumDetail', 60000], ['stadiumDetail', 90000]]);
 });
 
 test('查询限流先退避两倍间隔，建单限流按未知结果停止', async t => {

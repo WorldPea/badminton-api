@@ -40,3 +40,27 @@ test('只读查询遇到网关续期可自动重试一次', async () => {
   assert.deepEqual((await api.matrixPrice(query)).records, []);
   assert.deepEqual(sends, ['old_1', 'new_2']);
 });
+
+test('同一个客户端并行查询，较迟返回的旧请求沿用已刷新的网关令牌', async () => {
+  const delayed = Promise.withResolvers<void>();
+  const renewed: string[] = [];
+  const mtop = new MtopClient({ c: 'old_1', xCentreToken: '', altySsoToken: '' }, {
+    onRenew: c => renewed.push(c),
+    transport: async url => {
+      const u = new URL(url);
+      if (u.searchParams.get('c') === 'old_1') {
+        const first = u.searchParams.get('api')!.endsWith('detail');
+        if (first) await delayed.promise;
+        return { status: 200, text: JSON.stringify({ ret: ['FAIL_SYS_TOKEN_EXPIRED'], c: first ? 'late' : 'fresh' }), setCookies: [] };
+      }
+      return { status: 200, text: JSON.stringify({ ret: ['SUCCESS'], data: {} }), setCookies: [] };
+    },
+  });
+  const api = createApi(mtop);
+  const first = api.stadiumDetail(1);
+  await api.dailySummary(1);
+  delayed.resolve();
+  await first;
+  assert.deepEqual(renewed, ['fresh']);
+  assert.equal(mtop.credentials.c, 'fresh');
+});

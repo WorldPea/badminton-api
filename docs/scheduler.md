@@ -82,7 +82,7 @@ sequenceDiagram
     Sched->>Sched: 保存 tasks.json（waiting）并启动等待
 
     Note over Sched,API: 开售前 5 分钟（T−5m）
-    Sched->>API: 预检登录态（失效则通知并每 30s 重试）
+    Sched->>API: 预检登录态（明确过期后每 30s 检查本地凭据，换新再验证）
 
     Note over Snipe,API: 开售前 90 秒（T−90s）
     Snipe->>API: 查整页矩阵列出库存为 1 的候选

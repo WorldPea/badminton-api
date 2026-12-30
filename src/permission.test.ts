@@ -178,16 +178,20 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
   const config = await load('config.ts');
   config.saveConfig({ ...config.DEFAULT_CONFIG, contactMobile: '13800000000', cardPay });
   config.saveCredentials({ xCentreToken: 'test', c: 'test', altySsoToken: 'test' });
-  const { MtopClient, MtopError } = await load('mtop.ts');
+  const { MtopClient, MtopError, LoginExpiredError } = await load('mtop.ts');
   const writes: string[] = [];
   const world = { status: 'UNPAID', queryId: undefined as string | undefined, create: 'ok', pay: 'ok', refund: undefined as unknown,
+    accountReads: 0, account: () => ({ mobile: '13800000000' }),
     items: [{ subOrderId: 's1', refundMoney: 22000, refundStatus: 'NONE' }] };
   const refunds: unknown[] = [];
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('测试禁止联网'); });
   t.mock.method(console, 'log', () => {});
   t.mock.method(MtopClient.prototype, 'call', async (api: string, _version: string, data: any) => {
     const name = api.split('.').at(-1)!;
-    if (api.endsWith('user.my.info')) return { data: { mobile: '13800000000' } };
+    if (api.endsWith('user.my.info')) {
+      world.accountReads++;
+      return { data: world.account() };
+    }
     if (api.endsWith('reserve.matrix.price')) return { data: { records: [{ name: 'B3', rowList: [{
       startTime: '14:00', endTime: '16:00', inventory: 1, price: 25000, commodityId: 'test', pieceId: 1, reserveId: 'test', inSell: 'AVALIABLE_FOR_SALE',
     }] }] } };
@@ -240,9 +244,64 @@ async function booking(t: TestContext, cardPay = true, saved?: Record<string, un
     await new Promise(resolve => setTimeout(resolve, 550));
     fs.rmSync(root, { recursive: true, force: true });
   });
-  return { post, get, writes, refunds, tasks, clear, world, config, runForModel: (await load('core/permission.ts')).runForModel };
+  return { post, get, writes, refunds, tasks, clear, world, config, LoginExpiredError, runForModel: (await load('core/permission.ts')).runForModel };
 }
 const base = { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B3'], courtsNeeded: 1, confirm: true, maxPrice: 250 };
+
+test('每次新增定时任务只查一次账号，登录过期不能凭旧缓存挂单', async t => {
+  const { post, tasks, world, writes, LoginExpiredError } = await booking(t);
+  await post('task', base);
+  assert.equal(world.accountReads, 1);
+  assert.ok(tasks()[0].accountKey);
+  world.account = () => { throw new LoginExpiredError('test', ['SESSION_EXPIRED::private-user']); };
+  await assert.rejects(post('task', { ...base, date: '2099-12-20', mode: 'release' }), { name: 'LoginExpiredError' });
+  assert.equal(world.accountReads, 2);
+  assert.equal(tasks().length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test('定时试算也当场核验登录态，不增加任务授权或保存账号', async t => {
+  const { post, tasks, world, writes } = await booking(t);
+  const dry = { ...base, confirm: false };
+  await post('task', dry);
+  assert.equal(world.accountReads, 1);
+  assert.equal(tasks()[0].accountKey, undefined);
+  assert.equal(tasks()[0].confirm, false);
+  world.account = () => { throw new Error('private-session'); };
+  await assert.rejects(post('task', dry), error => {
+    assert.match((error as Error).message, /登录|账号/);
+    assert.doesNotMatch((error as Error).message, /private-/);
+    return true;
+  });
+  assert.equal(tasks().length, 1);
+  assert.deepEqual(writes, []);
+});
+
+test('挂任务时实际账号与凭据绑定不符或核验期间换了登录态，拒绝保存', async t => {
+  const { post, tasks, config, world, writes } = await booking(t);
+  config.saveCredentials({ ...config.loadCredentials(), accountKey: 'private-other' });
+  await assert.rejects(post('task', base), /账号/);
+  config.saveCredentials({ xCentreToken: 'current', c: 'test', altySsoToken: '' });
+  world.account = () => {
+    config.saveCredentials({ xCentreToken: 'replacement', c: 'test', altySsoToken: '' });
+    return { mobile: '13800000000' };
+  };
+  await assert.rejects(post('task', base), /登录态/);
+  assert.deepEqual(tasks(), []);
+  assert.deepEqual(writes, []);
+});
+
+test('已有定时任务的原位调整与只探路捡漏不追加账号探测', async t => {
+  const { post, world, writes } = await booking(t);
+  const plan = { ...base, zoneFirst: true, fast: true, courts: ['B3', 'B4'] };
+  const { task } = await post('task', plan);
+  const adjusted = await post('task', { ...plan, replaceId: task.id, courtsNeeded: 2, allowSingleFallback: true });
+  assert.equal(adjusted.task.id, task.id);
+  const watch = await post('task', { ...base, confirm: false, mode: 'watch' });
+  assert.equal(watch.task.mode, 'watch');
+  assert.equal(world.accountReads, 1);
+  assert.deepEqual(writes, []);
+});
 
 test('网页修改默认条件不覆盖扩展字段，不允许非法字段或类型破坏原配置', async t => {
   const { post, config } = await booking(t);

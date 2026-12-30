@@ -157,15 +157,96 @@ export function loadCredentials(): Credentials | null {
   let raw: Credentials;
   try { raw = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8')); }
   catch { throw new Error('本地登录信息读取失败，请检查文件或重新导入'); }
-  if (!object(raw)) return null;
-  if (!raw.xCentreToken || !raw.c) return null;
+  if (!object(raw) || typeof raw.xCentreToken !== 'string' || !raw.xCentreToken ||
+      typeof raw.c !== 'string' || !raw.c ||
+      (raw.accountKey !== undefined && (typeof raw.accountKey !== 'string' || !raw.accountKey))) {
+    throw new Error('本地登录信息不完整，请先核对原账号');
+  }
   return raw;
 }
 
-export function saveCredentials(credentials: Credentials): void {
+// 这是提前提醒的时间，不代表服务端规定的有效期。
+export const LOGIN_WARNING_MINUTES = 6 * 24 * 60;
+
+export function loginAgeMinutes(credentials: Credentials, now = Date.now()): number | null {
+  const observed = typeof credentials.source === 'string' ? credentials.source.match(/^har@(.+)$/)?.[1] : undefined;
+  for (const time of [observed, credentials.updatedAt]) {
+    const start = typeof time === 'string' ? Date.parse(time) : NaN;
+    if (Number.isFinite(start) && start <= now) return Math.floor((now - start) / 60_000);
+  }
+  return null;
+}
+
+// CLI、网页、监控可能分属不同进程。先独占临时文件再核对当前会话，改名后才允许下次写入。
+function updateCredentials(update: (current: Credentials | null) => Credentials | null): boolean {
   ensureDataDir();
-  fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(credentials, null, 2) + '\n', {
-    mode: 0o600,
+  const tmp = CREDENTIALS_PATH + '.tmp';
+  let fd: number;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+  let moved = false;
+  try {
+    try {
+      const current = loadCredentials();
+      const next = update(current);
+      if (!next) return false;
+      if (next === current) return true;
+      fs.writeFileSync(fd, JSON.stringify(next, null, 2) + '\n');
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, CREDENTIALS_PATH);
+    moved = true;
+    return true;
+  } finally {
+    if (!moved) fs.rmSync(tmp, { force: true });
+  }
+}
+
+export function saveCredentials(credentials: Credentials, previous?: Credentials | null): void {
+  const saved = updateCredentials(current => {
+    if (previous === undefined) return credentials;
+    if (current?.xCentreToken !== previous?.xCentreToken) {
+      throw new Error('校验期间登录态已变化，未覆盖新登录信息');
+    }
+    if (!credentials.accountKey || (current?.accountKey && credentials.accountKey !== current.accountKey)) {
+      throw new Error('无法确认是原订场账号，未更新登录信息');
+    }
+    if (current && current.xCentreToken === credentials.xCentreToken) {
+      // 重复导入同一登录态，不推迟预警，也不回退校验期间刷新的网关令牌。
+      const next = { ...credentials };
+      if (current.c !== previous?.c) next.c = current.c;
+      if ((loginAgeMinutes(current) ?? -1) >= (loginAgeMinutes(next) ?? -1)) {
+        next.source = current.source;
+        next.updatedAt = current.updatedAt;
+      }
+      return next;
+    }
+    return credentials;
+  });
+  if (!saved) throw new Error('登录信息正在写入，请稍后再试。若持续失败，请核对是否有未完成的凭据写入。');
+}
+
+export function renewGateway(credentials: Credentials): (c: string) => void {
+  const { xCentreToken } = credentials;
+  let previous = credentials.c;
+  return c => {
+    if (updateCredentials(current => {
+      if (current?.xCentreToken !== xCentreToken || current.c !== previous) return null;
+      return { ...current, c };
+    })) previous = c;
+  };
+}
+
+export function bindLoginAccount(credentials: Credentials, accountKey: string): boolean {
+  return updateCredentials(current => {
+    if (!accountKey || current?.xCentreToken !== credentials.xCentreToken) return null;
+    if (current.accountKey) return current.accountKey === accountKey ? current : null;
+    return { ...current, accountKey };
   });
 }
 
