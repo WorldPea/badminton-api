@@ -106,6 +106,50 @@ deploy(bundle(), new.name)
 assert not calls
 `);
 
+const webSnapshot = `
+web = releases / (old.name + '-web-0123abcd')
+archive = bundle(extra='src/core/webLogin.ts')
+with zipfile.ZipFile(io.BytesIO(archive)) as z:
+    z.extractall(releases)
+(releases / 'badminton-api').rename(web)
+(web / 'build-info.json').write_text(json.dumps(dict(version='0.1.0', revision=old.name, dirty=True)))
+(web / 'data').symlink_to(data)
+(data / 'web-account.local.json').touch()
+(old / 'src/tokenWatch.ts').write_bytes((web / 'src/tokenWatch.ts').read_bytes())
+current.unlink()
+current.symlink_to(web)
+api_cwd = proc / '101/cwd'
+api_cwd.unlink()
+api_cwd.symlink_to(web)
+`;
+
+scenario('首次接管手工网页登录版本时，要求运行文件完全相同，监控只能来自对应旧版', webSnapshot + `
+assert web.name in check() and not calls
+with raises(RuntimeError):
+    deploy(bundle(), new.name)
+(web / 'public/index.html').write_text('different')
+with raises(RuntimeError):
+    deploy(archive, new.name)
+(web / 'public/index.html').write_text(new.name)
+(old / 'src/tokenWatch.ts').write_text('different')
+with raises(RuntimeError):
+    deploy(archive, new.name)
+assert not calls and current.resolve() == web
+(old / 'src/tokenWatch.ts').write_text(new.name)
+deploy(archive, new.name)
+assert new.name in check() and current.resolve() == new
+assert (current / 'data').resolve() == data and (data / 'web-account.local.json').exists()
+assert json.loads((web / 'build-info.json').read_text())['dirty']
+`);
+
+scenario('首次切换验收失败，恢复含网页登录的原版', webSnapshot + `
+ns['_http_ok'] = lambda: current.resolve() != new
+with raises(RuntimeError):
+    deploy(archive, new.name)
+assert calls and current.resolve() == web and owner.exists()
+assert all((proc / p / 'cwd').resolve() == web for p in ('101', '102'))
+`);
+
 scenario('运行中、临近开抢、捡漏和在途任务阻止部署，异常执行标记不能清除', `
 for change in [dict(status='running'), dict(releaseAt=int(time.time()*1000)+299000), dict(mode='watch'),
                dict(timeoutMs=None), dict(deadlineAt=123), dict(orderClosed=True),

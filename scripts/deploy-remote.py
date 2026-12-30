@@ -19,6 +19,7 @@ DATA = Path("/var/lib/badminton-api")
 PROC = Path("/proc")
 SERVICES = ("badminton-api.service", "badminton-watch.service")
 REVISION = re.compile("[0-9a-f]{7,40}")
+WEB_SNAPSHOT = re.compile(r"([0-9a-f]{7,40})-web-[0-9a-f]{8}")
 
 
 class _Error(RuntimeError):
@@ -90,10 +91,10 @@ def _tasks(restoring=False):
     return waiting
 
 
-def _build(folder, revision):
+def _build(folder, revision, *, dirty=False):
     info = json.loads((folder / "build-info.json").read_bytes())
     package = json.loads((folder / "package.json").read_bytes())
-    if (not REVISION.fullmatch(revision) or info.get("revision") != revision or info.get("dirty") is not False
+    if (not REVISION.fullmatch(revision) or info.get("revision") != revision or info.get("dirty") is not dirty
             or package.get("name") != "badminton-api" or not re.fullmatch(r"[0-9]{1,5}(\.[0-9]{1,5}){2}", package.get("version", ""))
             or package["version"] != info.get("version")):
         raise _Error("版本标识不符或包含未提交的改动")
@@ -110,15 +111,30 @@ def _current():
     data = folder / "data"
     if not data.is_symlink() or data.resolve(strict=True) != DATA or not DATA.is_dir():
         raise _Error("云端数据目录链接异常")
-    _build(folder, folder.name)
+    snapshot = WEB_SNAPSHOT.fullmatch(folder.name)
+    if snapshot:
+        _build(folder, snapshot[1], dirty=True)
+        if not (folder / "src/core/webLogin.ts").is_file() or not (DATA / "web-account.local.json").is_file():
+            raise _Error("手工发布的网页登录版本缺少登录代码或账号")
+    else:
+        _build(folder, folder.name)
     return folder
 
 
-def _running(folder):
+def _running(folder, *, preflight=False):
+    snapshot = WEB_SNAPSHOT.fullmatch(folder.name) if preflight else None
     for service in SERVICES:
         pid = _ctl("show", service, "-p", "MainPID", "--value")
-        if (_ctl("is-active", service) != "active" or not re.fullmatch("[1-9][0-9]*", pid)
-                or (PROC / pid / "cwd").resolve() != folder):
+        if _ctl("is-active", service) != "active" or not re.fullmatch("[1-9][0-9]*", pid):
+            raise _Error("网页服务或监控进程未运行")
+        cwd = (PROC / pid / "cwd").resolve(strict=True)
+        # 首次手工上线登录页时仅重启了网页，监控还可能运行在原提交目录。
+        if snapshot and service == SERVICES[1] and cwd == folder.parent / snapshot[1]:
+            _build(cwd, snapshot[1])
+            if ((cwd / "data").resolve(strict=True) != DATA or
+                    (cwd / "src/tokenWatch.ts").read_bytes() != (folder / "src/tokenWatch.ts").read_bytes()):
+                raise _Error("原监控进程的数据目录或入口不符")
+        elif cwd != folder:
             raise _Error("网页服务或监控进程的运行版本不符")
         if service == SERVICES[0]:
             owner = DATA / ".booking-executor"
@@ -132,14 +148,17 @@ def _running(folder):
 
 def _preflight():
     old = _current()
-    _running(old)
+    _running(old, preflight=True)
     _tasks()
     return old
 
 
 def check():
     try:
-        return f"云端预检通过，网页和监控均运行 {_preflight().name}"
+        old = _preflight()
+        if WEB_SNAPSHOT.fullmatch(old.name):
+            return f"当前为手工发布的 {old.name}，仅允许切换到运行文件完全相同的正式包"
+        return f"云端预检通过，网页和监控均运行 {old.name}"
     except _Error:
         raise
     except Exception:
@@ -200,6 +219,17 @@ def _start(folder, stage):
             time.sleep(0.5)
 
 
+def _runtime_files(folder):
+    files = {}
+    for item in [folder / "package.json", folder / "src", folder / "public",
+                 *(folder / "src").rglob("*"), *(folder / "public").rglob("*")]:
+        if item.is_symlink():
+            raise _Error("运行文件包含符号链接，无法确认与正式包一致")
+        if item.is_file():
+            files[item.relative_to(folder)] = item.read_bytes()
+    return files
+
+
 def _publish(archive, revision):
     old = _preflight()
     if old.name == revision:
@@ -212,6 +242,8 @@ def _publish(archive, revision):
         candidate = _unpack(archive, revision, stage, old)
         if _preflight() != old:
             raise _Error("预检期间当前版本已变化")
+        if WEB_SNAPSHOT.fullmatch(old.name) and _runtime_files(old) != _runtime_files(candidate):
+            raise _Error("正式包与当前手工发布的网页登录版本内容不同，未停服")
         _stop()
         try:
             waiting = _tasks()
