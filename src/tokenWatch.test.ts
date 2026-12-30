@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import child from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -49,7 +50,14 @@ async function fixture(t: TestContext) {
   t.mock.method(child, 'spawn', () => ({ unref() {}, on() {} }));
   syncBuiltinESMExports();
   t.mock.method(console, 'log', (s: string) => consoleLogs.push(s));
-  t.mock.method(globalThis, 'fetch', async (_url: string, options: RequestInit) => {
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    if (url.includes('user.my.info')) {
+      assert.equal(options.method, 'GET');
+      assert.equal(options.redirect, 'error');
+      assert.ok(options.signal);
+      const reply = await mtopPool.request(url, options as TransportRequest);
+      return new Response(reply.text, { status: reply.status });
+    }
     const body = new URLSearchParams(String(options.body));
     notices.push(body.get('title') + ' ' + body.get('desp'));
     return Response.json({ code: 0 });
@@ -69,12 +77,21 @@ async function fixture(t: TestContext) {
     t.mock.timers.tick(ms);
     await new Promise(resolve => setImmediate(resolve));
   }
+  let runs = 0;
   async function run(...args: string[]) {
     process.argv = [process.execPath, path.join(src, 'tokenWatch.ts'), ...args];
-    await import(pathToFileURL(path.join(src, 'tokenWatch.ts')).href + '?' + notices.length + '-' + Date.now());
+    await import(pathToFileURL(path.join(src, 'tokenWatch.ts')).href + '?' + ++runs);
     await tick(0);
   }
-  return { save, config, gateway, calls, notices, lines, consoleLogs, tick, run, file, taskFile, tasks, due };
+  const progress = path.join(dir, 'data', 'token-observation.json');
+  const state = () => JSON.parse(fs.readFileSync(progress, 'utf8'));
+  async function observe(age = 0) {
+    save('private-observation', Date.now() - age);
+    const key = createHash('sha256').update(gateway.mobile).digest('hex');
+    assert.ok(config.bindLoginAccount(config.loadCredentials()!, key));
+    await run('--observe');
+  }
+  return { save, config, gateway, calls, notices, lines, consoleLogs, tick, run, file, taskFile, tasks, due, observe, state, progress };
 }
 
 test('无任务、已结束、已取消、即时订单和捡漏均不产生独立探测', async t => {
@@ -455,4 +472,254 @@ test('显式指定监控时长时，在期限内按指定间隔探测', async t 
   await f.tick(1800_000);
   assert.equal(f.lines().length, 2);
   assert.equal(f.calls.filter(c => c.startsWith('account')).length, 1);
+});
+
+test('临时观察只登记计划，按首次观察时刻每天一次，满五天后每两小时一次，第八天结束', async t => {
+  const f = await fixture(t);
+  await f.observe(10 * hour);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.state().next, start + 14 * hour);
+  await f.run();
+  await f.tick(14 * hour - 1);
+  assert.equal(f.calls.length, 0);
+  await f.tick(1);
+  for (let day = 2; day <= 5; day++) await f.tick(24 * hour);
+  assert.equal(f.calls.length, 5);
+  for (let i = 0; i < 36; i++) {
+    await f.tick(2 * hour - 1);
+    assert.equal(f.calls.length, 5 + i);
+    await f.tick(1);
+  }
+  assert.equal(f.state().status, 'completed');
+  assert.equal(f.state().lastOk, start + 182 * hour);
+  await f.tick(24 * hour);
+  assert.equal(f.calls.length, 41);
+  assert.ok(f.calls.every(c => c === 'account/private-observation'));
+  assert.deepEqual(f.notices, []);
+  f.due(interval);
+  await f.tick();
+  assert.deepEqual(f.calls.slice(-2), ['venue/private-observation', 'account/private-observation']);
+});
+
+test('休眠错过多个节点只检查一次，重启、重复开启、手动停止不重复请求', async t => {
+  const f = await fixture(t);
+  await f.observe();
+  await f.run('--max-hours', '130');
+  await f.tick(129 * hour);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.state().next, start + 130 * hour);
+  await f.run('--observe');
+  await f.tick(hour);
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  await f.run('--stop-observation');
+  await f.tick(2 * hour);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.state().status, 'stopped');
+});
+
+test('仅网关失效可在内存换新，不改本地凭据，业务失效后留存时间且重启不再观察', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  const before = fs.readFileSync(f.config.CREDENTIALS_PATH, 'utf8');
+  await f.run('--max-hours', '5');
+  f.gateway.reply = () => { f.gateway.reply = undefined; return renew; };
+  await f.tick(2 * hour);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.state().lastOk, start + 2 * hour);
+  assert.equal(f.state().renewals, 1);
+  f.gateway.reply = () => expired;
+  await f.tick(2 * hour);
+  assert.equal(f.state().status, 'expired');
+  assert.equal(f.state().expiredAt, start + 4 * hour);
+  assert.equal(f.notices.length, 1);
+  await f.tick(hour);
+  await f.run('--observe');
+  await f.run();
+  await f.tick(24 * hour);
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.notices.length, 1);
+  assert.equal(fs.readFileSync(f.config.CREDENTIALS_PATH, 'utf8'), before);
+  await f.run('--report');
+  assert.match(f.consoleLogs.join(' '), /最近有效.*首次检测失效/);
+  assert.doesNotMatch([fs.readFileSync(f.progress, 'utf8'), ...f.consoleLogs, ...f.notices, ...f.lines()].join(' '),
+    /private-|13800000000|gateway_/);
+  assert.ok(!fs.readFileSync(f.progress, 'utf8').includes(f.config.loadCredentials()!.accountKey!));
+  assert.doesNotMatch([...f.consoleLogs, ...f.notices, ...f.lines()].join(' '), /[a-f0-9]{64}/);
+});
+
+test('断网和网关拒绝不算业务失效，只在下一观察节点重试', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  await f.run();
+  f.gateway.reply = () => { throw new Error('private-error'); };
+  await f.tick(2 * hour);
+  await f.tick();
+  assert.equal(f.calls.length, 1);
+  f.gateway.reply = () => ({ ret: ['FAIL_SYS_TOKEN_EXPIRED'] });
+  await f.tick(2 * hour - interval);
+  assert.equal(f.state().status, 'active');
+  assert.equal(f.state().expiredAt, undefined);
+  assert.equal(f.lines().filter(l => l.includes(' ERR ')).length, 2);
+  assert.equal(f.notices.length, 0);
+  f.gateway.reply = undefined;
+  await f.tick(2 * hour);
+  assert.equal(f.state().lastOk, Date.now());
+  assert.equal(f.calls.length, 3);
+});
+
+test('任务探测与临时观察同一时刻只查一轮，非观察时点的任务失效也立即终止观察', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  f.due(2 * hour);
+  await f.run();
+  await f.tick(2 * hour);
+  assert.deepEqual(f.calls, ['venue/private-observation', 'account/private-observation']);
+  assert.equal(f.state().lastOk, Date.now());
+  assert.equal(f.lines().length, 1);
+  f.due(interval);
+  f.gateway.reply = () => expired;
+  await f.tick();
+  assert.equal(f.state().status, 'expired');
+  assert.equal(f.notices.length, 1);
+  f.tasks();
+  await f.tick(5 * hour);
+  assert.equal(f.calls.length, 3);
+});
+
+test('临时观察避开预检、捡漏和在途操作，结束后不补发已跳过的节点', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  await f.run();
+  for (const patch of [
+    { status: 'running', mode: 'watch', until: start + 4 * hour },
+    { status: 'running', immediate: true, creatingAt: start + 4 * hour },
+    { status: 'waiting' },
+  ]) {
+    f.tasks(job(Date.now() + 2 * hour + 240_000, { ...patch, createdAt: Date.now() + 2 * hour }));
+    await f.tick(2 * hour);
+    f.tasks();
+    await f.tick();
+    assert.equal(f.calls.length, 0);
+  }
+  await f.tick(2 * hour);
+  assert.equal(f.calls.length, 1);
+});
+
+test('更换业务会话时不把旧请求的失效归到新会话，不自动换号续测', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  await f.run();
+  f.gateway.reply = () => { f.save('replacement'); return expired; };
+  await f.tick(2 * hour);
+  assert.equal(f.state().status, 'changed');
+  assert.equal(f.state().expiredAt, undefined);
+  assert.equal(f.config.loadCredentials()?.xCentreToken, 'replacement');
+  await f.tick(24 * hour);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.notices.length, 0);
+});
+
+test('临时观察时发现账号不匹配单独停止，不误判为业务过期', async t => {
+  const f = await fixture(t);
+  await f.observe(120 * hour);
+  await f.run();
+  f.gateway.mobile = '13900000000';
+  await f.tick(2 * hour);
+  await f.tick(2 * hour);
+  assert.equal(f.state().status, 'mismatch');
+  assert.equal(f.state().expiredAt, undefined);
+  assert.equal(f.calls.length, 1);
+  assert.match(f.notices[0], /账号/);
+});
+
+test('休眠到下个节点前一秒不连发，任务早一秒也能合并观察', async t => {
+  const f = await fixture(t);
+  await f.observe(118 * hour);
+  await f.run();
+  await f.tick(4 * hour - 1000);
+  assert.equal(f.calls.length, 0);
+  await f.tick(1000);
+  assert.equal(f.calls.length, 1);
+  f.due(2 * hour - 1000);
+  await f.tick(2 * hour - 1000);
+  assert.deepEqual(f.calls.slice(1), ['venue/private-observation', 'account/private-observation']);
+  await f.tick(1000);
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.state().next, start + 8 * hour);
+});
+
+test('超过八天才唤醒，无任务不补查，原任务仍能检查', async t => {
+  const f = await fixture(t);
+  await f.observe();
+  await f.run();
+  await f.tick(9 * 24 * hour);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.state().status, 'completed');
+  f.due(interval);
+  await f.tick();
+  assert.equal(f.calls.length, 2);
+});
+
+test('只收到系统登录拒绝时停止探测，不把它记为业务过期时间', async t => {
+  const f = await fixture(t);
+  await f.observe();
+  await f.run();
+  f.gateway.reply = () => ({ ret: ['FAIL_SYS_SESSION_EXPIRED::private-value'] });
+  await f.tick(24 * hour);
+  await f.tick(24 * hour);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.state().status, 'rejected');
+  assert.equal(f.state().expiredAt, undefined);
+  assert.match(f.notices[0], /原因未确认/);
+});
+
+test('进度文件损坏不影响任务检查，不输出损坏的内容', async t => {
+  const f = await fixture(t);
+  await f.observe();
+  fs.writeFileSync(f.progress, '{private-corrupt');
+  f.due();
+  await f.run();
+  await f.tick(24 * hour);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.lines().length, 1);
+  assert.equal(f.consoleLogs.filter(l => l.includes('临时观察未完成')).length, 1);
+  await f.run('--report');
+  assert.match(f.consoleLogs.join(' '), /进度无法读取/);
+  assert.doesNotMatch(f.consoleLogs.join(' '), /private-/);
+});
+
+test('已运行的监控可加载新计划，检查中停止不被旧回包重新开启', async t => {
+  const f = await fixture(t);
+  await f.run();
+  await f.observe(120 * hour);
+  await f.tick(interval);
+  assert.ok(f.consoleLogs.some(l => /临时观察.*观察中.*下次计划/.test(l)));
+  f.gateway.reply = () => {
+    fs.writeFileSync(f.progress, JSON.stringify({ ...f.state(), status: 'stopped' }));
+    return expired;
+  };
+  await f.tick(2 * hour - interval);
+  await f.tick(2 * hour);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.state().status, 'stopped');
+  assert.equal(f.state().expiredAt, undefined);
+  assert.equal(f.notices.length, 0);
+});
+
+test('只拒绝缺少绑定的观察计划，不引发联网或终止常规监控', async t => {
+  const f = await fixture(t);
+  const code = process.exitCode;
+  t.after(() => { process.exitCode = code; });
+  t.mock.method(console, 'error', () => {});
+  f.save('legacy');
+  await f.run('--observe');
+  assert.equal(process.exitCode, 1);
+  assert.equal(fs.existsSync(f.progress), false);
+  assert.equal(f.calls.length, 0);
+  process.exitCode = code;
+  f.due();
+  await f.run();
+  assert.ok(f.config.loadCredentials()?.accountKey);
+  assert.deepEqual(f.calls, ['venue/legacy', 'account/legacy']);
 });

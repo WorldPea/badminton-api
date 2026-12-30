@@ -84,6 +84,26 @@ node --test src/schedulerContract.test.ts src/snipe.test.ts src/prefetch.test.ts
 
 同日用 Node 的 `monitorEventLoopDelay` 以 1 毫秒分辨率测量本机对话并发。每组同时运行 8 个独立会话，模拟模型等待 15 毫秒后返回定时草稿。每轮预热 2 组再测 50 组，改造前后交替各跑 5 轮，每版共 2000 条对话。各轮 P95 的中位数均为 4.106 毫秒，P99 的中位数由 5.779 变为 6.099 毫秒。该抽样只反映本机事件循环延迟，无法据此判断真实网络耗时或抢场成功率。
 
+### Linux 隔离验证（2026-12-30）
+
+本次在 Debian Linux 6.1 ARM64 虚拟机上验证了调度、校时、持久化和异常恢复。虚拟机使用 Node 24.14.1、2 个虚拟 CPU 和 2 GiB 内存，只保留回环网络。没有挂载宿主目录或导入真实配置、登录态、任务及订单。
+
+- 核心测试 292 项通过。另有 77 项网页测试在 UTC 和东八区各运行一次，合计 369 个不同用例、446 次执行，全部通过。
+- 使用 ext4 虚拟盘跨两次开机核对。强制终止持有执行权的模拟进程后，网页服务和命令行都不能直接接管。复核后，等待任务的标识、时间、候选顺序和金额上限保持不变。过期或建单结果不明的任务停止，支付结果不明的订单没有重放。
+- 在另一块虚拟盘上登记临时观察，重启后起止时刻和下一检查时间一致。手动停止后状态保留，原模拟凭据未修改。进度文件权限为 `0600`。
+- 用真实定时器和本地模拟时间源分别制造快、慢 10.2 秒的偏差。144 个样本中包含 56 个高延迟样本，8 轮校时后的偏差均在 1 毫秒以内。48 次短等待相对模拟目标的误差为 −0.972 至 +0.120 毫秒。没有测量真实云端网络延迟或请求到达时间。
+
+在隔离的 Linux 副本中可复跑以下项目测试。上面的跨开机和定时器测量为单独实验。
+
+```bash
+node --test src/schedulerContract.test.ts src/scheduler.test.ts src/snipe.test.ts src/prefetch.test.ts src/requestObservation.test.ts src/replay.test.ts src/reviewSummary.test.ts src/executionOwnership.test.ts src/reviewExecution.test.ts src/tokenWatch.test.ts src/loginState.test.ts
+for zone in UTC Asia/Shanghai; do
+  TZ="$zone" node --test src/web.test.ts src/agentSessionWeb.test.ts src/agentStreamWeb.test.ts src/bookingPageContract.test.ts
+done
+```
+
+云端迁移时应保留单个订场执行实例和持久化数据目录。[执行权保护](scheduler.md)只覆盖同一数据目录。本次未验证跨主机接管、突然断电、云端登录授权或真实支付。
+
 ## 提交前检查与 CI
 
 | 命令 | 检查内容 |

@@ -168,13 +168,18 @@ export function loadCredentials(): Credentials | null {
 // 这是提前提醒的时间，不代表服务端规定的有效期。
 export const LOGIN_WARNING_MINUTES = 6 * 24 * 60;
 
-export function loginAgeMinutes(credentials: Credentials, now = Date.now()): number | null {
+export function loginObservedAt(credentials: Credentials, now = Date.now()): number | null {
   const observed = typeof credentials.source === 'string' ? credentials.source.match(/^har@(.+)$/)?.[1] : undefined;
   for (const time of [observed, credentials.updatedAt]) {
     const start = typeof time === 'string' ? Date.parse(time) : NaN;
-    if (Number.isFinite(start) && start <= now) return Math.floor((now - start) / 60_000);
+    if (Number.isFinite(start) && start <= now) return start;
   }
   return null;
+}
+
+export function loginAgeMinutes(credentials: Credentials, now = Date.now()): number | null {
+  const start = loginObservedAt(credentials, now);
+  return start === null ? null : Math.floor((now - start) / 60_000);
 }
 
 // CLI、网页、监控可能分属不同进程。先独占临时文件再核对当前会话，改名后才允许下次写入。
