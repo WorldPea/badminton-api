@@ -18,9 +18,11 @@ export function workbenchUrl() {
 export async function connect(page, url) {
   await page.goto(url.href);
   const checkbox = 'form input[type="checkbox"]';
-  await page.waitForSelector(checkbox, { timeout: 20000 });
+  // Workbench 的原生复选框是透明的，实际可见和可点击的是外层标签。
+  const label = 'css:form label:has-text("自动授权安全组规则")';
+  await page.waitForSelector(label, { timeout: 20000 });
   await page.snapshot();
-  if (await page.evaluate(s => document.querySelector(s).checked, checkbox)) await page.click(checkbox);
+  if (await page.evaluate(s => document.querySelector(s).checked, checkbox)) await page.click(label);
   await page.waitForFunction(s => document.querySelector(s)?.checked === false, checkbox);
   const correct = await page.evaluate(id => {
     const form = document.querySelector('form input[type="checkbox"]').form;
