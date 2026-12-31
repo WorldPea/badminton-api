@@ -1,5 +1,6 @@
 export type JsonObject = Record<string, unknown>;
-export type AgentSettings = { url: URL; model: string; apiKey: string };
+export type ThinkingMode = 'disabled' | 'enabled';
+export type AgentSettings = { url: URL; model: string; apiKey: string; thinking?: ThinkingMode };
 
 export type FunctionTool<Name extends string = string> = {
   type: 'function';
@@ -51,11 +52,14 @@ export type AgentSession<Reply, Name extends string = string> = {
 /** aborted 是用户停止或断开连接，不是故障。 */
 export type TraceOutcome =
   | 'ok' | 'invalid_input' | 'unavailable' | 'bad_reply' | 'timeout' | 'tool_error' | 'limit' | 'error' | 'aborted';
+export type TraceReason =
+  | 'network' | 'http_status' | 'invalid_body'
+  | 'empty_choice' | 'mixed_content' | 'multi_tool' | 'invalid_call' | 'unlisted_tool' | 'extra_arg' | 'duplicate_id' | 'invalid_text';
 export type TraceUsage = { inputTokens?: number; outputTokens?: number };
 
-/** 只含固定分类、计数和白名单工具名。不要加入消息、参数、结果或异常信息。 */
+/** 只含固定分类、计数、HTTP 状态码和白名单工具名。不要加入消息、参数、结果或异常信息。 */
 export type TraceStep =
-  | { type: 'model'; round: number; outcome: TraceOutcome; tool?: string; usage?: TraceUsage }
+  | { type: 'model'; round: number; outcome: TraceOutcome; tool?: string; usage?: TraceUsage; status?: number; reason?: TraceReason }
   | { type: 'tool'; round: number; outcome: TraceOutcome; tool: string }
   | { type: 'request'; rounds: number; outcome: TraceOutcome };
 export type TraceEvent = TraceStep & { requestId: string; at: string; ms: number };

@@ -20,6 +20,19 @@ export function validWindow(value: unknown): value is [string, string] {
     value.every(t => typeof t === 'string' && /^(0[89]|1\d|2[0-3]):00$/.test(t)) && value[0] < value[1];
 }
 
+export function validWindows(value: unknown): value is [string, string][] {
+  if (!Array.isArray(value) || value.length < 2 || value.length > 4 || !value.every(validWindow)) return false;
+  const keys = value.map(w => w.join('-'));
+  return new Set(keys).size === keys.length;
+}
+
+const daytimeOrder = ['14:00-16:00', '10:00-12:00', '12:00-14:00', '16:00-18:00'];
+export function isDaytimeMultiPlan(windows: [string, string][], courts: string[], courtsNeeded: number): boolean {
+  return (courtsNeeded === 1 || courtsNeeded === 2) &&
+    windows.every(w => daytimeOrder.includes(w.join('-'))) &&
+    courts.every(c => /^[BA][2-7]$/.test(c));
+}
+
 export function validCourts(value: unknown): value is string[] {
   return Array.isArray(value) && value.length > 0 && new Set(value).size === value.length &&
     value.every(c => typeof c === 'string' && /^(A([1-9]|10)|B[1-7]|V[1-3])$/.test(c));
@@ -38,26 +51,49 @@ export function checkMaxPrice(value: unknown, config: AgentConfig): asserts valu
  * 草稿金额以元计。读取系统原价上限时将分换算成元。
  */
 export function makeDraft(input: JsonObject, config: AgentConfig, now: number): BookingDraft {
-  const { action, date, window, courts, courtsNeeded, maxPrice } = input;
-  const keys = ['action', 'date', 'window', 'courts', 'courtsNeeded', 'maxPrice'];
+  const { action, date, window, windows, courts, courtsNeeded, maxPrice } = input;
+  const keys = ['action', 'date', 'window', 'windows', 'courts', 'courtsNeeded', 'maxPrice'];
   if (action === 'watch') keys.push('until', 'intervalSeconds');
   if (action === 'release') keys.push('daysBefore', 'at');
   if ((action !== 'book' && action !== 'preview' && action !== 'release' && action !== 'watch') ||
       Object.keys(input).some(k => !keys.includes(k))) throw new Error(badReply);
   if (!validDate(date)) throw new Error(questions.date);
-  if (!validWindow(window)) throw new Error(questions.window);
+  const multi = windows !== undefined ? (validWindows(windows) ? windows : undefined) : undefined;
+  if (windows !== undefined && !multi) throw new Error(questions.window);
+  const primaryWindow = multi ? multi[0] : window;
+  if (!validWindow(primaryWindow)) throw new Error(questions.window);
   if (!validCourts(courts)) throw new Error(questions.courts);
   if (typeof courtsNeeded !== 'number' || !Number.isInteger(courtsNeeded) ||
       courtsNeeded < 1 || courtsNeeded > Math.min(4, courts.length)) throw new Error(questions.courtsNeeded);
   if (maxPrice !== undefined) checkMaxPrice(maxPrice, config);
 
   const tz = config.release.tzOffset;
-  const start = epochOf(date, window[0], tz);
-  if (start <= now) throw new Error(startedWindow);
-  const params: BookingParams = { date, window, courts, courtsNeeded };
+  const allWindows = multi ?? [primaryWindow];
+  const starts = allWindows.map(w => epochOf(date, w[0], tz));
+  if (starts.some(s => s <= now)) throw new Error(startedWindow);
+  const start = Math.min(...starts);
+  let orderedWindows = multi;
+  let orderedCourts = courts;
+  let zoneFirst: boolean | undefined;
+  if (multi && action === 'release') {
+    if (!isDaytimeMultiPlan(multi, courts, courtsNeeded)) {
+      throw new Error('定时抢场多时段仅支持白天 10:00–18:00 的两小时时段和 A2–A7、B2–B7 场地；其他多时段请改用捡漏或单时段。');
+    }
+    orderedWindows = [...multi].sort((a, b) => daytimeOrder.indexOf(a.join('-')) - daytimeOrder.indexOf(b.join('-')));
+    orderedCourts = [...courts].sort((a, b) => b.localeCompare(a));
+    zoneFirst = true;
+  }
+  const params: BookingParams = {
+    date,
+    window: orderedWindows ? orderedWindows[0] : primaryWindow,
+    ...(orderedWindows ? { windows: orderedWindows } : {}),
+    ...(zoneFirst ? { zoneFirst: true } : {}),
+    courts: orderedCourts,
+    courtsNeeded,
+  };
   if (maxPrice !== undefined) params.maxPrice = maxPrice;
   let timing = '';
-  let expiresAt = start;
+  let expiresAt = Math.max(...starts);
   if (action === 'release') {
     const { daysBefore = config.release.daysBefore, at = config.release.time } = input;
     if (typeof daysBefore !== 'number' || !Number.isInteger(daysBefore) || daysBefore < 0 || daysBefore > 14 ||
@@ -73,14 +109,20 @@ export function makeDraft(input: JsonObject, config: AgentConfig, now: number): 
     if (typeof intervalSeconds !== 'number' || !Number.isInteger(intervalSeconds) || intervalSeconds < 3 || intervalSeconds > 60)
       throw new Error('捡漏间隔请填 3 到 60 的整数秒。');
     if (until === undefined) {
-      const anchor = watchAnchorMs(start, epochOf(date, window[1], tz), isWeekend(date));
-      expiresAt = defaultWatchUntil(anchor, watchCutoffBeforeStartMs(date), start, now);
+      const weekend = isWeekend(date);
+      const cutoff = watchCutoffBeforeStartMs(date);
+      const lines = (orderedWindows ?? [primaryWindow]).map(w => {
+        const s = epochOf(date, w[0], tz);
+        const anchor = watchAnchorMs(s, epochOf(date, w[1], tz), weekend);
+        return defaultWatchUntil(anchor, cutoff, s, now);
+      });
+      expiresAt = Math.max(...lines);
     } else {
       if (typeof until !== 'string' || !validDate(until.slice(0, 10)) ||
           !/^T([01]\d|2[0-3]):[0-5]\d$/.test(until.slice(10))) throw new Error(questions.watch);
       expiresAt = epochOf(until.slice(0, 10), until.slice(11), tz);
     }
-    if (expiresAt <= now || expiresAt > start) throw new Error('捡漏截止时间须晚于现在，且不晚于开场。');
+    if (expiresAt <= now || expiresAt > Math.max(...starts)) throw new Error('捡漏截止时间须晚于现在，且不晚于开场。');
     const stop = formatMs(expiresAt, tz).slice(0, 16);
     Object.assign(params, { mode: 'watch', until: stop.replace(' ', 'T'), intervalMs: intervalSeconds * 1000 });
     timing = `立即开始 · ${stop} 截止 · 间隔 ${intervalSeconds} 秒`;

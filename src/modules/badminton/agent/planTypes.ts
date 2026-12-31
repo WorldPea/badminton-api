@@ -9,6 +9,7 @@ export type BookingPlan = {
   mode?: 'preview' | 'book' | 'release' | 'watch' | 'conditional';
   date?: string;
   window?: [string, string];
+  windows?: [string, string][];
   courts?: string[];
   courtsNeeded?: number;
   ifAvailable?: 'book' | 'preview';

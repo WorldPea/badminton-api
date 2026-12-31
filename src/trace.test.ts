@@ -75,16 +75,16 @@ test('各类失败分别归类，原错误照常抛出，事件不含任何内�
   const cases: [unknown, AgentSession<string>, (Response | Error)[], object, object[]][] = [
     [ask(secret), echo(), [], { code: 'sensitive' }, [request('invalid_input', 0)]],
     [ask(), { ...echo(), tools: () => { throw boom; } }, [], boom, [request('error', 0)]],
-    [ask(), echo(), [boom], { message: '不可用' }, [model('unavailable'), request('unavailable')]],
+    [ask(), echo(), [boom], { message: '不可用' }, [model('unavailable', { reason: 'network' }), request('unavailable')]],
     [ask(), echo(), [new Response('私密响应', { status: 429 })], { message: '不可用' },
-      [model('unavailable'), request('unavailable')]],
-    [ask(), echo(), [new Response('私密响应')], { message: '不可用' }, [model('unavailable'), request('unavailable')]],
+      [model('unavailable', { status: 429, reason: 'http_status' }), request('unavailable')]],
+    [ask(), echo(), [new Response('私密响应')], { message: '不可用' }, [model('unavailable', { reason: 'invalid_body' }), request('unavailable')]],
     [ask(), echo(), [answer([call('private_tool')], { prompt_tokens: 5 })], { message: '无效调用' },
-      [model('bad_reply', { usage }), request('bad_reply')]],
+      [model('bad_reply', { usage, reason: 'unlisted_tool' }), request('bad_reply')]],
     [ask(), echo(), [answer([call('echo'), call('echo')])], { message: '无效调用' },
-      [model('bad_reply'), request('bad_reply')]],
+      [model('bad_reply', { reason: 'multi_tool' }), request('bad_reply')]],
     [ask(), echo(), [answer([call('echo', 'a', '{"private_field":1}')])], { message: '无效调用' },
-      [model('bad_reply'), request('bad_reply')]],
+      [model('bad_reply', { reason: 'extra_arg' }), request('bad_reply')]],
     [ask(), echo(fail), [answer([call('echo', 'private-call-id', '{"text":"私密参数"}')])], boom,
       [model('ok', { tool: 'echo' }), { type: 'tool', round: 1, outcome: 'tool_error', tool: 'echo' }, request('tool_error')]],
   ];
@@ -95,7 +95,7 @@ test('各类失败分别归类，原错误照常抛出，事件不含任何内�
     if (error === boom) await run.catch(e => assert.equal(e, boom));
     assert.deepEqual(steps(events), expected);
     assert.doesNotMatch(JSON.stringify(events), /私密|private|EPRIVATE|13800138000|example\.test/i);
-    const allowed = ['type', 'requestId', 'at', 'ms', 'round', 'rounds', 'outcome', 'tool', 'usage'];
+    const allowed = ['type', 'requestId', 'at', 'ms', 'round', 'rounds', 'outcome', 'tool', 'usage', 'status', 'reason'];
     for (const event of events) assert.deepEqual(Object.keys(event).filter(k => !allowed.includes(k)), []);
   }
 });
@@ -108,7 +108,7 @@ test('重复调用 ID 记为回复不合格，三轮用尽记为 limit，成功�
     send: replies(answer([call('echo', 'a')]), answer([call('echo', 'a')])), trace,
   }), { message: '无效调用' });
   assert.deepEqual(steps(events.splice(0)).slice(2), [
-    { type: 'model', round: 2, outcome: 'bad_reply' }, { type: 'request', rounds: 2, outcome: 'bad_reply' },
+    { type: 'model', round: 2, outcome: 'bad_reply', reason: 'duplicate_id' }, { type: 'request', rounds: 2, outcome: 'bad_reply' },
   ]);
   await assert.rejects(runAgent(settings, ask(), more, {
     send: replies(...['a', 'b', 'c'].map(id => answer([call('echo', id)]))), trace,
@@ -323,4 +323,15 @@ test('笔记和订场助手无需改动即可记录，文件中没有关键词�
     ['model', 'listTasks', 'ok'], ['tool', 'listTasks', 'ok'], ['request', undefined, 'ok'],
   ]);
   assert.doesNotMatch(text, /私密|private|B7|2026-12-26|localhost|example\.test|agent-trace-/);
+});
+
+test('跨日自动清理超过 30 天的旧追踪文件，保留近期追踪文件与无关文件', async t => {
+  const { dir, load } = project(t, '1');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '2020-01-01.jsonl'), '{"old":true}\n');
+  fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep');
+  const { pruneExpiredTraces } = await load('core/trace.ts');
+  await pruneExpiredTraces(dir, '2026-12-31', 30);
+  assert.equal(fs.existsSync(path.join(dir, '2020-01-01.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'keep.txt')), true);
 });

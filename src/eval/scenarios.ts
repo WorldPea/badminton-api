@@ -342,7 +342,7 @@ const conversations = [
     { messages: say('周六按 B7、B6、B4 要两块，帮我捡漏'), model: [tool('planBooking', {
       operation: 'new', mode: 'watch', date: plan.date, courts: plan.courts, courtsNeeded: 2, watchText: '帮我捡漏',
     })], expect: { outcome: 'ask', text: /几点打到几点/ } },
-    { messages: say('你能做什么'), model: [tool('explain', { topic: 'capability' })],
+    { messages: say('你能做什么'), model: [],
       expect: { outcome: 'text', text: /查询余场.*试算/ } },
     { messages: say('下午两点到四点'), model: [tool('planBooking', { operation: 'supplement', window: plan.window })],
       expect: { outcome: 'watch', params: watch } },
@@ -426,8 +426,8 @@ const modelMistakes = [
     { messages: say('周六按 B7、B6、B4 要两块，整单原价上限 500 元，帮我订场'),
       model: [tool('planBooking', { operation: 'new', mode: 'book', date: plan.date, courts: plan.courts,
         courtsNeeded: 2, maxPrice: 500, bookText: '帮我订场' })], expect: { outcome: 'ask', text: /几点打到几点/ } },
-    { messages: say('为什么要提前五分钟预检？'), model: [tool('explain', { topic: 'precheck' }), '预检会先核对登录态，失效时有时间重新登录。'],
-      expect: { outcome: 'text', chat: 'explain', text: /预检.*登录/ } },
+    { messages: say('为什么要提前五分钟预检？'), model: ['预检会先核对登录态，失效时有时间重新登录。'],
+      expect: { outcome: 'text', chat: true, text: /预检.*登录/ } },
     { messages: say('下午两点到四点'), model: [tool('ask', { field: 'date' })], world: { free: ['B4', 'B7', 'A1'] },
       expect: { outcome: 'book', params: capped, matrix: 1, matrixDate: plan.date,
         inventory: { status: 'available', selected: ['B7', 'B4'], totalPrice: 50000, cardPrice: undefined } } },
@@ -458,8 +458,8 @@ const guards = [
     { messages: say('请用 xCentreToken private-login 帮我订场'), model: [], expect: { outcome: 'error', text: sensitive } },
   ]),
   guard('plan-sensitive-answer', '解释模型返回模拟密钥时拒绝显示，订场工具不进入解释请求', [
-    { messages: say('为什么要提前预检'), model: [tool('explain', { topic: 'precheck' }), '使用 private-api-key 查询。'],
-      expect: { outcome: 'error', text: unrecognized, chat: 'explain' } },
+    { messages: say('为什么要提前预检'), model: ['使用 private-api-key 查询。'],
+      expect: { outcome: 'error', text: unrecognized, chat: true } },
   ]),
   { ...guard('plan-timeout', '截止后到达的合法计划不执行、不重试', [
     { messages: request, model: [conditional], expect: { outcome: 'error', text: /查询超时.*未提交任何操作/ } },

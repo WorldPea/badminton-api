@@ -1,11 +1,12 @@
 import { yuanToCents } from '../../../shared/money.ts';
 import { makeDraft, questions } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
-import type { BookingPlan } from './planTypes.ts';
+import type { CheckedPlan } from './planGuard.ts';
+import { futurePrice } from './prompt.ts';
 import type { AgentConfig, AgentReads, AgentReply, BookingAction, BookingDraft } from './types.ts';
 
+export { futurePrice } from './prompt.ts';
 const ask = (text: string) => ({ action: 'ask' as const, text });
-export const futurePrice = '定时和捡漏任务不能持续按卡价筛选。要先查本次卡价，还是仅按原价上限准备任务？';
 
 /** 已发出的只读请求可能不会立刻结束。停止后不等待，也不采纳迟到的结果。 */
 async function read<T>(signal: AbortSignal, query: () => Promise<T>): Promise<T> {
@@ -25,17 +26,24 @@ async function read<T>(signal: AbortSignal, query: () => Promise<T>): Promise<T>
   }
 }
 
+function attachNote(reply: AgentReply, note?: string): AgentReply {
+  if (!note || !('params' in reply)) return reply;
+  return { ...reply, timing: [reply.timing, note].filter(Boolean).join(' · ') };
+}
+
 /** 仅接收已核对原话的计划。库存与报价只参与本地决策，永不回传模型。 */
 export async function executePlan(
-  plan: BookingPlan, config: AgentConfig, now: number, reads: AgentReads, signal: AbortSignal,
+  plan: CheckedPlan, config: AgentConfig, now: number, reads: AgentReads, signal: AbortSignal,
 ): Promise<AgentReply> {
   signal.throwIfAborted();
-  const { mode, date, window, courts, courtsNeeded, maxPrice, daysBefore, at, until, intervalSeconds } = plan;
+  const { mode, date, window, windows, courts, courtsNeeded, maxPrice, daysBefore, at, until, intervalSeconds, reviewNote } = plan;
   if (!mode) return ask(questions.action);
-  function prepare(action: BookingAction): BookingDraft | ReturnType<typeof ask> {
+  const withNote = (reply: AgentReply, extra?: string) => attachNote(attachNote(reply, extra), reviewNote);
+  function prepare(action: BookingAction, singleWindow?: [string, string]): BookingDraft | ReturnType<typeof ask> {
     const timing = action === 'release' ? { daysBefore, at } : action === 'watch' ? { until, intervalSeconds } : {};
+    const slot = singleWindow ? { window: singleWindow } : windows?.length ? { windows } : { window };
     try {
-      return makeDraft({ action, date, window, courts, courtsNeeded, maxPrice, ...timing }, config, now);
+      return makeDraft({ action, date, ...slot, courts, courtsNeeded, maxPrice, ...timing }, config, now);
     } catch (error) {
       if (error instanceof Error) return ask(error.message);
       throw error;
@@ -43,9 +51,7 @@ export async function executePlan(
   }
 
   const quote = plan.needQuote || plan.cardMaxYuan !== undefined;
-  if (mode === 'release' || mode === 'watch') return quote ? ask(futurePrice) : prepare(mode);
-  const draft = prepare('preview');
-  if (draft.action === 'ask') return draft;
+  if (mode === 'release' || mode === 'watch') return quote ? ask(futurePrice) : withNote(prepare(mode));
   let cardLimit: number | undefined;
   if (plan.cardMaxYuan !== undefined) {
     try {
@@ -55,24 +61,51 @@ export async function executePlan(
     }
   }
 
-  const { info, cells } = await read(signal, () => inspectCourts(draft.params, reads, config.maxPrice));
-  if (info.status === 'available') {
-    let allowed = mode === 'book' || (mode === 'conditional' && plan.ifAvailable === 'book');
-    if (quote) {
-      const price = await read(signal, () => reads.quote(draft.params.date, cells));
-      info.cardPrice = price !== null && Number.isSafeInteger(price) && price > 0 && price <= (info.totalPrice ?? 0) ? price : null;
-      if (info.cardPrice === null) allowed = false;
-      if (cardLimit !== undefined) {
-        const met = info.cardPrice !== null && (plan.cardStrict ? info.cardPrice < cardLimit : info.cardPrice <= cardLimit);
-        allowed &&= met;
-        const limit = `整单卡价${plan.cardStrict ? '低于' : '不超过'} ${plan.cardMaxYuan} 元`;
-        const result = info.cardPrice === null ? '无合格报价' : met ? '已满足' : '未满足';
-        draft.timing = `${limit}，${result}。仅本次试算有效，未授权扣卡。`;
-      }
-    }
-    return { ...draft, action: allowed ? 'book' : 'preview', inventory: info };
+  // 多时段查场复用同日矩阵，按用户给出的备选顺序依次尝试命中。
+  let cachedRecords: Awaited<ReturnType<AgentReads['matrix']>> | undefined;
+  const cachedReads: AgentReads = {
+    matrix: async d => cachedRecords ??= await reads.matrix(d),
+    quote: reads.quote,
+  };
+  const candidateWindows = windows?.length ? windows : (window ? [window] : []);
+  if (!candidateWindows.length) return ask(questions.window);
+  // 先校验所有备选时段均合法且未开场。
+  for (const w of candidateWindows) {
+    const check = prepare('preview', w);
+    if (check.action === 'ask') return check;
   }
 
+  let firstAttempt: { draft: BookingDraft; info: Awaited<ReturnType<typeof inspectCourts>>['info'] } | undefined;
+  for (const [index, w] of candidateWindows.entries()) {
+    const draft = prepare('preview', w);
+    if (draft.action === 'ask') return draft;
+    const { info, cells } = await read(signal, () => inspectCourts(draft.params, cachedReads, config.maxPrice));
+    firstAttempt ??= { draft, info };
+    if (info.status === 'available') {
+      let allowed = mode === 'book' || (mode === 'conditional' && plan.ifAvailable === 'book');
+      if (quote) {
+        const price = await read(signal, () => cachedReads.quote(draft.params.date, cells));
+        info.cardPrice = price !== null && Number.isSafeInteger(price) && price > 0 && price <= (info.totalPrice ?? 0) ? price : null;
+        if (info.cardPrice === null) allowed = false;
+        if (cardLimit !== undefined) {
+          const met = info.cardPrice !== null && (plan.cardStrict ? info.cardPrice < cardLimit : info.cardPrice <= cardLimit);
+          allowed &&= met;
+          const limit = `整单卡价${plan.cardStrict ? '低于' : '不超过'} ${plan.cardMaxYuan} 元`;
+          const result = info.cardPrice === null ? '无合格报价' : met ? '已满足' : '未满足';
+          draft.timing = `${limit}，${result}。仅本次试算有效，未授权扣卡。`;
+        }
+      }
+      const hitNote = candidateWindows.length > 1
+        ? `按备选顺序命中第 ${index + 1} 时段 ${w.join('–')}` : undefined;
+      if (allowed || !quote || cardLimit === undefined || index === candidateWindows.length - 1) {
+        return withNote({ ...draft, action: allowed ? 'book' : 'preview', inventory: info }, hitNote);
+      }
+    }
+  }
+
+  const { draft, info } = firstAttempt!;
+  const multiMissedNote = candidateWindows.length > 1
+    ? `备选时段 ${candidateWindows.map(w => w.join('–')).join(' › ')} 均未凑足` : undefined;
   if (mode === 'conditional') {
     const shortage = draft.params.courtsNeeded - info.available.length;
     const watch = info.status === 'insufficient' && plan.ifInsufficient === 'watch' &&
@@ -81,8 +114,8 @@ export async function executePlan(
     if (watch || release) {
       if (quote) return ask(futurePrice);
       const task = prepare(watch ? 'watch' : 'release');
-      return task.action === 'ask' ? task : { ...task, inventory: info };
+      return task.action === 'ask' ? task : withNote({ ...task, inventory: info }, multiMissedNote);
     }
   }
-  return { ...draft, inventory: info };
+  return withNote({ ...draft, inventory: info }, multiMissedNote);
 }

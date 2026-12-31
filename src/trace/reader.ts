@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import type { TraceEvent, TraceOutcome, TraceUsage } from '../core/types.ts';
+import { TRACE_REASONS } from '../core/trace.ts';
+import type { TraceEvent, TraceOutcome, TraceReason, TraceUsage } from '../core/types.ts';
 
 export const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_LINE_BYTES = 16 * 1024;
@@ -19,6 +20,7 @@ export const TRACE_OUTCOMES: readonly TraceOutcome[] = [
 ];
 
 const OUTCOME_SET = new Set<string>(TRACE_OUTCOMES);
+const REASON_SET = new Set<string>(TRACE_REASONS);
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const FILE_RE = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -58,7 +60,7 @@ export type TraceToolStat = {
 };
 
 export type TraceRequestStep =
-  | { type: 'model'; round: number; at: string; ms: number; outcome: TraceOutcome; tool?: string; usage?: TraceUsage }
+  | { type: 'model'; round: number; at: string; ms: number; outcome: TraceOutcome; tool?: string; usage?: TraceUsage; status?: number; reason?: TraceReason }
   | { type: 'tool'; round: number; at: string; ms: number; outcome: TraceOutcome; tool: string };
 
 export type TraceRequestSummary = {
@@ -179,9 +181,25 @@ export function parseTraceLine(line: string): TraceEvent | null {
     const usage = parseUsage(rawUsage);
     if (usage === null) return null;
 
+    const rawStatus = Object.hasOwn(parsed, 'status') ? parsed.status : undefined;
+    let status: number | undefined;
+    if (rawStatus !== undefined) {
+      if (!isNonNegativeInt(rawStatus) || rawStatus < 100 || rawStatus > 599) return null;
+      status = rawStatus;
+    }
+
+    const rawReason = Object.hasOwn(parsed, 'reason') ? parsed.reason : undefined;
+    let reason: TraceReason | undefined;
+    if (rawReason !== undefined) {
+      if (typeof rawReason !== 'string' || !REASON_SET.has(rawReason)) return null;
+      reason = rawReason as TraceReason;
+    }
+
     const event: TraceEvent = { requestId, at, ms, type: 'model', round, outcome: validOutcome };
     if (tool !== undefined) event.tool = tool;
     if (usage !== undefined) event.usage = usage;
+    if (status !== undefined) event.status = status;
+    if (reason !== undefined) event.reason = reason;
     return event;
   }
 
@@ -453,6 +471,8 @@ export function summarizeTraceDay(
       };
       if (event.tool !== undefined) step.tool = event.tool;
       if (event.usage !== undefined) step.usage = event.usage;
+      if (event.status !== undefined) step.status = event.status;
+      if (event.reason !== undefined) step.reason = event.reason;
       group.steps.push(step);
     } else if (event.type === 'tool') {
       toolCalls++;

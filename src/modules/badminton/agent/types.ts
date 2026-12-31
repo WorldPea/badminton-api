@@ -46,6 +46,9 @@ export type ViewAction = 'tasks' | 'orders' | 'stadium' | 'login' | 'rules' | 'c
 export type BookingParams = {
   date: string;
   window: [string, string];
+  /** 多时段备选任务（捡漏或白天分区分窗定时）。单时段时省略以保持原契约。 */
+  windows?: [string, string][];
+  zoneFirst?: boolean;
   courts: string[];
   courtsNeeded: number;
   /** 整单原价上限（元）。 */

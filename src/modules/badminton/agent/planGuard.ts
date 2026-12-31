@@ -1,11 +1,11 @@
 import { yuanToCents } from '../../../shared/money.ts';
 import { dateFromMs, epochOf, isWeekend } from '../../../shared/time.ts';
-import { validCourts, validDate, validWindow } from './draft.ts';
+import { validCourts, validDate, validWindow, validWindows } from './draft.ts';
 import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
 import { plain, preferencePlan, readCourts, separateCourtExclusions, startsOver, takeExclusions, usesPreferences, type Preferences } from './preferences.ts';
 import { questions } from './prompt.ts';
-import { checkFirst, numberOf, priceQuestion, readRequest, type Request } from './semantics.ts';
+import { checkFirst, numberOf, priceQuestion, readRequest, unsureNote, type Request } from './semantics.ts';
 import type { AgentConfig, AgentOptions, AgentReply, BookingDraft, Inventory, ViewAction, Workflow } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
@@ -443,12 +443,23 @@ export function conditionalWatch(plan: BookingPlan, original: string): BookingPl
   return { ...plan, mode: 'conditional', ifInsufficient: 'watch', watchText: matches[0] };
 }
 
+export type CheckedPlan = BookingPlan & { reviewNote?: string };
+
+export function checkMultiWindows(windows: [string, string][], request: Request): boolean {
+  if (!validWindows(windows)) return false;
+  const spoken = request.said.window?.options;
+  if (!spoken || request.said.window?.pick || spoken.length !== windows.length) return false;
+  const keys = new Set(spoken.map(w => w.join('-')));
+  return windows.every(w => keys.has(w.join('-')));
+}
+
 /** 初次计划不从客户端恢复条件。核对后的参数才有资格读取库存。 */
 export function checkPlan(
   input: BookingPlan, original: string, config: AgentConfig, now: number, readPreferences?: AgentOptions['readPreferences'],
-): BookingPlan | string {
+): CheckedPlan | string {
   const plan = { ...input };
   if (plan.operation !== 'new' || plan.useSelected || plan.clearFields) return '当前没有可修改的草稿，请重新说明订场条件。';
+  if (plan.window !== undefined && plan.windows !== undefined) return questions.window;
   const raw = plain(original);
   const text = plan.mode === 'book' ? bookingConditions(raw) : raw;
   const gaps = [...text.matchAll(gap)].map(match => numberOf(match[1]));
@@ -495,7 +506,9 @@ export function checkPlan(
     }
   }
   const date = plan.date;
-  const window = plan.window ?? (isWeekend(date) ? defaults?.weekendWindow : defaults?.weekdayWindow);
+  const multi = plan.windows;
+  if (multi !== undefined && !checkMultiWindows(multi, request)) return questions.window;
+  const window = multi ? multi[0] : (plan.window ?? (isWeekend(date) ? defaults?.weekendWindow : defaults?.weekdayWindow));
   const courts = plan.courts ?? defaults?.courts;
   const courtsNeeded = plan.courtsNeeded ?? defaults?.courtsNeeded;
   // checkFirst 的追问可能引用模型填的值，先保证其中只有合法时段和场号。
@@ -506,10 +519,23 @@ export function checkPlan(
   if (checked.ask) return checked.ask;
   // “有卡价才订”提到了价格，但没有指定原价限额。明确说过的金额不能按无上限处理。
   const quoteOnly = plan.needQuote && !/原价|价格|上限|限价|预算|元(?!旦)|[百千]|一半|便宜|[一二三四五六七八九\d]折/.test(text);
-  const unresolved = [...checked.assumed, ...checked.unsure].find(field =>
+  // 日期和时段仅在本地未解析出具体候选（如传统农历节日）且无冲突、无歧义时放行并高亮提醒；用户给了多个选项时不得代选。
+  const canSoftPass = (field: string) =>
+    (field === 'window' && multi !== undefined) ||
+    ((field === 'date' || field === 'window') && !request.said[field]?.options?.length);
+  const strictUnsure = checked.unsure.filter(field => !canSoftPass(field));
+  const unresolved = [...checked.assumed, ...strictUnsure].find(field =>
     field !== 'maxPrice' || plan.maxPrice !== undefined || (plan.mode !== 'preview' && !quoteOnly));
   if (unresolved) return unresolved === 'maxPrice' ? priceQuestion : questions[unresolved];
   if (checked.next.maxPrice !== plan.maxPrice) return priceQuestion;
   if (checked.next.courts.length < courtsNeeded) return questions.courtsNeeded;
-  return { ...plan, window, courts: checked.next.courts, courtsNeeded };
+  const softUnsure = checked.unsure.filter(field => canSoftPass(field) && !(field === 'window' && multi !== undefined));
+  const reviewNote = softUnsure.length ? unsureNote(softUnsure) : undefined;
+  return {
+    ...plan,
+    ...(multi ? { windows: multi, window: undefined } : { window }),
+    courts: checked.next.courts,
+    courtsNeeded,
+    ...(reviewNote ? { reviewNote } : {}),
+  };
 }

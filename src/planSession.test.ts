@@ -68,15 +68,14 @@ test('补条件时允许插问和查看视图，服务器记住需求，模型�
   const { window, ...partial } = plan;
   const first = await say('后天按 B7、B6 要两块，原价上限 460 元，帮我订场', partial);
   assert.deepEqual(first, { action: 'ask', text: questions.window });
-  const chat = await say('为什么提前五分钟预检？', async (_, init) =>
-    JSON.parse(String(init?.body)).tool_choice === 'required' ? explain() : reply());
+  const chat = await say('为什么提前五分钟预检？', async () => reply());
   assert.deepEqual(chat, { action: 'text', text: answer });
   assert.deepEqual(await say('查看任务', async () => tool({}, 'listTasks')), { action: 'tasks' });
   assert.deepEqual(calls, { preferences: 0, matrix: 0, quote: 0 });
   const booked = params(await say('下午两点到四点', { ...supplement, window }), 'book');
   assert.equal(booked.maxPrice, 460);
   assert.deepEqual(booked.courts, plan.courts);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 4);
   assert.match(requests.at(-1).messages[0].content, /window|时段/);
   for (const body of requests.slice(1)) assert.doesNotMatch(JSON.stringify(body.messages), /460|B7|帮我订场/);
   assert.deepEqual(requests.at(-1).messages.slice(1), [{ role: 'user', content: '下午两点到四点' }]);
@@ -98,12 +97,11 @@ async function awaitingWindow() {
 
 test('待补时段时插问预检，回答明确时段后模型误问日期，按原始周六条件查场一次', async () => {
   const { say, requests, calls, dates } = await awaitingWindow();
-  const chat = await say('为什么要提前五分钟预检？', async (_, init) =>
-    JSON.parse(String(init?.body)).tool_choice === 'required' ? explain() : reply());
+  const chat = await say('为什么要提前五分钟预检？', async () => reply());
   assert.deepEqual(chat, { action: 'text', text: answer });
   assert.equal(calls.matrix, 0);
   const result = await say(afternoon, askDate);
-  assert.deepEqual(requests.map(body => body.tool_choice), ['required', 'required', 'auto', 'required']);
+  assert.deepEqual(requests.map(body => body.tool_choice), ['required', 'auto', 'required']);
   assert.deepEqual(requests.at(-1).messages.slice(1), [{ role: 'user', content: afternoon }]);
   assert.deepEqual(params(result, 'book'), { ...saturday, window: ['14:00', '16:00'] });
   assert.ok('inventory' in result);
@@ -205,7 +203,7 @@ test('同会话排队、不同会话独立，停止后即使模型悬挂也能�
   assert.equal(calls.matrix, 4);
 });
 
-test('两次模型请求共享 30 秒，解释超时不写会话和部分回答，最后一次有效草稿仍能继续', async t => {
+test('解释请求使用 30 秒截止时间，解释超时不写会话和部分回答，最后一次有效草稿仍能继续', async t => {
   const { say, requests } = fixture();
   params(await say(start, plan), 'book');
   const deadline = new AbortController();
@@ -217,7 +215,6 @@ test('两次模型请求共享 30 秒，解释超时不写会话和部分回答�
   const entered = Promise.withResolvers<void>();
   const chat = say('为什么要预检', async (_, init) => {
     assert.equal(init?.signal, deadline.signal);
-    if (requests.length === 2) return explain();
     entered.resolve();
     return finish.promise;
   });
@@ -311,6 +308,8 @@ test('讨论、否定修改和已挂任务不能触发新卡片，改到周日�
     ['帮我修改已挂任务的间隔到 15 秒', { intervalSeconds: 15 }],
     ['取消预约', {}], ['换成别的馆，其他不变', {}], ['帮我解释捡漏', {}],
   ] as const) assert.equal((await say(text, { ...modify, ...patch })).action, 'ask', text);
+  assert.equal((await say('为什么要预检', async () => reply())).action, 'text');
+  assert.deepEqual(await say('你好', () => assert.fail('问候不应请求模型')), { action: 'text', text: (await import('./modules/badminton/agent/conversation.ts')).localAnswer('greeting') });
   assert.equal(calls.matrix, 1);
   const next = params(await say('改到周日', { ...modify, date: '2027-01-03' }), 'book');
   assert.deepEqual(next, { date: '2027-01-03', window: plan.window, courts: plan.courts, courtsNeeded: 2, maxPrice: 460 });
@@ -508,4 +507,66 @@ test('多轮追问兜底不放过带否定、疑问、多余条件或越权字�
   }
   await assert.rejects(f.say('B7', async () => tool({ field: 'date', cardPay: true }, 'ask')), /未能识别/);
   assert.equal(f.calls.matrix, 0);
+});
+
+test('公历节日、传统节日与相对时段平移在薄守卫下正常出卡，传统节日附核对提示且仍拦截无依据偷改', async () => {
+  const f = fixture();
+  const mayDay = await f.say('五一 14 到 16 点，按 B7、B6 要两块，帮我订场', {
+    ...plan, date: '2027-05-01', maxPrice: undefined,
+  });
+  assert.equal(params(mayDay, 'book').date, '2027-05-01');
+  assert.ok('timing' in mayDay && !mayDay.timing.includes('日期没能自动核对'));
+
+  const shifted = await f.say('推迟一小时', { ...modify, window: ['15:00', '17:00'] });
+  assert.deepEqual(params(shifted, 'book').window, ['15:00', '17:00']);
+
+  const lunar = await f.say('改到除夕', { ...modify, date: '2027-02-05' });
+  assert.equal(params(lunar, 'book').date, '2027-02-05');
+  assert.ok('timing' in lunar && lunar.timing.includes('日期没能自动核对'));
+
+  // 本轮未提时段却由模型偷改时段，仍被拦截追问。
+  assert.equal((await f.say('改到 2026-12-30', { ...modify, date: '2026-12-30', window: ['16:00', '18:00'] })).action, 'ask');
+});
+
+test('多时段备选支持捡漏、白天分区分窗定时与按顺序查场命中，单次只读一次同日矩阵', async () => {
+  const f = fixture();
+  const windows: [string, string][] = [['14:00', '16:00'], ['16:00', '18:00']];
+  // 多时段捡漏草稿
+  const watchMulti = await f.say('后天 14 到 16 点或 16 到 18 点，按 B7、B6 要两块，帮我挂捡漏', {
+    operation: 'new', mode: 'watch', date: '2026-12-29', windows, courts: ['B7', 'B6'], courtsNeeded: 2, watchText: '帮我挂捡漏',
+  });
+  assert.deepEqual(params(watchMulti, 'watch').windows, windows);
+  assert.equal(f.calls.matrix, 0);
+
+  // 白天分区分窗多时段定时抢场草稿
+  const releaseMulti = await f.say('重新开始，下周六 14 到 16 点或 16 到 18 点，按 B7、B6 要两块，帮我定时抢', {
+    operation: 'new', mode: 'release', date: '2027-01-02', windows, courts: ['B7', 'B6'], courtsNeeded: 2, releaseText: '帮我定时抢',
+  });
+  const relParams = params(releaseMulti, 'release');
+  assert.deepEqual(relParams.windows, windows);
+  assert.equal(relParams.zoneFirst, true);
+
+  // 多时段立即订场：首时段满场、第二时段可订时，只拉一次矩阵并命中第二时段
+  let matrixReads = 0;
+  const hitSecond = await f.assistant.reply('multi_book_session_01', settings, DEFAULT_CONFIG, [{
+    role: 'user', content: '后天 14 到 16 点或 16 到 18 点，按 B7、B6 要两块，帮我订场',
+  }], {
+    send: async () => tool({
+      operation: 'new', mode: 'book', date: '2026-12-29', windows, courts: ['B7', 'B6'], courtsNeeded: 2, bookText: '帮我订场',
+    }),
+    reads: {
+      matrix: async () => {
+        matrixReads++;
+        return ['B7', 'B6'].map(name => ({ name, capacity: 1, rowList: [14, 15, 16, 17].map(h => ({
+          startTime: h + ':00', endTime: h + 1 + ':00', inventory: h >= 16 ? 1 : 0,
+          inSell: 'AVALIABLE_FOR_SALE', price: 10000, originPrice: 10000, mergedCells: 1,
+          commodityId: 'sku', reserveId: name + h, pieceId: h, lock: false, overdue: false, curUserOrder: null,
+        })) }));
+      },
+      quote: async () => null,
+    },
+  });
+  assert.equal(matrixReads, 1, '同日多时段共用一次矩阵请求');
+  assert.deepEqual(params(hitSecond, 'book').window, ['16:00', '18:00']);
+  assert.ok('timing' in hitSecond && hitSecond.timing.includes('16:00–18:00'));
 });

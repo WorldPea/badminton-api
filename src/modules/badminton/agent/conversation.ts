@@ -1,4 +1,10 @@
+import { runAgent, ToolRegistry } from '../../../core/index.ts';
+import { UnlistedToolError } from '../../../core/client.ts';
 import type { FunctionTool } from '../../../core/types.ts';
+import { unavailable } from './client.ts';
+import { badReply, bookingError, history } from './prompt.ts';
+import { releaseSentences, safeAnswer } from './textGuard.ts';
+import type { AgentOptions, AgentReply, AgentSettings, ToolName } from './types.ts';
 
 /**
  * 普通对话的本地策略：哪些消息可以用自然语言回答，以及模型的文字不能展示时改用的本地说明。
@@ -202,4 +208,55 @@ const answers: Record<Topic, string> = {
 
 export function localAnswer(topic: Topic): string {
   return answers[topic];
+}
+
+export type ChatMessage = { role: 'user' | 'assistant'; content: string };
+export type ChatHistory = { topic: Topic; messages: ChatMessage[] };
+
+const maxChatTurns = 5;
+const maxChatLength = 3000;
+
+export function rememberChat(messages: ChatMessage[], topic: Topic): ChatHistory {
+  const kept = messages.slice(-2 * maxChatTurns);
+  while (kept.length > 2 && kept.reduce((sum, m) => sum + m.content.length, 0) > maxChatLength) kept.splice(0, 2);
+  return { topic, messages: kept };
+}
+
+/** 固定问候、致谢与完整功能清单可直接用本地说明秒回，无需额外请求模型。 */
+export function isDirectLocalTopic(topic: Topic): boolean {
+  return topic === 'greeting' || topic === 'thanks' || topic === 'capability';
+}
+
+const knownBusinessTools: Record<ToolName, true> = {
+  ask: true, previewBooking: true, prepareBooking: true, queryCardPrice: true,
+  prepareWatchTask: true, prepareReleaseTask: true, queryAvailableCourts: true,
+  getStadiumInfo: true, getBookingRules: true, checkLoginStatus: true,
+  listTasks: true, listOrders: true, prepareCancelTask: true, prepareRefund: true,
+};
+
+/** 普通对话只有一个不带参数的说明工具，与订场工具分开注册，选中时返回本地说明。 */
+const chatTools = new ToolRegistry<AgentReply, { reply: AgentReply }, ConversationTool>('badminton-chat',
+  conversationTools.map(({ function: tool }) => ({ ...tool, level: 'read', run: (_call, local) => ({ reply: local }) })), badReply);
+
+/**
+ * 回答问候、功能和原理问题。不读偏好、库存和旧的订场条件，也不提供业务工具。
+ * 模型写的文字通过检查才展示，否则改用本地说明。模型不可用和协议错误照常报错。
+ */
+export async function converse(
+  settings: AgentSettings, messages: ReturnType<typeof history>, topic: Topic, instructions: string,
+  { send, signal, onDelta, deadline }: Pick<AgentOptions, 'send' | 'signal' | 'onDelta'> & { deadline?: AbortSignal },
+): Promise<AgentReply> {
+  const local: AgentReply = { action: 'text', text: localAnswer(topic) };
+  try {
+    return await runAgent<AgentReply, ConversationTool>(settings, messages, {
+      instructions,
+      ...chatTools.session(local),
+      onText: text => safeAnswer(text, topic) ? { action: 'text', text } : local,
+      onPartial: onDelta && releaseSentences(topic, onDelta),
+      badReply, unavailable,
+    }, { send, signal, deadline });
+  } catch (error) {
+    if (error instanceof UnlistedToolError && error.matches(knownBusinessTools)) return local;
+    return bookingError(error);
+  }
 }

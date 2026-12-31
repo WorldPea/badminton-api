@@ -1,28 +1,28 @@
-import { runAgent, ToolRegistry } from '../../../core/index.ts';
-import { UnlistedToolError } from '../../../core/client.ts';
+import { runAgent } from '../../../core/index.ts';
 import { AgentLoopError } from '../../../core/loop.ts';
 import { isWeekend } from '../../../shared/time.ts';
 import { unavailable } from './client.ts';
 import {
-  businessMessages, conversationMessages, conversationPrompt, conversationTools, conversationTopic, followUpPrompt, isFollowUp, localAnswer,
-  type ConversationTool, type Topic,
+  businessMessages, conversationMessages, conversationPrompt, conversationTopic, converse, followUpPrompt, isFollowUp,
+  type Topic,
 } from './conversation.ts';
 import { makeDraft, startedWindow } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
-import { executePlan, futurePrice } from './planExecution.ts';
+import { executePlan } from './planExecution.ts';
 import {
   allCourtsBooking, checkedPreview, checkPlan, independentBooking, listedBooking, requiresTaskCardPrice, selectionQuestion, startedToday,
 } from './planGuard.ts';
 import { plain, preferenceNote, preferencePlan, preferenceScope, separateCourtExclusions, usesPreferences, type Preferences } from './preferences.ts';
-import { badReply, bookingError, draftText, history, instructions, questions } from './prompt.ts';
+import { badReply, bookingError, draftText, futurePrice, history, instructions, questions } from './prompt.ts';
 import { checkFirst, multipleSlots, readRequest } from './semantics.ts';
-import { releaseSentences, safeAnswer } from './textGuard.ts';
-import { bookingSession, definitions } from './tools.ts';
+import { bookingSession } from './tools.ts';
 import { cardAllowed, readWorkflow } from './workflow.ts';
 import type {
   AgentConfig, AgentOptions, AgentReply, AgentSettings, BookingAction, BookingDraft, BookingParams, BookingTurn,
   Inventory, InventorySnapshot, JsonObject, ToolName,
 } from './types.ts';
+
+export { converse } from './conversation.ts';
 
 /** 发给模型的结果只含状态、数量和折算为元的报价。原始场次标识留在服务端。 */
 function inventorySummary(info: Inventory, requestedCount: number) {
@@ -63,33 +63,6 @@ export function taskWouldDropPrice(message: string) {
 /** 只认模型不可用、超时和轮次用尽。协议或越权问题仍须报错，不能当成正常结果。 */
 function modelFailed(error: unknown) {
   return error instanceof AgentLoopError || (error instanceof Error && error.message === unavailable);
-}
-
-/** 普通对话只有一个不带参数的说明工具，与订场工具分开注册，选中时返回本地说明。 */
-const chatTools = new ToolRegistry<AgentReply, { reply: AgentReply }, ConversationTool>('badminton-chat',
-  conversationTools.map(({ function: tool }) => ({ ...tool, level: 'read', run: (_call, local) => ({ reply: local }) })), badReply);
-
-/**
- * 回答问候、功能和原理问题。不读偏好、库存和旧的订场条件，也不提供业务工具。
- * 模型写的文字通过检查才展示，否则改用本地说明。模型不可用和协议错误照常报错。
- */
-export async function converse(
-  settings: AgentSettings, messages: ReturnType<typeof history>, topic: Topic, instructions: string,
-  { send, signal, onDelta, deadline }: Pick<AgentOptions, 'send' | 'signal' | 'onDelta'> & { deadline?: AbortSignal },
-): Promise<AgentReply> {
-  const local: AgentReply = { action: 'text', text: localAnswer(topic) };
-  try {
-    return await runAgent<AgentReply, ConversationTool>(settings, messages, {
-      instructions,
-      ...chatTools.session(local),
-      onText: text => safeAnswer(text, topic) ? { action: 'text', text } : local,
-      onPartial: onDelta && releaseSentences(topic, onDelta),
-      badReply, unavailable,
-    }, { send, signal, deadline });
-  } catch (error) {
-    if (error instanceof UnlistedToolError && error.matches(definitions)) return local;
-    return bookingError(error);
-  }
 }
 
 /**

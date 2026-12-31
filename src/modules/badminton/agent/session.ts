@@ -1,12 +1,15 @@
-import { businessMessages, conversationTopic, isFollowUp, type Topic } from './conversation.ts';
+import {
+  businessMessages, conversationTopic, isFollowUp, rememberChat, type ChatHistory, type ChatMessage, type Topic,
+} from './conversation.ts';
 import { checkMaxPrice, makeDraft } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
 import { taskPriceQuestion, taskWouldDropPrice } from './loop.ts';
-import { futurePrice } from './planExecution.ts';
 import { independentBooking } from './planGuard.ts';
 import { canUseTool } from './policy.ts';
 import { plain, preferencePlan, preferenceScope, readCourts, startsOver, usesPreferences, type Preferences } from './preferences.ts';
-import { badReply, draftText, history, questions } from './prompt.ts';
+import { badReply, draftText, futurePrice, history, questions } from './prompt.ts';
+
+export { rememberChat, type ChatHistory, type ChatMessage } from './conversation.ts';
 import {
   assumedNote, checkFirst, priceQuestion, readChange, readPrices, readRequest, unsureNote, type Conditions, type DraftInput, type Field,
 } from './semantics.ts';
@@ -107,23 +110,12 @@ export async function statelessReply(raw: unknown, config: AgentConfig, options:
   return (await sessionReply({ stadiumId: config.stadiumId }, raw, config, options, decide)).result;
 }
 
-export type ChatMessage = { role: 'user' | 'assistant'; content: string };
-
 /** 一个会话标识对应的全部内容。两部分分开存放，订场只读写 booking，普通问答只读写 chat。 */
 export type Conversation = {
   booking?: BookingSession;
   /** 最近连续的普通问答：用户原话和页面上显示过的最终文字。收到业务请求就清空，所以只要存在，上一轮就是普通问答。 */
-  chat?: { topic: Topic; messages: ChatMessage[] };
+  chat?: ChatHistory;
 };
-
-const maxChatTurns = 5;
-const maxChatLength = 3000;
-
-export function rememberChat(messages: ChatMessage[], topic: Topic): NonNullable<Conversation['chat']> {
-  const kept = messages.slice(-2 * maxChatTurns);
-  while (kept.length > 2 && kept.reduce((sum, m) => sum + m.content.length, 0) > maxChatLength) kept.splice(0, 2);
-  return { topic, messages: kept };
-}
 
 /**
  * 带会话标识的入口，先决定这条消息是普通问答还是业务，再交给对应的一侧。

@@ -24,6 +24,10 @@ test('能力清单直接取本地说明，其他解释只发送同主题问答�
   t.mock.method(AbortSignal, 'timeout', () => assert.fail('解释请求不得重置首轮截止时间'));
   const capabilities = await explainPlan(settings, '你能做什么', 'capability', undefined, { send, deadline });
   assert.deepEqual(capabilities.reply, { action: 'text', text: localAnswer('capability') });
+  const greeting = await explainPlan(settings, '你好', 'greeting', undefined, { send, deadline });
+  assert.deepEqual(greeting.reply, { action: 'text', text: localAnswer('greeting') });
+  const thanks = await explainPlan(settings, '谢谢', 'thanks', undefined, { send, deadline });
+  assert.deepEqual(thanks.reply, { action: 'text', text: localAnswer('thanks') });
   assert.equal(bodies.length, 0);
   const first = await explainPlan(settings, question, 'precheck', capabilities.chat, { send, deadline });
   const next = await explainPlan(settings, '再说详细点', 'general', first.chat, { send, deadline });

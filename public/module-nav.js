@@ -9,6 +9,8 @@
       if (mod.page) continue;
       const link = document.createElement('a');
       link.href = '/assistant.html?module=' + encodeURIComponent(mod.id);
+      link.target = '_blank';
+      link.rel = 'noopener';
       link.textContent = mod.name;
       nav.appendChild(link);
     }

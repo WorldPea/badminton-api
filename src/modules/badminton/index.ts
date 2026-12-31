@@ -4,7 +4,7 @@ import type { BusinessModule, Live, Route, Stage } from '../../modules.ts';
 import { createApi, type MatrixCourt } from '../../api.ts';
 import { createBookingAssistant } from './agent/assistant.ts';
 import { loadAgentSettings, type AgentReads } from './agent/index.ts';
-import { loadPreferences } from './agent/preferences.ts';
+import { hasValidPreferences, loadPreferences } from './agent/preferences.ts';
 import { defineWrite } from '../../core/permission.ts';
 import { redact } from '../../core/diagnostics.ts';
 import {
@@ -336,6 +336,7 @@ export function createBadmintonModule(): BusinessModule {
             : null,
         })),
         today: todayInTz(config.release.tzOffset),
+        hasPreferences: hasValidPreferences(),
         watch: tailWatch(),
       };
     },

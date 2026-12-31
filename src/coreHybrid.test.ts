@@ -117,7 +117,7 @@ test('首轮选过工具后，后续轮次的纯文本仍被拒绝', async () =>
   assert.deepEqual(mock.requests.map(r => r.tool_choice), ['auto', 'required']);
   assert.deepEqual(mock.texts, []);
   assert.deepEqual(mock.steps().slice(2), [
-    { type: 'model', round: 2, outcome: 'bad_reply' }, { type: 'request', rounds: 2, outcome: 'bad_reply' },
+    { type: 'model', round: 2, outcome: 'bad_reply', reason: 'invalid_call' }, { type: 'request', rounds: 2, outcome: 'bad_reply' },
   ]);
 });
 
@@ -156,8 +156,10 @@ test('截断、拒答、空白、格式不符、超长或含敏感信息的正�
     const mock = setup([{ ...body, usage: { prompt_tokens: 9, completion_tokens: 2 } }]);
     await assert.rejects(mock.run(), { message: badReply }, name);
     assert.deepEqual([mock.texts, mock.executed], [[], []], name);
+    const expectedReason = name === '消息为空' ? 'invalid_call'
+      : name === '没有候选' || name === '没有 choices' ? 'empty_choice' : 'invalid_text';
     assert.deepEqual(mock.steps(), [
-      { type: 'model', round: 1, outcome: 'bad_reply', usage: { inputTokens: 9, outputTokens: 2 } },
+      { type: 'model', round: 1, outcome: 'bad_reply', usage: { inputTokens: 9, outputTokens: 2 }, reason: expectedReason },
       { type: 'request', rounds: 1, outcome: 'bad_reply' },
     ], name);
   }

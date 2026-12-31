@@ -1,23 +1,23 @@
 import { AgentLoopError } from '../../../core/loop.ts';
 import { SessionStore, sessionId } from '../../../core/session.ts';
+import { conversationTopic, isFollowUp, type ChatHistory } from './conversation.ts';
 import { checkMaxPrice } from './draft.ts';
 import { explainPlan } from './planChat.ts';
-import { executePlan, futurePrice } from './planExecution.ts';
+import { executePlan } from './planExecution.ts';
 import { onlyLook, requiresTaskCardPrice } from './planGuard.ts';
 import { currentText, runPlan } from './planner.ts';
 import type { PlanField } from './planTools.ts';
 import { normalizeInterval } from './planTiming.ts';
 import { missingField, preview, resolvePlan, updatePlan, type Missing, type SavedPlan } from './planUpdate.ts';
-import { bookingError, questions } from './prompt.ts';
+import { bookingError, futurePrice, questions } from './prompt.ts';
 import { readChange } from './semantics.ts';
-import type { Conversation } from './session.ts';
 import type { AgentConfig, AgentOptions, AgentReply, AgentSettings, BookingAction } from './types.ts';
 
 type PlanConversation = {
   stadiumId: number;
   pending?: SavedPlan & { missing: Missing };
   draft?: SavedPlan & { lastAction: BookingAction; selected?: string[] };
-  chat?: Conversation['chat'];
+  chat?: ChatHistory;
 };
 
 const ask = (text: string): AgentReply => ({ action: 'ask', text });
@@ -41,6 +41,12 @@ async function respond(
   value.chat = undefined;
   const action = pending ? pending.plan.mode : draft?.lastAction;
   if (requiresTaskCardPrice(text, action === 'watch' || action === 'release')) return ask(futurePrice);
+  const directTopic = isFollowUp(text) ? chat?.topic : conversationTopic(text);
+  if (directTopic) {
+    const answer = await explainPlan(source, text, directTopic, chat, { ...options, deadline });
+    value.chat = answer.chat;
+    return answer.reply;
+  }
   const intervalSeconds = intervalChange(text);
   if (intervalSeconds !== undefined) {
     if (pending || draft?.lastAction !== 'watch') return ask('当前没有可改间隔的捡漏草稿。已挂任务请到任务列表核对。');
@@ -54,7 +60,7 @@ async function respond(
     const resolved = resolvePlan(pending);
     return ([
       resolved.date && 'date',
-      resolved.window && 'window',
+      (resolved.window || resolved.windows?.length) && 'window',
       resolved.courts?.length && 'courts',
       resolved.courtsNeeded && 'courtsNeeded',
       resolved.mode && 'mode',

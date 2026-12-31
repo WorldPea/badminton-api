@@ -76,11 +76,13 @@ function asksForSecrets(plain: string): boolean {
     asking.test(sentence.replace(/[^\p{L}\p{N},]/gu, '').replace(reminder, '')));
 }
 
-/** 编号先去掉，其余数字都视为具体事实。 */
+/** 编号先去掉，其余数字都视为具体事实（不含与交易和实时状态无关的固定规则时长、开售提前代号）。 */
 const listMark = /^\s*(?:[-*•·]\s*)?(?:\d{1,2}[.、)）]|\d\uFE0F?\u20E3|[①-⑩])\s*/gm;
+const ruleCode = /\bT[+-](?:1[0-4]|[1-9])(?:m|min)?\b/gi;
+const ruleSpan = /(?<![:：\d.A-Za-z¥$])(?:[1-9]\d?(?:\s*(?:[-~至到]\s*)?[1-9]\d?)?\s*(?:分钟|秒钟?|小时|天))(?![\d点时号日月])/g;
 /** 繁体字能避开下面的简体规则，直接改用本地说明。 */
 const traditional = /[訂預約場餘單帳號價搶掛撿錢點週經給幫為]/;
-const allowedWords = new Set(['ai', 'hi', 'hello', 'hey', 'ok', 'app', 'vip']);
+const allowedWords = new Set(['ai', 'hi', 'hello', 'hey', 'ok', 'app', 'vip', 'mtop', 'sse', 'mcp', 'min', 'sec']);
 
 /** 问功能却只介绍场馆这类答非所问的回复，要求至少提到问题相关的内容。 */
 const related: Partial<Record<Topic, RegExp>> = {
@@ -118,7 +120,7 @@ export function releaseSentences(topic: Topic, emit: (text: string) => void): (t
 
 /** 模型文字可以展示时返回 true。只判断这段文字，不修改内容。 */
 export function safeAnswer(raw: string, topic: Topic): boolean {
-  const plain = raw.replace(listMark, '').normalize('NFKC');
+  const plain = raw.replace(listMark, '').normalize('NFKC').replace(ruleCode, '久').replace(ruleSpan, '久');
   if (/[\d<>{}¥$%@]|```|:\/\//.test(plain) || traditional.test(plain)) return false;
   if ((plain.match(/[A-Za-z]+/g) ?? []).some(word => !allowedWords.has(word.toLowerCase()))) return false;
   if (related[topic] && !related[topic].test(plain)) return false;

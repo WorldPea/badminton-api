@@ -1,29 +1,30 @@
 import { isWeekend } from '../../../shared/time.ts';
-import { checkMaxPrice, validCourts, validDate, validWindow } from './draft.ts';
+import { checkMaxPrice, validCourts, validDate, validWindow, validWindows } from './draft.ts';
 import { mergeCourts } from './planCourts.ts';
-import { checkActions, checkPlan, checkPrice, deniesAction, discussing, gap, onlyLook, unsupportedTarget } from './planGuard.ts';
+import { checkActions, checkMultiWindows, checkPlan, checkPrice, deniesAction, discussing, gap, onlyLook, unsupportedTarget, type CheckedPlan } from './planGuard.ts';
 import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
 import { plain, preferencePlan, startsOver, usesPreferences, type Preferences } from './preferences.ts';
 import { questions } from './prompt.ts';
-import { numberOf, priceQuestion, readChange, readRequest } from './semantics.ts';
+import { numberOf, priceQuestion, readChange, readRequest, unsureNote } from './semantics.ts';
 import type { AgentConfig, AgentOptions } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
 /** 显式条件和习惯分开保存，撤销习惯时只撤销由习惯补的值。 */
-export type SavedPlan = { plan: BookingPlan; defaults?: Preferences };
+export type SavedPlan = { plan: BookingPlan; defaults?: Preferences; reviewNote?: string };
 export type Missing = keyof typeof questions;
 
-export function resolvePlan({ plan, defaults }: SavedPlan): BookingPlan {
+export function resolvePlan({ plan, defaults, reviewNote }: SavedPlan): CheckedPlan {
   const excluded = plan.excludeCourts ?? [];
   const courts = plan.courts ?? defaults?.courts?.filter(c => !excluded.includes(c) && !excluded.includes(c[0] + '区'));
-  const window = plan.window ?? (plan.date && isWeekend(plan.date) ? defaults?.weekendWindow : defaults?.weekdayWindow);
-  return { ...plan, courts, window, courtsNeeded: plan.courtsNeeded ?? defaults?.courtsNeeded };
+  const window = plan.windows?.length ? undefined
+    : (plan.window ?? (plan.date && isWeekend(plan.date) ? defaults?.weekendWindow : defaults?.weekdayWindow));
+  return { ...plan, courts, window, courtsNeeded: plan.courtsNeeded ?? defaults?.courtsNeeded, ...(reviewNote ? { reviewNote } : {}) };
 }
 
 export function missingField(plan: BookingPlan): Missing | undefined {
   if (!plan.date) return 'date';
-  if (!plan.window) return 'window';
+  if (!plan.window && !plan.windows?.length) return 'window';
   if (!plan.courts?.length) return 'courts';
   if (!plan.courtsNeeded || plan.courtsNeeded > plan.courts.length || (plan.shortBy && plan.shortBy > plan.courtsNeeded)) return 'courtsNeeded';
   if (!plan.mode) return 'action';
@@ -49,7 +50,7 @@ function forget(plan: BookingPlan, patch: BookingPlan, text: string) {
 }
 
 /** 原文摘录只用于当轮举证，不把原话、指代或清除命令存进下一轮。 */
-function remember({ bookText, watchText, releaseText, clearFields, useSelected, ...plan }: BookingPlan): BookingPlan {
+function remember({ bookText, watchText, releaseText, clearFields, useSelected, reviewNote: _note, ...plan }: CheckedPlan): BookingPlan {
   return { ...plan, operation: 'new' };
 }
 
@@ -72,10 +73,11 @@ export function updatePlan(
   if (!fresh && startsOver(text)) return questions.action;
   if (input.operation === 'supplement' && !missing) return questions.action;
   if (fresh && (input.clearFields || input.useSelected)) return questions.action;
-  if (fresh && input.mode && input.date && input.window && input.courts && input.courtsNeeded && !input.usePreferences) {
+  if (fresh && input.mode && input.date && (input.window || input.windows) && input.courts && input.courtsNeeded && !input.usePreferences) {
     const checked = checkPlan(input, original, config, now);
-    return typeof checked === 'string' ? checked : { plan: remember(checked) };
+    return typeof checked === 'string' ? checked : { plan: remember(checked), ...(checked.reviewNote ? { reviewNote: checked.reviewNote } : {}) };
   }
+  if (input.window !== undefined && input.windows !== undefined) return questions.window;
 
   const old = fresh ? undefined : previous?.plan;
   const flow = readWorkflow([{ role: 'user', content: text }]);
@@ -125,16 +127,35 @@ export function updatePlan(
   if (timing.question) return timing.question;
   const scope = timing.remaining.replace(gap, ' ');
   const bareDay = missing === 'date' && /^(?:0?[1-9]|[12]\d|3[01])$/.test(scope.trim());
+  const effectiveOldWindow = old ? resolvePlan(previous!).window : undefined;
+  const change = readChange(scope, { ...(old ?? {}), window: effectiveOldWindow }, old?.cardMaxYuan !== undefined, missing === 'cardPrice');
   const request = readRequest([{ role: 'user', content: bareDay ? scope.trim() + '号' : scope }], config, now);
   const said = request.said;
-  if (patch.date !== undefined && (!validDate(patch.date) || said.date?.pick || !said.date?.options?.includes(patch.date)))
-    return questions.date;
-  if (patch.window !== undefined && (!validWindow(patch.window) || said.window?.pick ||
-      said.window?.options?.length !== 1 || said.window.options[0].join() !== patch.window.join())) return questions.window;
-  if (old && ((said.date?.options && !patch.date) || (said.window?.options && !patch.window)))
+  if (!said.window?.options && change.values.window) said.window = { options: [change.values.window] };
+  const softUnsure: ('date' | 'window')[] = [];
+  if (patch.date !== undefined) {
+    if (!validDate(patch.date) || !said.date || said.date.pick || said.date.part || said.date.ok?.(patch.date) === false)
+      return questions.date;
+    if (said.date.options) {
+      if (!said.date.options.includes(patch.date)) return questions.date;
+    } else softUnsure.push('date');
+  }
+  if (patch.windows !== undefined) {
+    if (!validWindows(patch.windows) || !checkMultiWindows(patch.windows, request)) return questions.window;
+    delete plan.window;
+  }
+  if (patch.window !== undefined) {
+    if (!validWindow(patch.window) || !said.window || said.window.pick || said.window.part || said.window.ok?.(patch.window) === false)
+      return questions.window;
+    if (said.window.options) {
+      if (said.window.options.length !== 1 || said.window.options[0].join() !== patch.window.join()) return questions.window;
+    } else softUnsure.push('window');
+    delete plan.windows;
+  }
+  if (old && ((said.date?.options && !patch.date) || (said.window?.options && !patch.window && !patch.windows)))
     return said.date?.options && !patch.date ? questions.date : questions.window;
 
-  const amount = readChange(scope, old ?? {}, old?.cardMaxYuan !== undefined, missing === 'cardPrice').prices;
+  const amount = change.prices;
   if (amount.unclear || (amount.mentioned && !amount.removed && !amount.original.length) ||
       (amount.removed && !patch.clearFields?.includes('maxPrice'))) return priceQuestion;
   if (patch.maxPrice !== undefined || amount.original.length) {
@@ -168,7 +189,9 @@ export function updatePlan(
       return '常用条件暂不可用，请直接说明打球时段、场地顺序和块数。';
     }
   }
-  const saved = { plan, defaults };
+  const reviewNote = softUnsure.length ? unsureNote(softUnsure)
+    : !patch.date && !patch.window && !patch.windows ? previous?.reviewNote : undefined;
+  const saved: SavedPlan = { plan, defaults, ...(reviewNote ? { reviewNote } : {}) };
   const resolved = resolvePlan(saved);
   if (resolved.courts && !validCourts(resolved.courts)) return questions.courts;
   if (resolved.courts && resolved.courtsNeeded && resolved.courts.length < resolved.courtsNeeded) return questions.courtsNeeded;

@@ -52,6 +52,8 @@ test('订场首页只在有通用助手时添加入口，旧服务和仅启用�
   const [link] = el('module-nav').children;
   assert.equal(link.textContent, knowledge.name);
   assert.equal(link.href, '/assistant.html?module=knowledge');
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener');
 });
 
 test('独立笔记页只请求模块和单条问题，纯文本展示结果，连续发送不回传查询内容', async () => {

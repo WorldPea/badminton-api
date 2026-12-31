@@ -68,6 +68,7 @@ function renderHeader() {
   $('stadium').textContent = stadium.name;
   $('stadium-meta').textContent = `${stadium.address}｜营业 ${stadium.workdayTime}`;
   $('today-badge').textContent = `今天 ${today}`;
+  if ($('agent-pref')) $('agent-pref').hidden = !state.header?.hasPreferences;
 
   const badge = $('token-badge');
   if (!credentials) {
@@ -1221,7 +1222,9 @@ async function refreshAll() {
 
     renderHeader();
     renderDates();
+    globalThis.bookingAgent?.onReady?.();
     await Promise.all([loadMatrix(), loadOrders(), loadTasks()]);
+    globalThis.bookingAgent?.syncTasks?.();
   } catch (error) {
     $('stadium').textContent = '加载失败';
     $('stadium-meta').textContent = error.message;
@@ -1335,6 +1338,73 @@ refreshAll();
 setInterval(tickTasks, 1000);
 // 任务面板刷新链：平时 5 秒，开售前后和建单中每秒（见 tasks.js taskPollDelay）
 setTimeout(pollTasks, 5_000);
+
+// 显式桥接主控制台与订场助手弹窗，填入参数时不自动勾选任何交易授权。
+globalThis.bookingWorkbench = {
+  findWaitingTasks(date) {
+    return (state.tasks || []).filter((t) => t.date === date && t.status === 'waiting' && !t.creatingAt);
+  },
+  fillFromDraft(draft) {
+    if (!draft?.params) return false;
+    const { action, params } = draft;
+    const targetMode = action === 'watch' ? 'watch' : action === 'release' ? 'schedule' : 'now';
+    setBookMode(targetMode);
+    const isWeekendPreset = Boolean(params.zoneFirst);
+    $('weekend-plan').checked = isWeekendPreset;
+    $('weekend-pair').checked = false;
+    syncWeekendPlan();
+    if (!isWeekendPreset) {
+      const slot = params.windows?.[0] || params.window;
+      if (slot) {
+        if ([...($('from').options || [])].some((o) => o.value === slot[0])) $('from').value = slot[0];
+        if ([...($('to').options || [])].some((o) => o.value === slot[1])) $('to').value = slot[1];
+      }
+      if (params.courts?.length) setSelectedCourts(params.courts);
+      if (params.courtsNeeded) setCourtsNeeded(params.courtsNeeded);
+    } else if (params.courtsNeeded === 2) {
+      $('weekend-pair').checked = true;
+      syncPayment();
+    }
+    if (targetMode === 'now') {
+      if (params.date && state.dates.some((d) => d.date === params.date)) {
+        state.date = params.date;
+        renderDates();
+        loadMatrix();
+      }
+      if (params.maxPrice != null) $('book-max').value = String(params.maxPrice);
+    } else {
+      if (params.date) {
+        $('task-date').value = params.date;
+        state.taskDateManual = true;
+      }
+      const maxEl = $(targetMode === 'watch' ? 'watch-max' : 'task-max');
+      if (params.maxPrice != null && maxEl) maxEl.value = String(params.maxPrice);
+      if (targetMode === 'schedule') {
+        if (params.daysBefore != null) $('task-days').value = String(params.daysBefore);
+        if (params.at) $('task-at').value = params.at;
+        syncDaysPresets();
+        updateTaskReleasePreview();
+      } else {
+        if (params.intervalMs != null) $('watch-interval').value = String(Math.round(params.intervalMs / 1000));
+        if (params.until) {
+          $('watch-until').value = params.until;
+          state.watchUntilManual = true;
+        } else {
+          state.watchUntilManual = false;
+          syncWatchUntil();
+        }
+        updateWatchPreview();
+      }
+    }
+    for (const id of ['task-confirm', 'task-fast', 'watch-confirm', 'card-pay', 'allow-full-price']) {
+      if ($(id)) $(id).checked = false;
+    }
+    syncPayment();
+    $('book-panel')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+    toast('已填入主页面表单，请核对授权后提交');
+    return true;
+  },
+};
 
 // 跨日只更新场馆日期，避免页面空闲时每分钟查询场馆和余场。
 setInterval(() => {

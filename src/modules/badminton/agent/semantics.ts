@@ -21,7 +21,11 @@ export const watchGap = /(?:^|[,。;!\n])\s*(?:正好|恰好|刚好|只)?(?:差|
 
 const court = '[ABV]\\s*(?:10|[1-9])(?!\\d)';
 const courtList = `${court}(?:[\\s、,和与及/>›]*${court})*`;
-const holidays: Record<string, string> = { 元旦: '01-01', 平安夜: '12-24', 圣诞节: '12-25', 跨年夜: '12-31' };
+const holidays: Record<string, string> = {
+  元旦: '01-01', 妇女节: '03-08', 劳动节: '05-01', 五一: '05-01', 青年节: '05-04', 儿童节: '06-01',
+  建军节: '08-01', 教师节: '09-10', 国庆节: '10-01', 国庆: '10-01', 双十一: '11-11',
+  平安夜: '12-24', 圣诞节: '12-25', 圣诞: '12-25', 跨年夜: '12-31', 跨年: '12-31',
+};
 const holiday = new RegExp(Object.keys(holidays).join('|'));
 const dayNumber = '(?:\\d{1,2}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两三四五六七八九])';
 const dayRange = `(?:[一二两三四五六七八九]{2}|${dayNumber}\\s?[-–—~到至、]\\s?${dayNumber})\\s?天`;
@@ -174,7 +178,7 @@ function changedCourts(text: string, typed: string[], old: string[]): string[] |
  * complete 表示整句都已识别，可以不经模型直接修改旧草稿。
  */
 export function readChange(
-  message: string, old: { courts?: string[]; courtsNeeded?: number; maxPrice?: number; selected?: string[] }, cardSeen: boolean, answering: boolean,
+  message: string, old: { window?: [string, string]; courts?: string[]; courtsNeeded?: number; maxPrice?: number; selected?: string[] }, cardSeen: boolean, answering: boolean,
 ) {
   const fields = new Set<Field>();
   const values: Partial<Conditions> = {};
@@ -235,10 +239,22 @@ export function readChange(
   const isDate = (text: string) => Number(text.match(/\d+/g)![1]) > 24;
   if (days.length || ranges.some(isDate) || /\d{1,2}-\d{1,2}\s+\d{1,2}/.test(text) || /日期|换.{0,2}天|第二天|[前后]一天/.test(rest)) fields.add('date');
   if (ranges.some(r => !isDate(r)) || days.some(d => /[晚早]$/.test(d[0])) || new RegExp(clock).test(rest) ||
-      /时段|[上下]午|中午|早上|晚上|晚场|(?<![盯捡].{0,4})小时|[早晚]一?点|推迟|提早/.test(rest)) {
+      /时段|[上下]午|中午|早上|晚上|晚场|(?<![盯捡].{0,4})小时|[早晚]一?点|推迟|顺延|延后|提早|提前/.test(rest)) {
     const [start, end] = ranges.length === 1 ? ranges[0].match(/\d{1,2}/g)!.map(Number).filter(n => n) : [];
+    const shift = !ranges.length && old.window
+      ? /^(?:.*?(?:推迟|顺延|延后|往后(?:移|推|调)?|(?<!今|明|后)晚)|(?<early>.*?(?:提早|提前|往前(?:移|推|调)?|(?<!今|明)早)))\s*([1-4一二两三四])\s*个?小时/.exec(rest)
+      : null;
+    const shifted = shift && old.window ? (() => {
+      const delta = (shift.groups?.early ? -1 : 1) * (count[shift[2]] ?? Number(shift[2]));
+      const next: [string, string] = [
+        String(Number(old.window[0].slice(0, 2)) + delta).padStart(2, '0') + ':00',
+        String(Number(old.window[1].slice(0, 2)) + delta).padStart(2, '0') + ':00',
+      ];
+      return /^(0[89]|1\d|2[0-3]):00$/.test(next[0]) && /^(0[89]|1\d|2[0-3]):00$/.test(next[1]) && next[0] < next[1] ? next : undefined;
+    })() : undefined;
+    if (shift) take('(?:推迟|顺延|延后|提早|提前|往[前后](?:移|推|调)?|[早晚])\\s*[1-4一二两三四]\\s*个?小时');
     // 小于 13 的钟点可能指上午或晚上，由模型结合上下文判断。
-    mention('window', start >= 13 && end <= 23 && !new RegExp(clock).test(rest) ? [[`${start}:00`, `${end}:00`]] : []);
+    mention('window', shifted ? [shifted] : start >= 13 && end <= 23 && !new RegExp(clock).test(rest) ? [[`${start}:00`, `${end}:00`]] : []);
   }
 
   rest = rest.replace(watchGap, ',');
@@ -381,7 +397,7 @@ const refused = '(?:没空|没时间|不行|不要|不可以|有事|不方便|�
 const refusing = /(?:不要|不是|不想要?|不考虑|除了?|别)[在订选约打]?\s?$/;
 /** 只能由模型推算的日期说法。 */
 const relative = /[前后]一天|第.天|天[之以]?后|再过|那[周天]/;
-const festival = /[今明后]儿|节|夜|跨年|月[底初末]|年底|假|[一二三四五六七八九十]\s?[月日号]/;
+const festival = /[今明后]儿|节|夜|跨年|除夕|大?年初[一二三四五六七]|元宵|清明|端午|七夕|中秋|重阳|月[底初末]|年底|假|[一二三四五六七八九十]\s?[月日号]/;
 const correcting = /改|换|不对|说错|打错|应该是|才对|算了|原本|本来|原来/;
 
 function readDate(source: string, today: string): Said<string> | undefined {
@@ -652,8 +668,8 @@ function readActions(task: string): Omit<Request['actions'], 'asked'> | undefine
 }
 
 const hints: { [F in Item]: RegExp } = {
-  date: /\d\s?[月日号]|周|星期|礼拜|元旦|[前后隔]一?天|哪天|日期|\d{1,2}[./]\d{1,2}/,
-  window: /\d\s?[点时]|\d:\d|[ap]m|整天|全天|(?<![前后])一天|时段|时间|推迟|提早|[早晚]一?点/i,
+  date: /\d\s?[月日号]|周|星期|礼拜|元旦|五一|国庆|春节|除夕|初[一二三四五六七]|元宵|清明|端午|七夕|中秋|重阳|[前后隔]一?天|哪天|日期|\d{1,2}[./]\d{1,2}/,
+  window: /\d\s?[点时]|\d:\d|[ap]m|整天|全天|(?<![前后])一天|时段|时间|推迟|顺延|延后|提早|[早晚]一?点/i,
   courts: /场地|场号|号场|VIP|[ABV]\s?区/i,
   courtsNeeded: /块数|几块|几个场|选[一二两三]/,
   maxPrice: /元(?!旦)|块钱|价|钱|预算|上限|限额|以内|以下|不超|别超|[¥￥]|(?<!\d)\d{3}(?!\d)|百|便宜|贵|封顶|最多|控制/,

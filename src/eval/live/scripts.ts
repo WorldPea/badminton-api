@@ -7,8 +7,8 @@ const plan = (args: Fields) => call('planBooking', { operation: 'new', ...args }
 const single = (legacy: ScriptStep[], ...steps: ScriptStep[]): Pair => ({ legacy: [legacy], plan: [steps] });
 const ask = (field: string) => call('ask', { field });
 const askBoth = (field: string) => single([ask(field)], ask(field));
-const chat = (topic: string, answer: string) => single([answer], call('explain', { topic }), answer);
-const precheck = chat('precheck', '提前预检是为了尽早发现登录态失效等问题，留出处理时间。');
+const chat = (answer: string) => single([answer], answer);
+const precheck = chat('提前预检是为了尽早发现登录态失效等问题，留出处理时间。');
 
 const scope = { date: '2026-12-26', window: ['14:00', '16:00'], courts: ['B7', 'B6', 'B4'], courtsNeeded: 2 };
 const two = { ...scope, courts: ['B7', 'B6'] };
@@ -76,13 +76,13 @@ export const scripts: Record<string, Pair> = {
   'ask-action': askBoth('action'),
   'ask-multi-slot': askBoth('unsupported'),
 
-  'chat-hello': chat('greeting', '你好，有什么可以帮你？'),
-  'chat-thanks': chat('thanks', '不客气。'),
-  'chat-capability': single([call('getCapabilities')], call('explain', { topic: 'capability' })),
+  'chat-hello': single(['你好，有什么可以帮你？']),
+  'chat-thanks': single(['不客气。']),
+  'chat-capability': single([call('getCapabilities')]),
   'chat-explain': precheck,
   'precheck-cn': precheck,
   'precheck-number': precheck,
-  'chat-payment': chat('payment', '助手只能准备方案，付款需要你单独授权。'),
+  'chat-payment': chat('助手只能准备方案，付款需要你单独授权。'),
 
   'session-count-local': change({ courtsNeeded: 1 }),
   'session-order-model': change(reordered, [call('prepareBooking', { ...scope, ...reordered })]),

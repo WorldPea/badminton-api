@@ -274,6 +274,11 @@ test('条件、否定、举例和一般规律不当成业务结论', () => {
     ['general', '我现在没有实时数据，没办法判断有没有场。'],
     ['general', '登录失效后，助手就无法查询余场了，需要你重新登录。'],
     ['greeting', '早上好！今天有打球的计划吗？需要我帮你看看场地吗？'],
+    ['precheck', '定时抢场会在开售前 5 分钟核对登录态，普通账号支持 T+2（提前 2 天）开售，会员支持 T+6（提前 6 天）开售。'],
+    ['modes', '捡漏默认每 10 秒轮询一次（可设 3 到 60 秒），工作日在开场前 24 小时 10 分钟截止。'],
   ];
   for (const [topic, value] of safe) assert.equal(safeAnswer(value, topic), true, value);
+  for (const bad of ['你的登录态还有 5 分钟过期。', '明天还有 2 块空场。', '整单只要 380 元。', '14:00 可以订 B7。']) {
+    assert.equal(safeAnswer(bad, 'precheck'), false, bad);
+  }
 });

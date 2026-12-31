@@ -5,13 +5,17 @@
   const card = $('agent-card');
   const review = $('agent-review');
   const names = { preview: '试算', book: '立即订场', release: '定时抢场', watch: '捡漏' };
-  const grants = ['agent-auto', 'agent-fast', 'agent-pay'];
+  const grants = ['agent-auto', 'agent-fast', 'agent-pay', 'agent-allow-full', 'agent-flex', 'agent-replace'];
+  const storageKey = 'badminton.agent.state.v1';
   const post = (path, body, headers) => api(path, { method: 'POST', body: JSON.stringify(body), ...(headers ? { headers } : {}) });
-  // 会话标识只留在本页内存。浏览器无法生成安全随机数时不带标识，沿用无会话的请求方式。
+  // 会话标识只留在本页内存或同标签页 sessionStorage。浏览器无法生成安全随机数时不带标识，沿用无会话的请求方式。
   const newSession = () => globalThis.crypto?.randomUUID?.();
   let session = newSession();
   let history = [];
+  let logItems = [];
   let current = null;
+  let lastDraftPrompt = '';
+  let restoredOnce = false;
   let busy = false;
   // 正在处理的流式对话。建单和挂任务不会放在这里，所以提交过程中没有“停止”。
   let pending = null;
@@ -48,12 +52,67 @@
     if (input.scrollHeight) input.style.height = Math.min(input.scrollHeight, 120) + 'px';
   }
 
-  function say(text, className = '') {
+  function readSaved() {
+    try {
+      const raw = globalThis.sessionStorage?.getItem?.(storageKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearSaved() {
+    try { globalThis.sessionStorage?.removeItem?.(storageKey); } catch {}
+  }
+
+  // 仅保存本标签页的脱敏对话记录与未授权草稿，绝不保存任何建单、极速或扣卡勾选。
+  function persistState() {
+    if (!globalThis.sessionStorage || !session) return;
+    try {
+      const stadiumId = current?.stadiumId ?? state.config?.stadiumId;
+      if (!history.length && !current && !logItems.length) return clearSaved();
+      globalThis.sessionStorage.setItem(storageKey, JSON.stringify({
+        session,
+        stadiumId,
+        history: history.slice(-10),
+        logItems: logItems.slice(-24),
+        draft: current ? {
+          action: current.action,
+          params: current.params,
+          timing: current.timing,
+          expiresAt: current.expiresAt,
+          stadiumId: current.stadiumId,
+          inventory: current.inventory,
+        } : null,
+        maxValue: current ? $('agent-max').value : '',
+        lastDraftPrompt,
+      }));
+    } catch {}
+  }
+
+  function draftPromptOf(draft) {
+    if (!draft?.params) return '';
+    const p = draft.params;
+    const slots = (p.windows ?? [p.window]).map(w => w.join('–')).join(' 或 ');
+    const cap = $('agent-max')?.value || p.maxPrice;
+    const modeText = draft.action === 'release' ? '帮我挂定时抢场'
+      : draft.action === 'watch' ? '帮我挂捡漏'
+      : draft.action === 'book' ? '帮我订场' : '只查余场';
+    return `${p.date} ${slots}，按 ${p.courts.join('、')} 顺序要 ${p.courtsNeeded} 块` +
+      (cap ? `，原价上限 ${cap} 元` : '') + `，${modeText}`;
+  }
+
+  function say(text, className = '', record = true) {
     const follow = className === 'agent-user' || nearBottom();
     const line = document.createElement('div');
     line.className = className;
     line.textContent = text;
     $('agent-log').appendChild(line);
+    if (record) {
+      logItems.push({ text, className });
+      if (logItems.length > 24) logItems = logItems.slice(-24);
+    }
+    $('agent-start').hidden = $('agent-log').childElementCount > 0;
     bottom(follow);
   }
 
@@ -72,12 +131,16 @@
     review.onclick = null;
     card.hidden = true;
     card.reset();
+    for (const id of grants) if ($(id)) $(id).checked = false;
+    if ($('agent-limit')) $('agent-limit').value = '';
     $('agent-error').textContent = '';
   }
 
   function resetChat() {
     history = [];
+    logItems = [];
     session = newSession();
+    clearSaved();
   }
 
   /** 实时进度和文字只用于展示，返回的最终结果才算数。 */
@@ -254,22 +317,57 @@
     throw new Error('未能识别操作，请重新描述。');
   }
 
+  function waitingTasksOf(date) {
+    if (globalThis.bookingWorkbench?.findWaitingTasks) return globalThis.bookingWorkbench.findWaitingTasks(date);
+    return (state.tasks || []).filter(t => t.date === date && t.status === 'waiting' && !t.creatingAt);
+  }
+
   function syncCard() {
     if (!current) return;
     const immediate = current.action === 'book';
     const order = immediate || $('agent-auto').checked;
     $('agent-auto-row').hidden = immediate;
+
+    const canFlex = !immediate && Boolean(current.params.zoneFirst) && current.params.courtsNeeded === 2;
+    if ($('agent-flex-row')) {
+      $('agent-flex-row').hidden = !canFlex;
+      if (!canFlex && $('agent-flex')) $('agent-flex').checked = false;
+    }
+    const flexOn = canFlex && Boolean($('agent-flex')?.checked);
+
+    const waitingSameDay = !immediate ? waitingTasksOf(current.params.date) : [];
+    const replaceable = current.action === 'release' && flexOn &&
+      waitingSameDay.filter(t => t.mode !== 'watch').length === 1
+      ? waitingSameDay.find(t => t.mode !== 'watch') : null;
+    if ($('agent-replace-row')) {
+      $('agent-replace-row').hidden = !replaceable;
+      if (!replaceable && $('agent-replace')) $('agent-replace').checked = false;
+      if (replaceable && $('agent-replace-label')) {
+        $('agent-replace-label').textContent = `替换同日等待中的原任务（${replaceable.id}）`;
+      }
+    }
+
     $('agent-fast-row').hidden = !order || current.action !== 'release';
     if ($('agent-fast-row').hidden) $('agent-fast').checked = false;
     $('agent-pay-row').hidden = !order || !state.config.cardPay;
     if ($('agent-pay-row').hidden) $('agent-pay').checked = false;
     const pay = $('agent-pay').checked;
     $('agent-limit-row').hidden = !pay;
+    if ($('agent-allow-full-row')) {
+      $('agent-allow-full-row').hidden = !pay;
+      if (!pay && $('agent-allow-full')) $('agent-allow-full').checked = false;
+    }
     if (!pay) $('agent-limit').value = '';
-    $('agent-policy').textContent = !order ? '仅探路，命中时记录结果，不建单、不扣款。'
-      : pay ? '无合格卡价时不建单。扣款上限不能超过整单原价上限。'
-      : '按原价建待付款单，需自行在小程序付款。';
-    const action = immediate ? '立即建单' : order ? '挂自动建单任务' : '挂只探路任务';
+    const allowFull = pay && Boolean($('agent-allow-full')?.checked);
+    const conflictHint = !replaceable && waitingSameDay.length
+      ? '（注意：同日已有等待中的任务，可直接填入主表单或先去任务列表核对）' : '';
+    $('agent-policy').textContent = (!order ? '仅探路，命中时记录结果，不建单、不扣款。'
+      : pay ? (allowFull ? '无合格卡价时改按原价建待付款单。扣款上限不能超过整单原价上限。'
+        : '无合格卡价时不建单。扣款上限不能超过整单原价上限。')
+      : '按原价建待付款单，需自行在小程序付款。') + conflictHint;
+    const replacing = replaceable && Boolean($('agent-replace')?.checked);
+    const action = immediate ? '立即建单' : replacing ? (order ? '替换并挂自动建单任务' : '替换并挂只探路任务')
+      : order ? '挂自动建单任务' : '挂只探路任务';
     $('agent-run').textContent = action + (pay ? '并授权扣卡' : '');
     $('agent-run').className = order ? 'danger' : 'primary';
     bottom(nearBottom());
@@ -277,11 +375,12 @@
 
   function showDraft(draft) {
     const { action, timing, params, inventory } = draft;
-    const { date, window, courts, courtsNeeded } = params;
+    const { date, window, windows, courts, courtsNeeded } = params;
     const venue = state.header?.stadium?.name;
     if (!venue || state.config?.stadiumId !== draft.stadiumId) throw new Error('请先刷新主页面，核对登录态和场馆。');
+    const slotLabel = (windows?.length ? windows : [window]).map(w => w.join('–')).join(' › ');
     const summary = [
-      `${names[action]} · ${date} ${weekday(date)} · ${window.join('–')}`,
+      `${names[action]} · ${date} ${weekday(date)} · ${slotLabel}`,
       venue, `${courtsNeeded} 块 · 全程同场 · ${courts.join(' › ')}`,
     ];
     if (timing) summary.push(timing);
@@ -308,11 +407,13 @@
     }
     if (draft.expiresAt <= nowMs()) throw new Error('方案时间已过，请重新指定时间。');
     current = { ...draft, venue };
+    lastDraftPrompt = draftPromptOf(current);
     $('agent-summary').textContent = summary.join('\n');
     $('agent-max').value = current.params.maxPrice ?? '';
     $('agent-max').placeholder = `建单必填，最高 ${money(state.config.maxPrice)}`;
     card.hidden = false;
     syncCard();
+    persistState();
     bottom(true);
   }
 
@@ -323,8 +424,10 @@
     const maxPrice = Number(typed);
     if (session) await post('/api/agent/max-price', { session, maxPrice });
     current.params = { ...current.params, maxPrice };
+    lastDraftPrompt = draftPromptOf(current);
     const last = history.at(-1);
-    last.content = last.content.replace(/，原价上限 [\d.]+ 元|$/, `，原价上限 ${maxPrice} 元`);
+    if (last) last.content = last.content.replace(/，原价上限 [\d.]+ 元|$/, `，原价上限 ${maxPrice} 元`);
+    persistState();
   }
 
   async function chat(text, localTasks = false) {
@@ -384,9 +487,23 @@
       if (reply.action === 'ask') {
         say(reply.text);
         history = [...messages, { role: 'assistant', content: reply.text }];
+        if (/已失效/.test(reply.text) && lastDraftPrompt) {
+          review.hidden = false;
+          review.textContent = '带入上一份条件重新开始';
+          review.onclick = () => {
+            if (busy) return;
+            discard();
+            resetChat();
+            input.value = lastDraftPrompt;
+            resizeInput();
+            input.focus();
+          };
+        }
+        persistState();
       } else {
         const p = reply.params;
-        const context = [names[reply.action], p.date, p.window.join('–'), p.courts.join(' › '), p.courtsNeeded + ' 块',
+        const slotSummary = (p.windows ?? [p.window]).map(w => w.join('–')).join(' › ');
+        const context = [names[reply.action], p.date, slotSummary, p.courts.join(' › '), p.courtsNeeded + ' 块',
           p.maxPrice ? '原价上限 ' + p.maxPrice + ' 元' : '', reply.timing].filter(Boolean).join('，');
         history = [...messages, { role: 'assistant', content: context }];
         showDraft(reply);
@@ -413,14 +530,25 @@
     if (!/^1[3-9]\d{9}$/.test(mobile)) return warn('请先在主页面填写有效的预留手机号。');
     if (stadiumId !== state.config?.stadiumId || venue !== state.header?.stadium?.name)
       return warn('场馆已变化，请重新生成方案。');
+    const { window: singleWindow, windows: multiWindows, ...restParams } = params;
+    const slotPayload = multiWindows?.length ? { windows: multiWindows } : { window: singleWindow };
+    const flexEnabled = !immediate && Boolean(params.zoneFirst) && params.courtsNeeded === 2 && Boolean($('agent-flex')?.checked);
+    const waitingSameDay = !immediate && current.action === 'release' && flexEnabled
+      ? waitingTasksOf(params.date).filter(t => t.mode !== 'watch') : [];
+    const replaceId = waitingSameDay.length === 1 && Boolean($('agent-replace')?.checked) ? waitingSameDay[0].id : undefined;
     const payload = {
-      ...params, mobile, confirm: order,
+      ...restParams, ...slotPayload, mobile, confirm: order,
+      ...(flexEnabled ? { allowSingleFallback: true } : {}),
+      ...(replaceId ? { replaceId } : {}),
       maxPrice: !order && !$('agent-max').value ? state.config.maxPrice / 100 : Number($('agent-max').value),
     };
     if (action === 'release') payload.fast = order && $('agent-fast').checked;
-    const title = [venue, timing, payload.fast ? '极速模式，跳过前置校验' : '', names[action]].filter(Boolean).join('\n');
+    const title = [venue, timing, payload.fast ? '极速模式，跳过前置校验' : '',
+      replaceId ? `替换原等待任务 ${replaceId}` : '', names[action]].filter(Boolean).join('\n');
     if (!confirmBooking(payload, title, {
-      cardPay: $('agent-pay').checked, allowFullPrice: false, maxCardPayment: Number($('agent-limit').value),
+      cardPay: $('agent-pay').checked,
+      allowFullPrice: Boolean($('agent-allow-full')?.checked),
+      maxCardPayment: Number($('agent-limit').value),
     }, warn)) return;
     if (expiresAt <= nowMs()) return warn('方案时间已过，请重新指定时间。');
 
@@ -455,13 +583,68 @@
     }
   }
 
-  $('agent-open').onclick = () => { dialog.showModal(); resizeInput(); input.focus(); bottom(true); };
+  function restoreFromSessionStorage() {
+    if ((restoredOnce && (history.length || current)) || !state.config || !state.header?.stadium?.name) return;
+    const saved = readSaved();
+    restoredOnce = true;
+    if (!saved) return;
+    if (saved.stadiumId !== state.config.stadiumId) return clearSaved();
+    if (typeof saved.session === 'string' && saved.session) session = saved.session;
+    if (Array.isArray(saved.history)) history = saved.history;
+    if (typeof saved.lastDraftPrompt === 'string') lastDraftPrompt = saved.lastDraftPrompt;
+    if (Array.isArray(saved.logItems) && saved.logItems.length) {
+      logItems = [];
+      $('agent-log').replaceChildren();
+      for (const item of saved.logItems) {
+        if (item && typeof item.text === 'string') say(item.text, typeof item.className === 'string' ? item.className : '');
+      }
+    }
+    if (saved.draft && saved.draft.expiresAt > nowMs()) {
+      try {
+        showDraft(saved.draft);
+        if (saved.maxValue) $('agent-max').value = saved.maxValue;
+        say('已恢复本页未提交方案，建单、极速和扣卡授权需重新勾选。', 'hint', false);
+      } catch {
+        discard();
+      }
+    }
+  }
+
+  globalThis.bookingAgent = {
+    onReady: restoreFromSessionStorage,
+    syncTasks: () => { if (current) syncCard(); },
+  };
+
+  $('agent-open').onclick = () => { restoreFromSessionStorage(); dialog.showModal(); resizeInput(); input.focus(); bottom(true); };
   $('agent-close').onclick = () => dialog.close();
   scrollBox.addEventListener?.('scroll', syncToBottom, { passive: true });
   if (toBottom) toBottom.onclick = () => bottom(true, true);
   input.addEventListener?.('input', resizeInput);
-  $('agent-auto').onchange = $('agent-pay').onchange = syncCard;
+  $('agent-max').addEventListener?.('change', () => { if (current) persistState(); });
+  for (const id of ['agent-auto', 'agent-pay', 'agent-allow-full', 'agent-flex', 'agent-replace']) {
+    if ($(id)) $(id).onchange = syncCard;
+  }
   $('agent-run').onclick = run;
+  if ($('agent-fill-form')) {
+    $('agent-fill-form').onclick = () => {
+      if (busy || !current) return;
+      const typed = $('agent-max').value;
+      const draft = typed !== '' && Number.isFinite(Number(typed))
+        ? { ...current, params: { ...current.params, maxPrice: Number(typed) } }
+        : current;
+      if (globalThis.bookingWorkbench?.fillFromDraft?.(draft)) dialog.close();
+    };
+  }
+  if ($('agent-pref')) {
+    $('agent-pref').onclick = () => {
+      if (busy) return;
+      const cur = input.value.trim();
+      input.value = !cur ? '按老规矩订 ' : /老规矩|习惯|平时那样|常用配置/.test(cur) ? cur : cur + '，按老规矩';
+      resizeInput();
+      input.focus();
+    };
+  }
+  globalThis.document?.querySelector?.('form[action="/logout"]')?.addEventListener?.('submit', clearSaved);
   stopButton.onclick = stop;
   card.onsubmit = e => e.preventDefault();
   $('agent-new').onclick = () => {

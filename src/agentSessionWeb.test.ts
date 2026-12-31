@@ -352,7 +352,6 @@ test('候选会话接收网页的插问和手改上限，快捷改间隔保留�
   const { date, window, courts, courtsNeeded } = release.params;
   const steps = [
     { name: 'planBooking', args: { operation: 'new', mode: 'watch', date, window, courts, courtsNeeded, watchText: '帮我捡漏' } },
-    { name: 'explain', args: { topic: 'capability' } },
   ];
   const requests: unknown[] = [];
   const send: typeof fetch = async (_, init) => {
@@ -398,7 +397,7 @@ test('候选会话接收网页的插问和手改上限，快捷改间隔保留�
   assert.equal(page.el('agent-limit').value, '');
   assert.equal(page.el('agent-run').textContent, '挂只探路任务');
   assert.equal(reads, 0);
-  assert.deepEqual(requests, [[{ role: 'user', content: opening }], [{ role: 'user', content: '你能做什么' }]]);
+  assert.deepEqual(requests, [[{ role: 'user', content: opening }]]);
 });
 
 test('追问期间的普通问答不丢失追问上下文', async () => {
@@ -452,4 +451,108 @@ test('输入框提示可以问助手能做什么，底部说明隐私和普通�
   assert.match(dialog, /id="agent-input"[^>]*placeholder="[^"]*你能做什么/);
   assert.equal(dialog.split('你能做什么').length, 2, '只保留一处引导');
   assert.match(dialog, /请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。/);
+});
+
+test('确认卡支持原价回退、多时段单场回退、替换同日等待任务及一键填入主表单且不带入授权', async () => {
+  const waitingTask = {
+    id: 'wait-sat-1', date: '2099-12-19', status: 'waiting', mode: 'release',
+    plan: { windows: [['14:00', '16:00']], courts: ['B7'], courtsNeeded: 1 },
+    releaseAt: Date.parse('2099-12-17'), maxPrice: 50000, logs: [],
+  };
+  const page = await open(true, [waitingTask]);
+  page.run(`patchHTML = (box, html) => { box.innerHTML = html; }; state.tasks = [${JSON.stringify(waitingTask)}]`);
+  const multiDraft = {
+    action: 'release', stadiumId: 2158, expiresAt: Date.parse('2099-12-17'), timing: '测试多时段',
+    params: {
+      date: '2099-12-19', window: ['14:00', '16:00'],
+      windows: [['14:00', '16:00'], ['16:00', '18:00']],
+      zoneFirst: true, courts: ['B7', 'B6'], courtsNeeded: 2, maxPrice: 480,
+      mode: 'release', daysBefore: 2, at: '07:00:00',
+    },
+  };
+  await page.send('周末多时段定时抢', multiDraft);
+  assert.match(page.el('agent-summary').textContent, /14:00–16:00 › 16:00–18:00/);
+  assert.equal(page.el('agent-flex-row').hidden, false);
+
+  // 一键填入主表单：同步参数但主表单不勾选自动建单或扣卡。
+  page.el('agent-fill-form').onclick();
+  assert.equal(page.run('state.mode'), 'schedule');
+  assert.equal(page.el('weekend-plan').checked, true);
+  assert.equal(page.el('weekend-pair').checked, true);
+  assert.equal(page.el('task-date').value, '2099-12-19');
+  assert.equal(page.el('task-max').value, '480');
+  assert.equal(page.el('task-confirm').checked, false);
+  assert.equal(page.el('card-pay').checked, false);
+
+  // 勾选自动建单、扣卡、无卡价按原价回退、单场回退及替换同日等待任务后提交。
+  page.el('agent-auto').checked = true;
+  page.el('agent-auto').onchange();
+  page.el('agent-pay').checked = true;
+  page.el('agent-pay').onchange();
+  assert.equal(page.el('agent-allow-full-row').hidden, false);
+  page.el('agent-allow-full').checked = true;
+  page.el('agent-allow-full').onchange();
+  page.el('agent-limit').value = '360';
+  page.el('agent-flex').checked = true;
+  page.el('agent-flex').onchange();
+  assert.equal(page.el('agent-replace-row').hidden, false);
+  page.el('agent-replace').checked = true;
+  page.el('agent-replace').onchange();
+
+  await page.submit();
+  const submitted = page.requests.at(-1)!;
+  assert.equal(submitted.path, '/api/task');
+  assert.equal(submitted.body.window, undefined, '多时段提交不混带单 window');
+  assert.deepEqual(submitted.body.windows, [['14:00', '16:00'], ['16:00', '18:00']]);
+  assert.equal(submitted.body.zoneFirst, true);
+  assert.equal(submitted.body.allowSingleFallback, true);
+  assert.equal(submitted.body.replaceId, 'wait-sat-1');
+  assert.equal(submitted.body.cardPay, true);
+  assert.equal(submitted.body.allowFullPrice, true);
+  assert.equal(submitted.body.maxCardPayment, 360);
+});
+
+test('sessionStorage 恢复同馆未过期草稿时清空全部授权，会话过期后可一键带入上份条件', async () => {
+  const createWithStorage = async () => {
+    const p = await open();
+    p.run(`globalThis.__mem = {};
+      globalThis.sessionStorage = {
+        getItem: k => globalThis.__mem[k] ?? null,
+        setItem: (k, v) => { globalThis.__mem[k] = String(v); },
+        removeItem: k => { delete globalThis.__mem[k]; },
+      };`);
+    return p;
+  };
+  const tab = await createWithStorage();
+  await tab.send('定时抢场', release);
+  tab.grant();
+  tab.el('agent-max').value = '390';
+  tab.el('agent-max').onchange?.();
+  const savedRaw = tab.run('globalThis.__mem["badminton.agent.state.v1"]');
+  assert.ok(savedRaw);
+  assert.doesNotMatch(savedRaw, /220|agent-pay|cardPay/, '不保存扣卡上限或授权勾选');
+
+  // 模拟同一标签页刷新重载
+  const reloaded = await open();
+  reloaded.run(`globalThis.__mem = { "badminton.agent.state.v1": ${JSON.stringify(savedRaw)} };
+    globalThis.sessionStorage = {
+      getItem: k => globalThis.__mem[k] ?? null,
+      setItem: (k, v) => { globalThis.__mem[k] = String(v); },
+      removeItem: k => { delete globalThis.__mem[k]; },
+    };
+    globalThis.bookingAgent.onReady();`);
+  assert.equal(reloaded.el('agent-card').hidden, false);
+  assert.deepEqual(reloaded.granted(), [], '刷新恢复后授权勾选一律为空');
+  assert.equal(reloaded.el('agent-limit').value, '');
+  assert.ok(reloaded.log.some((line: string) => /已恢复本页未提交方案/.test(line)));
+
+  // 模拟 30 分钟后服务端返回已失效，页面出现一键带入按钮
+  const oldSession = reloaded.run('globalThis.__mem["badminton.agent.state.v1"]') && JSON.parse(savedRaw).session;
+  await reloaded.send('改到周日', { action: 'ask', text: '上一份对话已失效，请点“新对话”后重新说明订场条件。' });
+  assert.equal(reloaded.el('agent-review').hidden, false);
+  assert.equal(reloaded.el('agent-review').textContent, '带入上一份条件重新开始');
+  reloaded.el('agent-review').onclick();
+  assert.match(reloaded.el('agent-input').value, /2099-12-19.*14:00–16:00.*B7、B4.*2 块/);
+  await reloaded.send(reloaded.el('agent-input').value, release);
+  assert.notEqual(reloaded.session(), oldSession, '一键续接开启全新会话标识');
 });

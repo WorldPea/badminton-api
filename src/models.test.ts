@@ -318,3 +318,30 @@ test('询问能力时只读取一次模型响应，误选场馆工具不会展�
   assert.equal((await query('{}', '')).status, 400);
   assert.equal(clones, 0);
 });
+
+test('thinking 配置可显式为第三方兼容网关关闭或开启思考模式，非法取值拒绝', async t => {
+  const { save, core } = await project(t);
+  save({ ...main, thinking: 'invalid' });
+  assert.throws(() => core.loadAgentSettings(), coreError);
+
+  const bodies: any[] = [];
+  const send: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ finish_reason: 'tool_calls', message: {
+      tool_calls: [{ id: 'c1', type: 'function', function: { name: 't', arguments: '{}' } }],
+    } }] });
+  };
+  const session = {
+    instructions: 'test',
+    tools: () => [{ type: 'function' as const, function: { name: 't', description: 'd', parameters: { type: 'object' as const, properties: {}, required: [], additionalProperties: false as const } } }],
+    execute: async () => ({ reply: 'ok' }),
+  };
+
+  // 第三方域名显式设 disabled 时下发 thinking: { type: 'disabled' }
+  await core.runAgent(core.agentSettings({ ...main, thinking: 'disabled' }), [{ role: 'user', content: 'hi' }], session, { send });
+  assert.deepEqual(bodies.at(-1).thinking, { type: 'disabled' });
+
+  // DeepSeek 官方域名显式设 enabled 时不下发禁用参数
+  await core.runAgent(core.agentSettings({ baseUrl: 'https://api.deepseek.com', model: 'deepseek-reasoner', apiKey: 'k', thinking: 'enabled' }), [{ role: 'user', content: 'hi' }], session, { send });
+  assert.equal(bodies.at(-1).thinking, undefined);
+});

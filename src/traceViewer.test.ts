@@ -109,6 +109,26 @@ test('parseTraceLine 严格按白名单提取字段，丢弃所有未知字段�
   });
   assert.doesNotMatch(JSON.stringify(modelEvent), /private-model|sk-should-drop|sk-leak|私密|filePath|totalTokens/);
 
+  const diagEvent = parseTraceLine(JSON.stringify({
+    requestId: 'req-001',
+    at: '2026-12-22T02:30:01.200Z',
+    ms: 15,
+    type: 'model',
+    round: 1,
+    outcome: 'unavailable',
+    status: 429,
+    reason: 'http_status',
+  }));
+  assert.equal(diagEvent?.type === 'model' && diagEvent.status, 429);
+  assert.equal(diagEvent?.type === 'model' && diagEvent.reason, 'http_status');
+  // 非法 status 或未列入白名单的 reason 均被拒绝
+  assert.equal(parseTraceLine(JSON.stringify({
+    requestId: 'req-001', at: '2026-12-22T02:30:01.200Z', ms: 15, type: 'model', round: 1, outcome: 'unavailable', status: 999,
+  })), null);
+  assert.equal(parseTraceLine(JSON.stringify({
+    requestId: 'req-001', at: '2026-12-22T02:30:01.200Z', ms: 15, type: 'model', round: 1, outcome: 'bad_reply', reason: 'private-leak',
+  })), null);
+
   // tool 事件丢弃 usage 与 rounds，request 事件允许 rounds=0 且丢弃 tool/usage
   const toolEvent = parseTraceLine(JSON.stringify({
     requestId: 'req-001',

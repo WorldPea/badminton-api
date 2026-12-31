@@ -2,7 +2,7 @@ import { chooseTool, chooseToolOrText, defaultBadReply, hasSensitive, maxContent
 import { runForModel } from './permission.ts';
 import { localTrace, startTrace } from './trace.ts';
 import type {
-  AgentMessage, AgentSession, AgentSettings, ToolCall, TraceOutcome, TraceSink, TraceUsage,
+  AgentMessage, AgentSession, AgentSettings, ToolCall, TraceOutcome, TraceReason, TraceSink, TraceUsage,
 } from './types.ts';
 
 const errors = {
@@ -63,20 +63,33 @@ export async function runAgent<Reply, Name extends string = string>(
 
       failure = 'unavailable';
       let usage: TraceUsage | undefined;
+      let status: number | undefined;
+      let reason: TraceReason | undefined;
       const endModel = start();
       // 查过数据之后必须继续选工具，自然语言答复只在首轮开放。
       const choose = round === 0 && session.onText ? chooseToolOrText : chooseTool;
       let choice: ToolCall<Name> | { text: string };
       try {
         choice = await choose(settings, messages, tools, cancel, send, { badReply, unavailable, strictToolReply: session.strictToolReply }, reported => {
-          failure = 'bad_reply';
-          usage = reported;
+          if (reported.usage !== undefined) usage = reported.usage;
+          if (reported.status !== undefined) status = reported.status;
+          if (reported.reason !== undefined) reason = reported.reason;
+          if (!reported.status && reported.reason !== 'network' && reported.reason !== 'invalid_body') failure = 'bad_reply';
         }, session.onPartial);
         signal?.throwIfAborted();
         if (deadline.aborted) throw new AgentLoopError('timeout');
-        if (!('text' in choice) && ids.has(choice.id)) throw new Error(badReply);
+        if (!('text' in choice) && ids.has(choice.id)) {
+          reason = 'duplicate_id';
+          throw new Error(badReply);
+        }
       } catch (error) {
-        endModel({ type: 'model', round: rounds, outcome: failure = outcome(), usage });
+        failure = outcome();
+        const isFailureWithDiag = failure === 'unavailable' || failure === 'bad_reply';
+        endModel({
+          type: 'model', round: rounds, outcome: failure, usage,
+          ...(isFailureWithDiag && status !== undefined ? { status } : {}),
+          ...(isFailureWithDiag && reason !== undefined ? { reason } : {}),
+        });
         throw error;
       }
       if ('text' in choice) {

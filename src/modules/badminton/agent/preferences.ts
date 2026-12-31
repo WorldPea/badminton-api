@@ -47,7 +47,17 @@ export function loadPreferences(file: string | URL = new URL('../../../../prefer
   return preferences;
 }
 
-const phrase = /按照?(?:我(?:平时)?的习惯|平时的习惯|(?:我的)?老规矩)/g;
+/** 判断本机是否已配置合法的常用订场习惯，不抛出异常也不回显内容。 */
+export function hasValidPreferences(file?: string | URL): boolean {
+  try {
+    const loaded = loadPreferences(file);
+    return Boolean(loaded && Object.keys(loaded).length > 0);
+  } catch {
+    return false;
+  }
+}
+
+const phrase = /按照?(?:我(?:平时|常用)?的习惯|(?:平时|常用)的(?:订场)?习惯|平时那样|常用配置|(?:我的)?老规矩)/g;
 const item = '[ABV]\\s?(?:\\d{1,2}(?!\\d)|区)';
 const list = `${item}(?:[\\s、和与及/]{0,3}${item})*`;
 const exclusions = [

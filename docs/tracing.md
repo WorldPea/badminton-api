@@ -10,7 +10,7 @@
 AGENT_TRACE=1 npm run serve
 ```
 
-事件按 UTC 日期追加到 `data/agent-traces/YYYY-MM-DD.jsonl`，每行一个 JSON 对象，新文件仅本人可读写。该目录随 `data/` 被 Git 忽略。程序不会自动清理，不需要时直接删除文件。
+事件按 UTC 日期追加到 `data/agent-traces/YYYY-MM-DD.jsonl`，每行一个 JSON 对象，新文件仅本人可读写。该目录随 `data/` 被 Git 忽略。跨日写入时会自动清理超过 30 天的旧 `.jsonl` 追踪文件，不需要时也可直接删除文件。
 
 `bash scripts/pack.sh --full` 会打包整个 `data/`，其中包括追踪文件。`npm test` 和 `node --test` 运行时不写本机追踪文件，设置了 `AGENT_TRACE=1` 也一样，模拟请求不会混入记录。直接用 `node src/xxx.test.ts` 运行单个测试时没有这层保护，请使用 `node --test`。
 
@@ -30,6 +30,7 @@ AGENT_TRACE=1 npm run serve
 | `round`、`rounds` | 当前轮次（从 1 开始）、请求已进入的轮数 |
 | `tool` | 通过本轮白名单校验的工具名。模型回复不合格时没有此字段。追踪器将格式异常或疑似含敏感信息的名称记为 `unknown` |
 | `usage` | 模型服务返回的输入、输出 token 数。未返回或格式不对时省略 |
+| `status`、`reason` | 仅在 `model` 步失败时出现：`status` 为非 2xx 的 HTTP 状态码（100–599），`reason` 为白名单诊断分类（如 `http_status`、`network`、`unlisted_tool`、`extra_arg`、`multi_tool` 等） |
 | `outcome` | 结果分类，见下表 |
 
 | `outcome` | 含义 |

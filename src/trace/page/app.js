@@ -14,6 +14,20 @@
     incomplete: { label: '未结束', tone: 'info' },
   };
 
+  const REASON_LABELS = {
+    network: '网络连接失败',
+    http_status: '上游 HTTP 异常',
+    invalid_body: '响应体无法解析',
+    empty_choice: '缺少有效候选',
+    mixed_content: '工具夹带正文',
+    multi_tool: '多工具并行调用',
+    invalid_call: '工具结构/JSON 无效',
+    unlisted_tool: '未开放工具',
+    extra_arg: '夹带未声明参数',
+    duplicate_id: '重复调用 ID',
+    invalid_text: '文本未过基础校验',
+  };
+
   const NO_TOOL_VALUE = '__none__';
 
   const el = {
@@ -539,6 +553,10 @@
           const inTok = formatToken(step.usage ? step.usage.inputTokens : undefined);
           const outTok = formatToken(step.usage ? step.usage.outputTokens : undefined);
           sub.append(node('span', '', `Token：输入 ${inTok} / 输出 ${outTok}`));
+          const diagParts = [];
+          if (typeof step.status === 'number') diagParts.push(`HTTP ${step.status}`);
+          if (step.reason) diagParts.push(`${REASON_LABELS[step.reason] || step.reason} (${step.reason})`);
+          if (diagParts.length) sub.append(node('span', '', `诊断：${diagParts.join(' · ')}`));
         }
 
         item.append(top, bar, sub);

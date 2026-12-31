@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { selectProfile } from './models.ts';
-import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ToolCall, TraceUsage } from './types.ts';
+import type { AgentMessage, AgentSettings, FunctionTool, JsonObject, ThinkingMode, ToolCall, TraceReason, TraceUsage } from './types.ts';
 
 const file = new URL('../../agent.local.json', import.meta.url);
 const unavailable = '助手暂时不可用，请稍后再试。';
@@ -14,9 +14,10 @@ export function hasSensitive(content: string) {
 }
 
 export function agentSettings(raw: JsonObject): AgentSettings {
-  const { baseUrl, model, apiKey = '' } = raw;
+  const { baseUrl, model, apiKey = '', thinking } = raw;
   if (typeof baseUrl !== 'string' || !URL.canParse(baseUrl) || typeof model !== 'string' ||
       !model.trim() || typeof apiKey !== 'string' || /[\r\n]/.test(apiKey.trim())) throw new Error(unavailable);
+  if (thinking !== undefined && thinking !== 'disabled' && thinking !== 'enabled') throw new Error(unavailable);
   const url = new URL(baseUrl);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (url.username || url.password || url.search || url.hash ||
@@ -24,7 +25,9 @@ export function agentSettings(raw: JsonObject): AgentSettings {
   const path = url.pathname.replace(/\/+$/, '');
   url.pathname = path.endsWith('/chat/completions') ? path : path + '/chat/completions';
   if (!local && !apiKey.trim()) throw new Error(unavailable);
-  return { url, model: model.trim(), apiKey: apiKey.trim() };
+  const resolved: AgentSettings = { url, model: model.trim(), apiKey: apiKey.trim() };
+  if (thinking !== undefined) resolved.thinking = thinking as ThinkingMode;
+  return resolved;
 }
 
 /** moduleId 只能由服务端代码写定，不能取自请求内容。省略时使用默认配置。 */
@@ -46,7 +49,8 @@ function tokenUsage(raw: any): TraceUsage | undefined {
 }
 
 type ReplyPolicy = { badReply: string; unavailable?: string; strictToolReply?: boolean };
-type OnResponse = (usage?: TraceUsage) => void;
+export type ModelDiagnostics = { usage?: TraceUsage; status?: number; reason?: TraceReason };
+type OnResponse = (diag: ModelDiagnostics) => void;
 
 /** 流式响应的总长度上限。正文最多 800 字，其余主要是每段的外层字段和不使用的思考内容。 */
 const maxStreamLength = 4_000_000;
@@ -127,18 +131,26 @@ async function requestChoice<Name extends string>(
   settings: AgentSettings, messages: AgentMessage<Name>[], tools: FunctionTool<Name>[], toolChoice: 'required' | 'auto',
   signal: AbortSignal, send: typeof fetch, errors: ReplyPolicy, onResponse?: OnResponse, onText?: (text: string) => void,
 ): Promise<any> {
-  const { url, model, apiKey } = settings;
-  // DeepSeek 的思考模式不支持强制选工具。其他兼容服务不传专有参数。
-  const extra = url.hostname === 'api.deepseek.com' ? { thinking: { type: 'disabled' } } : {};
+  const { url, model, apiKey, thinking } = settings;
+  // DeepSeek 等推理模型的思考模式常不支持强制选工具。支持显式配置 thinking: "disabled" 适配任意兼容网关。
+  const disableThinking = thinking ? thinking === 'disabled' : url.hostname === 'api.deepseek.com';
+  const extra = disableThinking ? { thinking: { type: 'disabled' } } : {};
   let choice;
   let usage;
+  let diagStatus: number | undefined;
+  let diagReason: TraceReason = 'network';
   try {
     const res = await send(url, {
       method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) },
       body: JSON.stringify({ model, messages, tools, tool_choice: toolChoice, stream: Boolean(onText), ...extra }),
     });
-    if (!res.ok) throw new Error();
+    if (!res.ok) {
+      if (Number.isInteger(res.status) && res.status >= 100 && res.status <= 599) diagStatus = res.status;
+      diagReason = 'http_status';
+      throw new Error();
+    }
+    diagReason = 'invalid_body';
     // 有些服务会忽略 stream，直接返回完整的 JSON。
     if (onText && res.body && /^text\/event-stream\b/i.test(res.headers.get('content-type') ?? '')) {
       const streamed = await readStream(res.body, onText);
@@ -151,10 +163,11 @@ async function requestChoice<Name extends string>(
       usage = tokenUsage(body.usage);
     }
   } catch {
+    onResponse?.({ status: diagStatus, reason: diagReason });
     throw new Error(errors.unavailable ?? unavailable);
   }
   // 先于协议校验上报，格式不合格的回复也已消耗 token。
-  onResponse?.(usage);
+  onResponse?.({ usage });
   return choice;
 }
 
@@ -173,33 +186,42 @@ export class UnlistedToolError extends Error {
 }
 
 /** 只接受一个本轮开放的工具。这里检查字段名，参数值交给各业务分支校验。 */
-function readCall<Name extends string>(choice: any, tools: FunctionTool<Name>[], { badReply, strictToolReply }: ReplyPolicy): ToolCall<Name> {
+function readCall<Name extends string>(
+  choice: any, tools: FunctionTool<Name>[], { badReply, strictToolReply }: ReplyPolicy, onBad?: (reason: TraceReason) => void,
+): ToolCall<Name> {
+  const reject = (reason: TraceReason, err?: Error): never => {
+    onBad?.(reason);
+    throw err ?? new Error(badReply);
+  };
+  if (!choice) return reject('empty_choice');
   if (strictToolReply) {
     const { role = 'assistant', content, refusal, function_call } = choice?.message ?? {};
-    if (role !== 'assistant' || refusal != null || function_call != null || (content != null && content !== '')) throw new Error(badReply);
+    if (role !== 'assistant' || refusal != null || function_call != null || (content != null && content !== ''))
+      return reject('mixed_content');
   }
   const calls = choice?.message?.tool_calls;
-  if ((choice?.finish_reason && choice.finish_reason !== 'tool_calls') ||
-      !Array.isArray(calls) || calls.length !== 1) throw new Error(badReply);
+  if (choice?.finish_reason && choice.finish_reason !== 'tool_calls') return reject('invalid_call');
+  if (!Array.isArray(calls) || calls.length === 0) return reject('empty_choice');
+  if (calls.length !== 1) return reject('multi_tool');
   const call = calls[0];
   const fn = call?.function;
   if (call?.type !== 'function' || typeof call.id !== 'string' || !call.id.trim() ||
-      typeof fn?.arguments !== 'string' || fn.arguments.length > 4096) throw new Error(badReply);
+      typeof fn?.arguments !== 'string' || fn.arguments.length > 4096) return reject('invalid_call');
   let args: JsonObject;
   try {
     args = JSON.parse(fn.arguments);
   } catch {
-    throw new Error(badReply);
+    return reject('invalid_call');
   }
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error(badReply);
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return reject('invalid_call');
   const keys = Object.keys(args);
   const tool = tools.find(t => t.function.name === fn.name);
   if (!tool) {
-    if (typeof fn.name === 'string' && !keys.length) throw new UnlistedToolError(badReply, fn.name);
-    throw new Error(badReply);
+    if (typeof fn.name === 'string' && !keys.length) return reject('unlisted_tool', new UnlistedToolError(badReply, fn.name));
+    return reject('unlisted_tool');
   }
   const allowed = tool.function.parameters.properties;
-  if (keys.some(k => !Object.hasOwn(allowed, k))) throw new Error(badReply);
+  if (keys.some(k => !Object.hasOwn(allowed, k))) return reject('extra_arg');
   return {
     id: call.id, name: tool.function.name, args,
     message: {
@@ -228,11 +250,14 @@ function endsInsideKey(text: string, apiKey: string): boolean {
 }
 
 /** 只接受正常结束的纯文本。 */
-function readText({ finish_reason, message }: any, apiKey: string, badReply: string): string {
+function readText({ finish_reason, message }: any, apiKey: string, badReply: string, onBad?: (reason: TraceReason) => void): string {
   const { role = 'assistant', content, refusal, function_call } = message;
   const text = typeof content === 'string' ? content.trim() : '';
   if ((finish_reason && finish_reason !== 'stop') || role !== 'assistant' || refusal || function_call ||
-      !acceptable(text, apiKey)) throw new Error(badReply);
+      !acceptable(text, apiKey)) {
+    onBad?.('invalid_text');
+    throw new Error(badReply);
+  }
   return text;
 }
 
@@ -242,7 +267,7 @@ export async function chooseTool<Name extends string>(
   signal: AbortSignal, send: typeof fetch, errors: ReplyPolicy, onResponse?: OnResponse,
 ): Promise<ToolCall<Name>> {
   const choice = await requestChoice(settings, messages, tools, 'required', signal, send, errors, onResponse);
-  return readCall(choice, tools, errors);
+  return readCall(choice, tools, errors, reason => onResponse?.({ reason }));
 }
 
 /**
@@ -260,6 +285,6 @@ export async function chooseToolOrText<Name extends string>(
   const calls = choice?.message?.tool_calls;
   // 没有调用时，兼容服务可能省略该字段，也可能返回 null 或空数组。
   const noCalls = calls == null || (Array.isArray(calls) && !calls.length);
-  if (choice?.message && noCalls) return { text: readText(choice, settings.apiKey, errors.badReply) };
-  return readCall(choice, tools, errors);
+  if (choice?.message && noCalls) return { text: readText(choice, settings.apiKey, errors.badReply, reason => onResponse?.({ reason })) };
+  return readCall(choice, tools, errors, reason => onResponse?.({ reason }));
 }

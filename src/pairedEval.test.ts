@@ -172,10 +172,10 @@ test('真实对照注入假 SSE 服务，固定采样且按完整事件统计用
         { headers: { 'content-type': 'text/event-stream' } });
     },
   });
-  assert.deepEqual(calls.map(body => body.stream), [true, false, true]);
+  assert.deepEqual(calls.map(body => body.stream), [true, true]);
   for (const body of calls)
     assert.deepEqual([body.model, body.temperature, body.top_p], [pairedModel, 0, 1]);
-  assert.equal(report.tokens.returned.total, 40);
+  assert.equal(report.tokens.returned.total, 30);
   assert.equal(report.summary.plan.attempts, 1);
   assert.equal(report.summary.legacy.attempts, 1);
   assert.equal(report.summary.plan.passedThrough, 0);

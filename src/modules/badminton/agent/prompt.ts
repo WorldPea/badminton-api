@@ -3,6 +3,7 @@ import { addDays, formatMs } from '../../../shared/time.ts';
 import type { AgentConfig } from './types.ts';
 
 export const badReply = '未能识别订场需求，请补充日期、整点时段、场地顺序和块数。';
+export const futurePrice = '定时和捡漏任务不能持续按卡价筛选。要先查本次卡价，还是仅按原价上限准备任务？';
 
 export const questions = {
   action: '你想先试算、立即订场、定时开抢，还是挂捡漏任务？',

@@ -257,12 +257,18 @@
             <div id="agent-summary"></div>
             <label>整单原价上限（元）<input id="agent-max" type="number" min="0.01" step="0.01" /></label>
             <label class="check" id="agent-auto-row"><input type="checkbox" id="agent-auto" /> 允许本次任务自动建单</label>
+            <label class="check" id="agent-flex-row" hidden><input type="checkbox" id="agent-flex" /> 优先两块，凑不够允许订一块（单场限额减半）</label>
+            <label class="check" id="agent-replace-row" hidden><input type="checkbox" id="agent-replace" /> <span id="agent-replace-label">替换同日等待中的原任务</span></label>
             <label class="check" id="agent-fast-row"><input type="checkbox" id="agent-fast" /> 极速模式（跳过前置校验）</label>
             <label class="check" id="agent-pay-row"><input type="checkbox" id="agent-pay" /> 允许本次建单后自动扣储值卡</label>
             <label id="agent-limit-row">最高扣卡金额（元）<input id="agent-limit" type="number" min="0.01" step="0.01" /></label>
+            <label class="check" id="agent-allow-full-row" hidden><input type="checkbox" id="agent-allow-full" /> 无合格卡价时允许按原价建待付款单</label>
             <div class="hint" id="agent-policy"></div>
             <div role="alert" id="agent-error"></div>
-            <button type="button" id="agent-run" class="primary"></button>
+            <div class="agent-card-actions">
+              <button type="button" id="agent-run" class="primary"></button>
+              <button type="button" id="agent-fill-form" class="ghost">填入主表单</button>
+            </div>
           </form>
           <div class="hint" id="agent-progress" role="status"></div>
         </div>
@@ -270,7 +276,10 @@
       </div>
       <form id="agent-compose">
         <div class="agent-tools">
-          <button type="button" id="agent-tasks" class="small ghost">查看当前任务</button>
+          <div class="agent-tool-btns">
+            <button type="button" id="agent-tasks" class="small ghost">查看当前任务</button>
+            <button type="button" id="agent-pref" class="small ghost" hidden>按常用习惯</button>
+          </div>
           <span class="hint">Enter 发送 · Shift+Enter 换行</span>
         </div>
         <div class="agent-editor">
