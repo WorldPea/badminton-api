@@ -4,9 +4,9 @@
 
 ## 新旧助手如何选择
 
-阶段 6「对照评测与受控切换」将网页与[配对评测](evals.md#新旧助手配对)统一到 [createBookingAssistant](../src/modules/badminton/agent/assistant.ts)。默认仍是旧助手。两版向网页返回相同的动作和确认卡，不增加接口。一次请求只用一版，候选报错也不交给旧版重试。
+阶段 6「对照评测与受控切换」将网页与[配对评测](evals.md#新旧助手配对)统一到 [createBookingAssistant](../src/modules/badminton/agent/assistant.ts)。完成双集真实模型配对验收后，默认已切换为多轮规划助手 `plan`，并保留旧助手 `legacy` 作为回退开关。两版向网页返回相同的动作和确认卡，不增加接口。一次请求只用一版，新版报错也不交给旧版重试。
 
-[订场模块](../src/modules/badminton/index.ts)在创建时读取进程变量 `BADMINTON_ASSISTANT`。只有值为 `plan` 时，带合法会话标识的新对话才走多轮候选。未设置或其他值都用 `legacy`。无会话标识的旧客户端始终沿用原无状态协议。启动时记录选用的版本，运行中不热切换。
+[订场模块](../src/modules/badminton/index.ts)在创建时读取进程变量 `BADMINTON_ASSISTANT`。未设置或其他值默认走 `plan`（带合法会话标识的新对话走多轮规划助手）；仅在显式设置为 `legacy` 时回退旧助手。无会话标识的旧客户端始终沿用原无状态协议。启动时记录选用的版本，运行中不热切换。
 
 [切换和回退步骤](transaction.md#切换助手与回退)需要另行授权。离线命令不会改变服务的入口。
 

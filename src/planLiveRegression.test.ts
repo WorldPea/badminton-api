@@ -203,3 +203,50 @@ test('不能替用户决定条件捡漏的缺口、时刻、金额或额外动�
     assert.deepEqual(f.calls, { model: 1, matrix: [], quote: 0 });
   }
 });
+
+test('明确同时订多天时无论模型选 planBooking 还是误追问，都确定性提示不支持且不查场，非法授权字段仍拒绝', async () => {
+  const multiDay = '周六和周日两天下午两点到四点，B7、B6 两块，帮我订';
+  for (const text of [
+    multiDay,
+    multiDay.replace('周六和周日', '周六周日'),
+    '明天和后天都要 14 到 16 点，帮我订 B7、B6 两块',
+  ]) {
+    for (const output of [
+      plan({ ...direct, date: undefined }),
+      plan(direct),
+      { name: 'ask', args: { field: 'date' } },
+      { name: 'ask', args: { field: 'courtsNeeded' } },
+    ]) {
+      const f = fixture('book-basic');
+      const reply = await f.say(text, output);
+      assert.deepEqual(reply, { action: 'ask', text: questions.unsupported }, `${text} :: ${JSON.stringify(output)}`);
+      assert.deepEqual(f.calls, { model: 1, matrix: [], quote: 0 });
+    }
+  }
+  const f = fixture('book-basic');
+  await assert.rejects(f.say(multiDay, plan({ ...direct, confirm: true })), /未能识别订场需求/);
+  assert.deepEqual(f.calls, { model: 1, matrix: [], quote: 0 });
+});
+
+test('备选日期、单日纠正、同日多时段备选与提前两天抢场不被误判为同时订多天', async () => {
+  const baseText = '周六和周日两天下午两点到四点，B7、B6 两块，帮我订';
+  for (const datePhrase of [
+    '周六或周日', '周六和周日任选一天', '周六和周日哪个有空就订哪个', '不是周日，是周六', '周六和周日都没空，改周五', '再过两天', '12月26号（周六）',
+  ]) {
+    const f = fixture('book-basic');
+    const reply = await f.say(baseText.replace('周六和周日两天', datePhrase), { name: 'ask', args: { field: 'date' } });
+    assert.ok(reply.action === 'ask' && reply.text !== questions.unsupported, datePhrase);
+  }
+  const multiWindow = fixture('book-basic');
+  const watchReply = await multiWindow.say(
+    '周六 14 到 16 点、16 到 18 点按顺序捡漏 B7、B6 两块',
+    plan({ operation: 'new', mode: 'watch', date: '2026-12-26', windows: [['14:00', '16:00'], ['16:00', '18:00']], courts: ['B7', 'B6'], courtsNeeded: 2, watchText: '捡漏' }),
+  );
+  assert.equal(watchReply.action, 'watch');
+  const release = fixture('book-basic');
+  const releaseReply = await release.say(
+    '周六下午两点到四点 B7、B6 两块，提前两天早上 7 点帮我定时抢',
+    plan({ operation: 'new', mode: 'release', date: '2026-12-26', window: ['14:00', '16:00'], courts: ['B7', 'B6'], courtsNeeded: 2, daysBefore: 2, at: '07:00', releaseText: '帮我定时抢' }),
+  );
+  assert.equal(releaseReply.action, 'release');
+});

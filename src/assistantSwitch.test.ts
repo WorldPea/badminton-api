@@ -81,18 +81,18 @@ test('旧版、候选失败和回退依次隔离，任务只恢复一次，订�
   });
   const url = new URL('http://localhost/');
   let previousId: string | undefined;
-  for (const [i, version] of [undefined, 'plan', 'legacy'].entries()) {
+  for (const [i, version] of ['legacy', undefined, 'legacy'].entries()) {
     if (!version) delete process.env.BADMINTON_ASSISTANT;
     else process.env.BADMINTON_ASSISTANT = version;
     const mod = createBadmintonModule();
     const runtime = mod.prepare!();
     // 改动环境变量不能在同一服务里悄悄换协议。
-    process.env.BADMINTON_ASSISTANT = version === 'plan' ? 'legacy' : 'plan';
+    process.env.BADMINTON_ASSISTANT = version === 'legacy' ? 'plan' : 'legacy';
     const send = (messages: unknown[], session: string) => mod.reply(messages, session) as Promise<AgentReply>;
     const route = (key: string, fields: Record<string, unknown>) => mod.routes![key](fields, url);
     runtime.start();
     try {
-      const candidate = version === 'plan';
+      const candidate = version !== 'legacy';
       result = () => candidate ? call('planBooking', watch) : call('prepareWatchTask', plan);
       if (previousId) {
         const stale = await send([...history, change], previousId);

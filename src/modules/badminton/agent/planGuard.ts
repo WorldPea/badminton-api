@@ -5,7 +5,7 @@ import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
 import { plain, preferencePlan, readCourts, separateCourtExclusions, startsOver, takeExclusions, usesPreferences, type Preferences } from './preferences.ts';
 import { questions } from './prompt.ts';
-import { checkFirst, numberOf, priceQuestion, readRequest, unsureNote, type Request } from './semantics.ts';
+import { checkFirst, multipleDays, numberOf, priceQuestion, readRequest, unsureNote, type Request } from './semantics.ts';
 import type { AgentConfig, AgentOptions, AgentReply, BookingDraft, Inventory, ViewAction, Workflow } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
@@ -461,6 +461,7 @@ export function checkPlan(
   if (plan.operation !== 'new' || plan.useSelected || plan.clearFields) return '当前没有可修改的草稿，请重新说明订场条件。';
   if (plan.window !== undefined && plan.windows !== undefined) return questions.window;
   const raw = plain(original);
+  if (!discussing.test(raw) && multipleDays(raw)) return questions.unsupported;
   const text = plan.mode === 'book' ? bookingConditions(raw) : raw;
   const gaps = [...text.matchAll(gap)].map(match => numberOf(match[1]));
   const flow = readWorkflow(messages(text));

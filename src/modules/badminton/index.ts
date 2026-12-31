@@ -194,7 +194,7 @@ async function reply(assistant: ReturnType<typeof createBookingAssistant>, messa
 }
 
 export function createBadmintonModule(): BusinessModule {
-  const version = process.env.BADMINTON_ASSISTANT === 'plan' ? 'plan' : 'legacy';
+  const version = process.env.BADMINTON_ASSISTANT === 'legacy' ? 'legacy' : 'plan';
   const assistant = createBookingAssistant(version);
   let scheduler: Scheduler;
   function prepare() {

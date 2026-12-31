@@ -439,23 +439,30 @@ const span = `(?<![\\d.:/-])(${period})?\\s*(${hour})\\s*(${unit})?\\s*(?:[-–�
   `\\s*(?:(${unit})|(?!\\s*(?:[块片个元人天月日号折次秒分%]|场(?!地))))`;
 const moment = `(${period})?\\s*(${hour})\\s*(${unit})`;
 
+const multiAlternative = /或|还是|选一|挑一|择一|其中|任[选一意]|都[行可]|均可|哪[天个]|同一天|没空|不行|不是|举例|比如|假设|如果我说/;
+
+function pairedTerms(text: string, pattern: string): boolean {
+  const parts = [...text.matchAll(new RegExp(pattern, 'g'))];
+  return parts.some((part, i) => {
+    const next = parts[i + 1];
+    if (!next || part[0].trim() === next[0].trim()) return false;
+    const join = text.slice(part.index + part[0].length, next.index).trim();
+    const after = text.slice(next.index + next[0].length).trimStart();
+    return /^(?:和|与|及|、|还有|以及)$/.test(join) ||
+      (!join && /^(?:[两2]天(?!后)|都要|各订|分别)/.test(after));
+  });
+}
+
+/** 只拦截明确并列的多个日期。二选一、改口或举例不代表同时订多天，也不影响同日备选多时段。 */
+export function multipleDays(message: string): boolean {
+  const text = plain(message);
+  return !correcting.test(text) && !multiAlternative.test(text) && pairedTerms(text, day);
+}
+
 /** 只拦截明确并列的日期或时段。一个日期有多种解释、备选或改口都不代表要订多次。 */
 export function multipleSlots(message: string): boolean {
   const text = plain(message);
-  if (correcting.test(text) || /或|还是|选一|挑一|择一|其中|任[选一意]|都[行可]|均可|哪[天个]|同一天|没空|不行|不是|举例|比如|假设|如果我说/.test(text))
-    return false;
-  const together = (pattern: string) => {
-    const parts = [...text.matchAll(new RegExp(pattern, 'g'))];
-    return parts.some((part, i) => {
-      const next = parts[i + 1];
-      if (!next || part[0].trim() === next[0].trim()) return false;
-      const join = text.slice(part.index + part[0].length, next.index).trim();
-      const after = text.slice(next.index + next[0].length).trimStart();
-      return /^(?:和|与|及|、|还有|以及)$/.test(join) ||
-        (!join && /^(?:[两2]天(?!后)|都要|各订|分别)/.test(after));
-    });
-  };
-  return together(day) || together(span);
+  return !correcting.test(text) && !multiAlternative.test(text) && (pairedTerms(text, day) || pairedTerms(text, span));
 }
 
 export function numberOf(text: string): number {

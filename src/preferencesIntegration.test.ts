@@ -15,10 +15,16 @@ const trigger = '按老规矩周六捡漏';
 
 /** 只在临时副本加载订场模块。用捡漏草稿验证条件，无需场馆凭据。 */
 async function fixture(t: TestContext) {
+  const prevAssistant = process.env.BADMINTON_ASSISTANT;
+  process.env.BADMINTON_ASSISTANT = 'legacy';
   // 周二。“周六”“周一”按这一天推算，不随运行日期变化。
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2099-12-15T10:00:00+08:00') });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-preferences-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    if (prevAssistant === undefined) delete process.env.BADMINTON_ASSISTANT;
+    else process.env.BADMINTON_ASSISTANT = prevAssistant;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   fs.cpSync(import.meta.dirname, path.join(root, 'src'), { recursive: true, filter: f => !f.endsWith('.test.ts') });
   const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
   write('package.json', { type: 'module' });

@@ -439,6 +439,12 @@ test('会话只保存选场条件和选中场号，不含库存、报价或授�
 });
 
 test('HTTP 入口按请求头隔离会话，旧客户端和笔记模块不受影响', async t => {
+  const prevAssistant = process.env.BADMINTON_ASSISTANT;
+  process.env.BADMINTON_ASSISTANT = 'legacy';
+  t.after(() => {
+    if (prevAssistant === undefined) delete process.env.BADMINTON_ASSISTANT;
+    else process.env.BADMINTON_ASSISTANT = prevAssistant;
+  });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-session-'));
   const src = path.join(dir, 'src');
   fs.cpSync(import.meta.dirname, src, { recursive: true, filter: f => !f.endsWith('.test.ts') });

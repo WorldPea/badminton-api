@@ -6,7 +6,7 @@ import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
 import { plain, preferencePlan, startsOver, usesPreferences, type Preferences } from './preferences.ts';
 import { questions } from './prompt.ts';
-import { numberOf, priceQuestion, readChange, readRequest, unsureNote } from './semantics.ts';
+import { multipleDays, numberOf, priceQuestion, readChange, readRequest, unsureNote } from './semantics.ts';
 import type { AgentConfig, AgentOptions } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
@@ -68,6 +68,7 @@ export function updatePlan(
   // 追问待补条件中途，模型误填 new 且用户未说重新开始时，按补充继续合并，避免中断追问。
   const fresh = input.operation === 'new' && (!missing || startsOver(text));
   if (unsupportedTarget.test(text)) return questions.unsupported;
+  if (!discussing.test(text) && multipleDays(text)) return questions.unsupported;
   if (!fresh && !previous) return '当前没有有效草稿，请重新说明订场条件。';
   if (fresh && previous && !startsOver(text)) return '要修改原方案还是重新开始？请说明要变更的条件。';
   if (!fresh && startsOver(text)) return questions.action;

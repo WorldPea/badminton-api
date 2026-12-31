@@ -49,9 +49,15 @@ test('逐项按 本次要求、排除、习惯 的顺序取值，后说的覆盖
 
 /** 在临时副本中加载订场模块，时间固定为 2026-12-22 周二。模型、偏好和会话都是虚构的，捡漏草稿不需要场馆凭据。 */
 test('模块对话中补日期、回答追问时沿用习惯，出方案、改口、会话失效或新对话后停止', async t => {
+  const prevAssistant = process.env.BADMINTON_ASSISTANT;
+  process.env.BADMINTON_ASSISTANT = 'legacy';
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T10:30:00+08:00') });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preferences-continuity-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => {
+    if (prevAssistant === undefined) delete process.env.BADMINTON_ASSISTANT;
+    else process.env.BADMINTON_ASSISTANT = prevAssistant;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   fs.cpSync(import.meta.dirname, path.join(root, 'src'), { recursive: true, filter: f => !f.endsWith('.test.ts') });
   const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
   write('package.json', { type: 'module' });

@@ -15,6 +15,9 @@ import { safeAnswer } from './modules/badminton/agent/textGuard.ts';
  * 在临时目录里启动真实 HTTP 入口。模型是本机随机端口上的假服务，场馆接口换成假对象，不访问外部。
  */
 const plan = { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2, maxPrice: 400 };
+const watchPlan = { operation: 'new', mode: 'watch', ...plan, watchText: '捡漏' };
+const previewPlan = { operation: 'new', mode: 'preview', ...plan, maxPrice: undefined };
+const modifyDate = { operation: 'modify', date: '2099-12-26' };
 const opening = '2099-12-19 14-16 点，按 B7、B4 要两块，原价不超过 400 元，捡漏';
 const question = '捡漏是什么';
 const answer = '捡漏会按间隔反复查询别人退出的场地。直到截止时间为止！要不要我准备一份方案？';
@@ -261,10 +264,10 @@ test('订场、任务和报价只发进度与最终结果，不展示模型写�
   const cases: [string, string[], ...Answer[]][] = [
     ['帮我订场', ['accepted', 'model'], call('ask', { field: 'date' })],
     ['查订单', ['accepted', 'model'], call('listOrders')],
-    [opening, ['accepted', 'model'], call('prepareWatchTask', plan)],
-    ['试算 2099-12-19 14-16 点 B7、B4 两块', ['accepted', 'model', 'inventory'], call('previewBooking', { ...plan, maxPrice: undefined })],
-    ['试算 2099-12-19 14-16 点 B7、B4 两块的卡价', ['accepted', 'model', 'inventory', 'quote', 'model'],
-      call('queryCardPrice', { ...plan, maxPrice: undefined }), call('previewBooking')],
+    [opening, ['accepted', 'model'], call('planBooking', watchPlan)],
+    ['试算 2099-12-19 14-16 点 B7、B4 两块', ['accepted', 'model', 'inventory'], call('planBooking', previewPlan)],
+    ['试算 2099-12-19 14-16 点 B7、B4 两块的卡价', ['accepted', 'model', 'inventory', 'quote'],
+      call('planBooking', { ...previewPlan, needQuote: true })],
   ];
   for (const [content, stages, ...replies] of cases) {
     answers.push(...replies);
@@ -326,7 +329,7 @@ test('上游流中断或格式错误按原有口径报错，不改用半截文�
 /** 已有方案和一轮普通问答的会话。 */
 async function prepared() {
   const id = newId();
-  await json(opening, id, call('prepareWatchTask', { ...plan, intervalSeconds: 12 }));
+  await json(opening, id, call('planBooking', watchPlan));
   return id;
 }
 const draft = async (id: string) => (await json('只改间隔为15秒', id)).params;
@@ -362,7 +365,7 @@ test('关闭页面后立即取消模型请求，不再查询场次，不写会�
   let quotes = 0;
   api.optimumDiscount = async () => { quotes++; return { discountItems: [] }; };
   api.matrixPrice = async (...args) => { await new Promise<void>(resolve => { release = resolve; }); return matrix(...args); };
-  answers.push(call('previewBooking', { ...plan, maxPrice: undefined }));
+  answers.push(call('planBooking', previewPlan));
   const before = model.bodies.length;
   const out = talk('试算 2099-12-19 14-16 点 B7、B4 两块', newId());
   await out.until(() => out.raw.includes('inventory'));
@@ -376,7 +379,7 @@ test('关闭页面后立即取消模型请求，不再查询场次，不写会�
   api.matrixPrice = matrix;
   const id = await prepared();
   let done = () => {};
-  answers.push(async res => { await new Promise<void>(resolve => { done = resolve; }); call('prepareWatchTask', { ...plan, date: '2099-12-26' })(res); });
+  answers.push(async res => { await new Promise<void>(resolve => { done = resolve; }); call('planBooking', modifyDate)(res); });
   const count = model.bodies.length;
   const first = talk('改到 2099-12-26', id);
   await first.until(() => model.bodies.length > count);
@@ -445,7 +448,7 @@ test('同会话停止涵盖执行中和排队的请求，不影响其他会话',
 
 test('处理完才收到停止时如实说明，结果照常可用', async () => {
   const id = await prepared();
-  answers.push(call('prepareWatchTask', { ...plan, date: '2099-12-26' }));
+  answers.push(call('planBooking', modifyDate));
   const out = await talk('改到 2099-12-26', id).ended;
   assert.equal(JSON.parse(result(out)!).params.date, '2099-12-26');
   assert.deepEqual(await stop(id), { stopped: false });
@@ -460,7 +463,7 @@ test('停止与完成同时发生时，停止结果、收到的事件和服务�
     // 两边几乎同时发生，先后由调度决定。
     answers.push(async res => {
       for (let n = 0; n < i % 8; n++) await new Promise(setImmediate);
-      call('prepareWatchTask', { ...plan, date: '2099-12-26' })(res);
+      call('planBooking', modifyDate)(res);
     });
     const count = model.bodies.length;
     const out = talk('改到 2099-12-26', id);

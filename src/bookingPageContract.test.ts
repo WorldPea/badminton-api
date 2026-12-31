@@ -49,7 +49,8 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   const localFetch = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (url: URL) => {
     assert.equal(String(url), 'https://model.invalid/chat/completions');
-    const tool = { id: 'mock', type: 'function', function: { name: 'prepareBooking', arguments: JSON.stringify(plan) } };
+    const args = { ...plan, operation: 'new', mode: 'book', bookText: '帮我订场' };
+    const tool = { id: 'mock', type: 'function', function: { name: 'planBooking', arguments: JSON.stringify(args) } };
     return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [tool] } }] });
   });
   let server!: http.Server;
