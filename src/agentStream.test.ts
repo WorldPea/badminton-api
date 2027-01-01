@@ -222,6 +222,48 @@ test('来源、模块和请求格式不对时，流式请求同样得到 JSON �
   assert.equal(model.bodies.length, 0);
 });
 
+test('choice 在写流式响应头前严格校验类型、会话、模块和请求键', async () => {
+  const messages = [{ role: 'user', content: '20:00–22:00' }];
+  const headers = { ...sse, 'X-Agent-Session': newId() };
+  for (const [route, body, h] of [
+    ...[null, 3, false, {}, ['x'], '', 'a b', 'x'.repeat(65)].map(choice => ['/api/agent', { messages, choice }, headers] as const),
+    ['/api/agent', { messages, choice: 'c:2', confirm: true }, headers],
+    ['/api/agent', { messages, choice: 'c:2' }, sse],
+    ['/api/agent?module=knowledge', { messages, choice: 'c:2' }, headers],
+    ['/api/agent', { choice: 'c:2' }, headers],
+    ['/api/agent', [], headers],
+  ] as const) {
+    const out = await open(route, body, h).ended;
+    assert.equal(out.status, 400);
+    assert.match(out.headers['content-type']!, /^application\/json/);
+  }
+  assert.equal(model.bodies.length, 0);
+});
+
+test('JSON 和 SSE 可交叉选择同一会话的时段，点击和重放都不发给模型', async () => {
+  const messages = (content: string) => [{ role: 'user', content }];
+  for (const streamFirst of [true, false]) {
+    const headers = { 'X-Agent-Session': newId() };
+    answers.push(call('planBooking', { ...watchPlan, window: ['08:00','10:00'] }));
+    const first = await talk(opening.replace('14-16', '8到10'), headers['X-Agent-Session'], streamFirst ? sse : {}).ended;
+    const ask = JSON.parse(streamFirst ? result(first)! : first.raw);
+    assert.equal(ask.options?.length, 2);
+    const option = ask.options[1];
+    const body = { messages: messages(option.text), choice: option.choiceId };
+    const send = async () => {
+      const res = await open('/api/agent', body, streamFirst ? headers : { ...headers, ...sse }).ended;
+      assert.equal(res.status, 200);
+      if (!streamFirst) assert.deepEqual(names(res), ['progress','result']);
+      return JSON.parse(streamFirst ? res.raw : result(res)!);
+    };
+    const selected = await send();
+    assert.equal(selected.action, 'watch');
+    assert.deepEqual(selected.params.window, ['20:00','22:00']);
+    assert.match((await send()).text, /过期/);
+  }
+  assert.equal(model.bodies.length, 2);
+});
+
 test('普通回答边生成边发出通过检查的整句，最终结果是全文', async () => {
   let go = () => {};
   answers.push(stream([deltas('捡漏会按间隔反复', '查询别人退出的场地。直到'), deltas('截止时间为止！要不要我'), deltas('准备一份方案？') + finish], () => new Promise<void>(resolve => { go = resolve; })));

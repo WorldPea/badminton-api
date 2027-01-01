@@ -20,14 +20,15 @@ if (typeof TextDecoder === 'function' && typeof AbortController === 'function' &
    * 发送一次对话，返回服务端的最终结果。onEvent 收到的进度和文字只用于展示。
    * 抛出的错误带 lost 时，表示不知道服务端有没有处理完。带 status 时是服务端明确返回的错误。
    */
-  globalThis.streamAgent = async (path, { messages, headers, signal, onEvent }) => {
+  globalThis.streamAgent = async (path, { messages, choice, headers, signal, onEvent }) => {
     const lost = text => Object.assign(new Error(text), { lost: true });
     let response;
+    const payload = choice !== undefined ? { messages, choice } : { messages };
     try {
       response = await webFetch(path, {
         method: 'POST', signal,
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream, application/json', ...headers },
-        body: JSON.stringify({ messages }),
+        body: JSON.stringify(payload),
       });
     } catch {
       throw lost('请求失败，请检查服务和网络后重试。');

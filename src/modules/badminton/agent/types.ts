@@ -19,6 +19,7 @@ export type AgentReads = {
 
 export type AgentOptions = {
   reads: AgentReads;
+  choice?: string;
   send?: typeof fetch;
   now?: number;
   readPreferences?: () => Preferences | undefined;
@@ -100,8 +101,10 @@ export type BookingDraft = {
   stadiumId: number;
 };
 
+export type AskOption = { label: string; text: string; choiceId: string };
+
 export type AgentReply =
-  | { action: 'ask'; text: string }
+  | { action: 'ask'; text: string; options?: AskOption[] }
   /** 普通对话的回答，页面只展示，不含任何订场条件。 */
   | { action: 'text'; text: string }
   | { action: ViewAction; date?: string }

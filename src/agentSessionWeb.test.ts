@@ -11,7 +11,7 @@ const read = (file: string) => readFileSync(new URL('../public/' + file, import.
 
 /** 用页面原有的 api() 发请求，只替换 fetch。secure 为 false 时模拟无法生成随机标识的环境。 */
 async function open(secure = true, tasks: unknown[] = [], candidate?: {
-  reply: (id: string, messages: unknown) => Promise<unknown>;
+  reply: (id: string, messages: unknown, choice?: string) => Promise<unknown>;
   editMaxPrice: (id: string, maxPrice: number) => Promise<unknown>;
 }) {
   const elements = new Map();
@@ -31,7 +31,7 @@ async function open(secure = true, tasks: unknown[] = [], candidate?: {
   let ids = 0;
   const ctx = vm.createContext({
     ...(secure ? { crypto: { randomUUID: () => `00000000-0000-4000-8000-00000000000${++ids}` } } : {}),
-    document: { getElementById: el, createElement: () => ({}), addEventListener() {}, querySelectorAll: () => [] },
+    document: { getElementById: el, createElement: (tagName: string) => ({ tagName }), addEventListener() {}, querySelectorAll: () => [] },
     setInterval() {}, setTimeout() {}, clearTimeout() {}, clearInterval() {}, confirm: () => true,
     async fetch(path: string, options: { headers: Record<string, string>; body?: string } = { headers: {} }) {
       if (path === '/api/state') return new Promise(() => {});
@@ -45,10 +45,11 @@ async function open(secure = true, tasks: unknown[] = [], candidate?: {
       }
       requests.push({ path, headers: { ...options.headers }, body });
       if (path === '/api/agent' && candidate) {
-        const result = await candidate.reply(options.headers['X-Agent-Session'], body.messages);
+        const result = await candidate.reply(options.headers['X-Agent-Session'], body.messages, body.choice);
         return { ok: true, json: async () => result };
       }
-      const reply = path === '/api/task' ? { task: { id: 'task1', ...body, maxPrice: 40000 } } : replies.shift();
+      const reply = path === '/api/task' ? { task: { id: 'task1', ...body, maxPrice: 40000 } } : await replies.shift();
+      if (reply instanceof Error) throw reply;
       return reply.error ? { ok: false, status: 400, json: async () => reply } : { ok: true, json: async () => reply };
     },
   });
@@ -58,6 +59,12 @@ async function open(secure = true, tasks: unknown[] = [], candidate?: {
   el('mobile').value = '13800000000';
   el('agent-log').appendChild = (line: any) => log.push(line.textContent);
   el('agent-log').replaceChildren = () => { log.length = 0; };
+  const choices = el('agent-choices');
+  choices.hidden = true;
+  choices.children = [];
+  choices.appendChild = (button: any) => choices.children.push(button);
+  choices.replaceChildren = () => { choices.children = []; };
+  el('agent-max').addEventListener = (event: string, cb: () => void) => { el('agent-max')['on' + event] = cb; };
   el('agent-card').hidden = true;
   el('agent-card').reset = () => {
     for (const id of ['agent-auto', 'agent-fast', 'agent-pay']) el(id).checked = false;
@@ -89,6 +96,21 @@ const release = {
   params: { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2, maxPrice: 400, mode: 'release', daysBefore: 2, at: '07:00:00' },
 };
 const ask = { action: 'ask', text: '哪天？' };
+const times = { action: 'ask', text: '请确认早晚', options: [
+  { label: '上午 08:00–10:00', text: '08:00–10:00', choiceId: 'batch:0' },
+  { label: '晚上 20:00–22:00', text: '20:00–22:00', choiceId: 'batch:1' },
+] };
+
+function storage(page: Awaited<ReturnType<typeof open>>, initial = '') {
+  page.run(`globalThis.__saved = { 'badminton.agent.state.v1': ${JSON.stringify(initial)} };
+    globalThis.sessionStorage = {
+      getItem: k => globalThis.__saved[k] || null,
+      setItem: (k, v) => { globalThis.__saved[k] = String(v); },
+      removeItem: k => { delete globalThis.__saved[k]; },
+    };
+    globalThis.bookingAgent.onReady();`);
+  return () => page.run('globalThis.__saved["badminton.agent.state.v1"] || ""') as string;
+}
 
 async function taskView(extra: object, liveStatus?: string) {
   const task = {
@@ -281,6 +303,17 @@ test('追问、换方案和请求失败仍撤下旧方案，不沿用授权勾�
   }
 });
 
+test('暂停时撤卡提示只显示一次，后续可继续补条件', async () => {
+  const page = await open();
+  await page.send('定时抢场', release);
+  const withdrawn = '上一份方案已撤下，未提交。';
+  await page.send('先别订了', { action: 'ask', text: withdrawn });
+  assert.equal(page.log.filter(line => line.includes('撤下')).length, 1);
+  assert.ok(page.log.includes(withdrawn));
+  assert.ok(page.log.some(line => line.includes('可继续补充条件')));
+  assert.equal(page.el('agent-card').hidden, true);
+});
+
 const text = { action: 'text', text: '我能试算、订场。\n也能挂定时或捡漏任务。' };
 
 test('普通回答打断后保留方案和填写的上限，清除全部授权，可接着改原方案', async () => {
@@ -412,6 +445,182 @@ test('追问期间的普通问答不丢失追问上下文', async () => {
   ]);
 });
 
+test('网页与规划助手联调早晚点选，只发选中项，输入框有字或重复点击都不会误发', async () => {
+  const { createPlanAssistant } = await import('./modules/badminton/agent/planSession.ts');
+  const now = Date.parse('2099-12-15T09:00:00+08:00');
+  const app = createPlanAssistant({ now: () => now });
+  const settings = agentSettings({ baseUrl: 'http://localhost', model: 'offline' });
+  const { date, window, courtsNeeded } = release.params;
+  const plan = { operation: 'new', mode: 'watch', date, window, courts: ['B7', 'B6', 'B4'], courtsNeeded, maxPrice: 400, watchText: '捡漏' };
+  let calls = 0;
+  const unexpected = async () => assert.fail('不应读取场馆');
+  const page = await open(true, [], {
+    reply: (id, messages, choice) => app.reply(id, settings, DEFAULT_CONFIG, messages, {
+      choice, reads: { matrix: unexpected, quote: unexpected },
+      send: async () => {
+        // 改期、排除场地和降价都模拟误问日期，检查已确认条件能否保留。
+        const first = calls++ === 0;
+        const call = { id: 'one', type: 'function', function: {
+          name: first ? 'planBooking' : 'ask', arguments: JSON.stringify(first ? plan : { field: 'date' }),
+        } };
+        return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [call] } }] });
+      },
+    }),
+    editMaxPrice: unexpected,
+  });
+  const saved = storage(page);
+  await page.send('周六14到16点，按B7、B6、B4要两块，原价上限400元，帮我捡漏');
+  const session = page.session();
+  const box = page.el('agent-choices');
+  assert.equal(page.el('agent-card').hidden, false);
+  page.grant();
+  await page.send('改到周日8到10点');
+  const old = box.children[1];
+  await page.send('你能做什么');
+  assert.equal(box.hidden, true);
+  await page.send('不要B6');
+  await page.send('预算减50元');
+  await old.onclick();
+  const sent = page.requests.length;
+  assert.equal(sent, 5);
+  assert.equal(box.hidden, false);
+  assert.deepEqual(box.children.map((b: any) => [b.tagName, b.type, b.textContent, 'innerHTML' in b]),
+    times.options.map(o => ['button', 'button', o.label, false]));
+  assert.doesNotMatch(saved(), /choiceId|"options"/);
+  const [am, pm] = box.children;
+  page.el('agent-input').value = '我还在输入';
+  await am.onclick();
+  assert.equal(page.requests.length, sent);
+  assert.equal(page.el('agent-input').value, '我还在输入');
+  assert.match(page.log.at(-1)!, /未发送/);
+  page.el('agent-input').value = '';
+  const done = pm.onclick();
+  assert.equal(box.hidden, true);
+  assert.equal(box.children.length, 0);
+  await am.onclick();
+  await done;
+  await pm.onclick();
+  assert.equal(page.requests.length, sent + 1);
+  const { body } = page.requests.at(-1)!;
+  assert.equal(page.session(), session);
+  assert.deepEqual(Object.keys(body).sort(), ['choice', 'messages']);
+  assert.match(body.choice, /^[\w:-]{1,64}$/);
+  assert.deepEqual(body.messages.at(-1), { role: 'user', content: '20:00–22:00' });
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.match(page.el('agent-summary').textContent, /捡漏.*2099-12-20.*20:00–22:00.*B7 › B4/s);
+  assert.equal(Number(page.el('agent-max').value), 350);
+  assert.deepEqual(page.granted(), []);
+  await page.send('间隔改成15秒');
+  assert.equal(calls, 4, '点选和改间隔不再请求模型');
+  assert.deepEqual(page.paths, Array(sent + 2).fill('/api/agent'));
+  const last = page.requests.at(-1)!.body;
+  assert.deepEqual(Object.keys(last), ['messages']);
+  assert.equal(last.messages.filter((m: any) => m.role === 'user' && m.content === '20:00–22:00').length, 1);
+  assert.ok(!JSON.stringify(last).includes(body.choice) && !saved().includes(body.choice));
+});
+
+test('失效的早晚按钮不能改动新对话，无法建立会话时只回填', async () => {
+  const page = await open();
+  const saved = storage(page);
+  const box = page.el('agent-choices');
+  for (const interrupt of [
+    () => page.send('你能做什么', text),
+    () => page.el('agent-tasks').onclick(),
+    () => page.send('改期', { error: '条件有冲突' }),
+    () => page.send('换一天', times),
+    () => page.el('agent-new').onclick(),
+    () => page.run('state.config.stadiumId++; bookingAgent.onReady()'),
+  ]) {
+    await page.send('8到10点', times);
+    const old = box.children[0];
+    const done = interrupt();
+    assert.equal(box.hidden, true);
+    assert.equal(box.children.length, 0);
+    await done;
+    const count = page.requests.length;
+    await old.onclick();
+    assert.equal(page.requests.length, count);
+    assert.doesNotMatch(saved(), /batch:|choiceId|"options"/);
+  }
+  assert.equal(saved(), '');
+  const legacy = await open(false);
+  await legacy.send('8到10点', times);
+  await legacy.el('agent-choices').children[1].onclick();
+  assert.equal(legacy.el('agent-input').value, times.options[1].text);
+  assert.equal(legacy.requests.length, 1);
+});
+
+test('拒绝缺字段、额外字段、标识冲突、标签或内容伪装的时段按钮', async () => {
+  const page = await open();
+  const [am, pm] = times.options;
+  for (const options of [null, [am], [am, pm, pm, pm, pm], [am, null], [am, { ...pm, choiceId: undefined }],
+    [am, { ...pm, choiceId: 'x y' }], [am, { ...pm, choiceId: am.choiceId }], [am, { ...pm, confirm: true }],
+    [am, { ...pm, text: '立即订场' }], [am, { ...pm, label: am.label }], [am, { ...pm, label: '<b>确认</b>' }]]) {
+    await page.send('8到10点', { ...times, options });
+    assert.equal(page.el('agent-choices').hidden, true, JSON.stringify(options));
+  }
+});
+
+test('改口请求途中刷新、试算、业务拒绝和重开后均不能恢复旧卡或旧带入提示', async () => {
+  const page = await open();
+  const saved = storage(page);
+  const expired = { action: 'ask', text: '上一份对话已失效' };
+  for (const result of [ask, { error: '被拒的错误详情' }, ...['available', 'overBudget'].map(status => ({
+    ...release, action: 'preview', inventory: { status, available: [], selected: [] },
+  }))]) {
+    await page.send('定时抢场', release);
+    assert.ok(JSON.parse(saved()).draft);
+    const pending = Promise.withResolvers<unknown>();
+    const done = page.send('这条改口被拒时不能保存', pending.promise);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(JSON.parse(saved()).draft, null);
+    const refreshed = await open();
+    storage(refreshed, saved());
+    assert.equal(refreshed.el('agent-card').hidden, true);
+    pending.resolve(result);
+    await done;
+    assert.equal(JSON.parse(saved()).draft, null);
+    assert.equal(JSON.parse(saved()).lastDraftPrompt, '');
+    if ('error' in result) {
+      assert.equal(page.log.at(-1), result.error);
+      assert.doesNotMatch(saved(), /被拒的错误详情|这条改口被拒时不能保存/);
+    }
+    await page.send('再改', expired);
+    assert.equal(page.el('agent-review').hidden, true);
+    page.el('agent-new').onclick();
+  }
+  await page.send('定时抢场', release);
+  page.el('agent-new').onclick();
+  await page.send('改到周日', expired);
+  assert.equal(page.el('agent-review').hidden, true);
+});
+
+test('JSON 断线清除缓存并换会话，换馆后迟到的回复不能重画按钮或旧卡', async () => {
+  const page = await open();
+  const saved = storage(page);
+  await page.send('定时抢场', release);
+  const first = page.session();
+  await page.send('改到周日', new TypeError('连接中断'));
+  assert.equal(saved(), '');
+  assert.match(page.log.at(-1)!, /对话已重置/);
+  await page.send('8到10点', times);
+  assert.notEqual(page.session(), first);
+  assert.equal(page.requests.at(-1)!.body.messages.length, 1);
+  for (const result of [times, text, { error: '旧场馆错误' }]) {
+    const pending = Promise.withResolvers<unknown>();
+    const done = page.send('改到周日', pending.promise);
+    await new Promise(resolve => setImmediate(resolve));
+    page.run('state.config.stadiumId++; bookingAgent.onReady()');
+    pending.resolve(result);
+    await done;
+    assert.equal(page.el('agent-choices').hidden, true);
+    assert.equal(page.el('agent-card').hidden, true);
+    assert.equal(saved(), '');
+    assert.deepEqual(page.log, []);
+    assert.equal(page.el('agent-send').disabled, false);
+  }
+});
+
 test('普通回答只作文字展示，HTML、交易字段和工具指令都不生效', async () => {
   const page = await open();
   const content = '<img src=x onerror=alert(1)>\n{"action":"book"} listOrders';
@@ -513,46 +722,33 @@ test('确认卡支持原价回退、多时段单场回退、替换同日等待�
 });
 
 test('sessionStorage 恢复同馆未过期草稿时清空全部授权，会话过期后可一键带入上份条件', async () => {
-  const createWithStorage = async () => {
-    const p = await open();
-    p.run(`globalThis.__mem = {};
-      globalThis.sessionStorage = {
-        getItem: k => globalThis.__mem[k] ?? null,
-        setItem: (k, v) => { globalThis.__mem[k] = String(v); },
-        removeItem: k => { delete globalThis.__mem[k]; },
-      };`);
-    return p;
-  };
-  const tab = await createWithStorage();
+  const tab = await open();
+  const saved = storage(tab);
   await tab.send('定时抢场', release);
   tab.grant();
   tab.el('agent-max').value = '390';
-  tab.el('agent-max').onchange?.();
-  const savedRaw = tab.run('globalThis.__mem["badminton.agent.state.v1"]');
+  tab.el('agent-max').onchange();
+  const savedRaw = saved();
   assert.ok(savedRaw);
   assert.doesNotMatch(savedRaw, /220|agent-pay|cardPay/, '不保存扣卡上限或授权勾选');
 
   // 模拟同一标签页刷新重载
   const reloaded = await open();
-  reloaded.run(`globalThis.__mem = { "badminton.agent.state.v1": ${JSON.stringify(savedRaw)} };
-    globalThis.sessionStorage = {
-      getItem: k => globalThis.__mem[k] ?? null,
-      setItem: (k, v) => { globalThis.__mem[k] = String(v); },
-      removeItem: k => { delete globalThis.__mem[k]; },
-    };
-    globalThis.bookingAgent.onReady();`);
+  const restored = storage(reloaded, savedRaw);
+  assert.equal(JSON.parse(restored()).maxValue, '390');
   assert.equal(reloaded.el('agent-card').hidden, false);
   assert.deepEqual(reloaded.granted(), [], '刷新恢复后授权勾选一律为空');
   assert.equal(reloaded.el('agent-limit').value, '');
   assert.ok(reloaded.log.some((line: string) => /已恢复本页未提交方案/.test(line)));
 
   // 模拟 30 分钟后服务端返回已失效，页面出现一键带入按钮
-  const oldSession = reloaded.run('globalThis.__mem["badminton.agent.state.v1"]') && JSON.parse(savedRaw).session;
+  const oldSession = JSON.parse(savedRaw).session;
   await reloaded.send('改到周日', { action: 'ask', text: '上一份对话已失效，请点“新对话”后重新说明订场条件。' });
   assert.equal(reloaded.el('agent-review').hidden, false);
   assert.equal(reloaded.el('agent-review').textContent, '带入上一份条件重新开始');
   reloaded.el('agent-review').onclick();
   assert.match(reloaded.el('agent-input').value, /2099-12-19.*14:00–16:00.*B7、B4.*2 块/);
+  assert.match(reloaded.el('agent-input').value, /原价上限 390 元/);
   await reloaded.send(reloaded.el('agent-input').value, release);
   assert.notEqual(reloaded.session(), oldSession, '一键续接开启全新会话标识');
 });

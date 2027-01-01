@@ -1,6 +1,7 @@
 import { validCourts } from './draft.ts';
 import type { BookingPlan } from './planTypes.ts';
-import { dropsPreferences, plain, readCourts, usesPreferences } from './preferences.ts';
+import { restartsPlan } from './planGuard.ts';
+import { dropsPreferences, plain, readCourts, startsOver, usesPreferences } from './preferences.ts';
 import { questions } from './prompt.ts';
 import { readChange, readCount, readList } from './semantics.ts';
 
@@ -10,12 +11,13 @@ const same = (left: string[], right: string[] | undefined) =>
 
 /** 只保存用户明确的条件。习惯补出的场地和块数仅在试算时使用。 */
 export function mergeCourts(
-  old: BookingPlan | undefined, patch: BookingPlan, text: string, selected: string[] | undefined,
+  old: BookingPlan | undefined, patch: BookingPlan, text: string, selected: string[] | undefined, allowEmpty = false,
 ): Scope | string {
   const message = plain(text);
   const habits = message.replace(/默认(?:开售|开抢|截止|轮询|间隔)/g, '').replace(/撤销/g, '取消');
   const discussing = /[?吗]|能不能|可不可以|例如|假设|比如|解释|意思/.test(message);
-  const keep = discussing || /(?:不要?|别|勿)(?:再|去)?(?:忽略|取消|改|动|跳过|禁用)/.test(habits);
+  const keep = discussing || (startsOver(habits) && !restartsPlan(habits)) ||
+    /(?:不要?|别|勿)(?:再|去)?(?:忽略|取消|改|动|跳过|禁用)/.test(habits);
   const usePreferences = usesPreferences(message) || (!!old?.usePreferences && (keep || !dropsPreferences(habits)));
   if (patch.usePreferences !== undefined && patch.usePreferences !== usePreferences) return questions.courts;
 
@@ -70,14 +72,16 @@ export function mergeCourts(
       if (!same(proposed, courts) && !same(proposed, typed)) return questions.courts;
     }
   }
-  if (courts && !validCourts(courts)) return questions.courts;
+  if (courts && !(allowEmpty && !courts.length) && !validCourts(courts)) return questions.courts;
 
   const count = readCount(change, typed.length || change.fields.has('courtsNeeded') ? courts : undefined, old?.courtsNeeded);
   if (count?.pick || (count?.options?.length ?? 0) > 1) return questions.courtsNeeded;
   if (count?.options?.[0] === 1 && /[一1]\s?[块片]\s?(?:原价|卡价|不超|最多|最高|上限|\d+\s?元)/.test(message))
     return questions.courtsNeeded;
   const courtsNeeded = count?.options?.[0] ?? old?.courtsNeeded;
-  if ((patch.courtsNeeded !== undefined && patch.courtsNeeded !== courtsNeeded) ||
+  // 排除后不足时忽略模型自行减少的块数，保留原需求和剩余名单一起追问。
+  const shortage = allowEmpty && found.excluded.length && !count && courts && courtsNeeded && courts.length < courtsNeeded;
+  if ((!shortage && patch.courtsNeeded !== undefined && patch.courtsNeeded !== courtsNeeded) ||
       (courtsNeeded !== undefined && (courtsNeeded < 1 || courtsNeeded > 4))) return questions.courtsNeeded;
   return {
     courts, courtsNeeded, excludeCourts: excluded.size ? [...excluded] : undefined,

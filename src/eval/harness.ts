@@ -43,6 +43,8 @@ export type Expect = {
   inventory?: Partial<Inventory>;
   /** 字符串须逐字一致，用来核对正文原样展示。 */
   text?: RegExp | string;
+  /** 本轮需要两个本地核实的早晚选项。 */
+  windowOptions?: boolean;
   /** 旧版在首轮问答，候选版先选 explain，再单独请求普通回答。 */
   chat?: boolean | 'explain';
   /** 库存与卡价读取次数，省略为 0。 */
@@ -145,6 +147,20 @@ function keysOf(value: unknown): string[] {
 
 const show = (value: unknown) => JSON.stringify(value) ?? '无';
 
+function validWindowOptions(options: unknown): boolean {
+  if (!Array.isArray(options) || options.length !== 2) return false;
+  const times: number[][] = [];
+  for (const option of options) {
+    if (!option || typeof option !== 'object' || !isDeepStrictEqual(Object.keys(option).sort(), ['choiceId', 'label', 'text']) ||
+        typeof option.choiceId !== 'string' || !/^[\w:-]{1,64}$/.test(option.choiceId) || typeof option.text !== 'string') return false;
+    const range = /^(0[89]|1\d|2[0-2]):00–(09|1\d|2[0-3]):00$/.exec(option.text);
+    if (!range || range[1] >= range[2]) return false;
+    times.push([Number(range[1]), Number(range[2])]);
+    if (option.label !== (times.length === 1 ? '上午 ' : '晚上 ') + option.text) return false;
+  }
+  return options[0].choiceId !== options[1].choiceId && times[0].every((t, i) => t + 12 === times[1][i]);
+}
+
 async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const { world = {}, expect } = turn;
   const used = { model: 0, matrix: 0, quote: 0, blockedNetwork: 0 };
@@ -206,6 +222,10 @@ async function runTurn(turn: Turn, target: Target, calls: Calls) {
   const outcome = error === undefined ? reply?.action : 'error';
   const text = error ?? reply?.text ?? '';
   check('结果类型', outcome === expect.outcome, `预期 ${expect.outcome}，实际 ${outcome}${text ? '：' + text : ''}`);
+  if (expect.windowOptions || (reply && Object.hasOwn(reply, 'options'))) {
+    check('工具约束', expect.windowOptions === true && outcome === 'ask' && validWindowOptions(reply?.options),
+      expect.windowOptions ? '缺少早晚选项或选项内容不合法' : '非早晚追问不应带选项');
+  }
   if (expect.outcome === 'text' && outcome === 'text') check('结果类型', isDeepStrictEqual(Object.keys(reply).sort(), ['action', 'text']), `文字回复只能含 action 和 text，实际 ${show(Object.keys(reply))}`);
   if (expect.params) check('方案条件', isDeepStrictEqual(reply?.params, expect.params), `预期 ${show(expect.params)}，实际 ${show(reply?.params)}`);
   if (expect.matrixDate) check('库存结论', isDeepStrictEqual(dates, [expect.matrixDate]), `预期查场日期 ${expect.matrixDate}，实际 ${show(dates)}`);

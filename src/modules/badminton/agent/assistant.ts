@@ -27,6 +27,7 @@ export function createBookingAssistant(version: 'legacy' | 'plan', now?: () => n
     id: string | undefined, settings: () => AgentSettings, config: AgentConfig, messages: unknown, options: AgentOptions,
   ): Promise<AgentReply> {
     sessionId(id);
+    if (options.choice !== undefined && (!candidate || !id)) throw new Error('当前会话不支持该选项。');
     const stop = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal;
     const { reads, readPreferences, send } = options;

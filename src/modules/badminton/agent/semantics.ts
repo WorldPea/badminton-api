@@ -439,6 +439,32 @@ const span = `(?<![\\d.:/-])(${period})?\\s*(${hour})\\s*(${unit})?\\s*(?:[-–�
   `\\s*(?:(${unit})|(?!\\s*(?:[块片个元人天月日号折次秒分%]|场(?!地))))`;
 const moment = `(${period})?\\s*(${hour})\\s*(${unit})`;
 
+/** 否定的是时间范围本身时，不把它当作改期。场号排除与只查不订仍可另行处理。 */
+export function rejectsClockRange(message: string, candidates?: Window[]): boolean {
+  const source = message.replace(/\s/g, '').replace(new RegExp(day, 'g'), '');
+  for (const range of source.matchAll(new RegExp(span, 'g'))) {
+    if (candidates && !hoursOf(numberOf(range[2]), numberOf(range[5]), range[1], range[4])
+      .some(w => candidates.some(c => c.join() === w.join()))) continue;
+    const before = source.slice(0, range.index);
+    const after = source.slice(range.index + range[0].length);
+    if (/(?:取消|撤销|去掉|排除|不要?|别|不想)(?:再|改到|改成|换成|选|打|订|预约)*$/.test(before) ||
+        /^(?:这[个段]|时段|的场地?|都|先)*(?:取消|撤销|去掉|排除|不要|不打|不订|别订)(?:了|吧)?(?:$|[,。;!])/.test(after)) return true;
+  }
+  return false;
+}
+
+/** 计划助手单独核对原话里的范围数。readHours 会合并备选，不能据合并后的长度判定早晚歧义。 */
+export function singleClockRange(message: string): boolean {
+  if (new RegExp(dayPart).test(message) || (message.match(new RegExp(day, 'g'))?.length ?? 0) > 1) return false;
+  const source = message.replace(new RegExp(day, 'g'), ' ');
+  const ranges = [...source.matchAll(new RegExp(span, 'g'))];
+  if (ranges.length !== 1) return false;
+  const [range] = ranges;
+  if (range[1] || range[4] || numberOf(range[2]) > 12 || numberOf(range[5]) > 12) return false;
+  const rest = source.slice(0, range.index) + ' ' + source.slice(range.index + range[0].length);
+  return !new RegExp(moment).test(rest) && !/半|分钟|小时|钟头|:\d/.test(rest);
+}
+
 const multiAlternative = /或|还是|选一|挑一|择一|其中|任[选一意]|都[行可]|均可|哪[天个]|同一天|没空|不行|不是|举例|比如|假设|如果我说/;
 
 function pairedTerms(text: string, pattern: string): boolean {

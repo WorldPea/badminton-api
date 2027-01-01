@@ -338,6 +338,40 @@ const conversation = (id: string, title: string, turns: Turn[]): Scenario => ({
   id, category: '多轮草稿与问答', title, createTarget: createPlanTarget, turns: turns.map(turn => ({ toolOnly: true, ...turn })),
 });
 const conversations = [
+  conversation('plan-window-choice', '改期追问早晚，中途排除候选再手答晚上，沿用原上限', [
+    { messages: say(ask + '整单原价上限 437.29 元，帮我订场'), world: { free: plan.courts, price: 10000 },
+      model: [tool('planBooking', { ...plan, operation:'new', mode:'book', bookText:'帮我订场', maxPrice:437.29 })],
+      expect: { outcome:'book', matrix:1, params:{ ...plan, maxPrice:437.29 } } },
+    { messages: say('改到周日8到10点'), model: [tool('ask', { field:'date' })], localOnly: ['437.29','B6','B4'],
+      expect: { outcome:'ask', text:/时段请确认/, windowOptions:true } },
+    { messages: say('不要B6'), model:[tool('planBooking', { operation:'modify', excludeCourts:['B6'] })],
+      localOnly: ['437.29','B4','20:00','choiceId'], expect: { outcome:'ask', text:/时段请确认/, windowOptions:true } },
+    { messages: say('晚上'), model:[], world:{ free: plan.courts, price:10000 },
+      expect: { outcome:'book', matrix:1, matrixDate:'2026-12-27', inventory:{ selected:['B7','B4'] },
+        params:{ ...excluded, date:'2026-12-27', window:['20:00','22:00'], maxPrice:437.29 } } },
+  ]),
+  conversation('plan-window-adjust', '首轮早晚待选时两次降价按最新上限处理', [
+    { messages:say('周六8到10点，按B7、B6、B4要两块，原价上限400元，帮我订场'),
+      model:[tool('planBooking', { ...plan, window:['08:00','10:00'], operation:'new', mode:'book', bookText:'帮我订场', maxPrice:400 })],
+      expect:{ outcome:'ask', windowOptions:true } },
+    { messages:say('预算减50'), model:[tool('ask', { field:'action' })], expect:{ outcome:'ask', windowOptions:true } },
+    { messages:say('原价上限再减20元'), model:[tool('planBooking', { operation:'modify', maxPrice:20 })],
+      expect:{ outcome:'ask', windowOptions:true } },
+    { messages:say('上午'), model:[], world:{ free:plan.courts, price:8000 },
+      expect:{ outcome:'book', matrix:1, params:{ ...plan, window:['08:00','10:00'], maxPrice:330 } } },
+  ]),
+  conversation('plan-pause-view', '误选任务视图也要停止订场，后续改期仅试算', [
+    { messages:request, model:[conditional], world:{ free:plan.courts }, expect:{ outcome:'book', params:capped, matrix:1 } },
+    { messages:say('先别订了'), model:[tool('listTasks')], expect:{ outcome:'ask' } },
+    { messages:say('改到周日'), model:[tool('planBooking', { operation:'new', date:'2026-12-27' })], world:{ free:plan.courts },
+      expect:{ outcome:'preview', params:{ ...capped, date:'2026-12-27' }, matrix:1 } },
+  ]),
+  conversation('plan-invalid-ask-field', '补时段时非法追问不得代为订场', [
+    { messages:say('周六按B7、B6、B4要两块，帮我订场'),
+      model:[tool('planBooking', { ...plan, window:undefined, operation:'new', mode:'book', bookText:'帮我订场' })],
+      expect:{ outcome:'ask', text:/几点打到几点/ } },
+    { messages:say('14到16'), model:[tool('ask',{ field:5 })], expect:{ outcome:'error', text:unrecognized } },
+  ]),
   conversation('plan-supplement', '插问能力清单后继续补时段，不丢待补充条件', [
     { messages: say('周六按 B7、B6、B4 要两块，帮我捡漏'), model: [tool('planBooking', {
       operation: 'new', mode: 'watch', date: plan.date, courts: plan.courts, courtsNeeded: 2, watchText: '帮我捡漏',
@@ -367,6 +401,104 @@ const conversations = [
 const guard = (id: string, title: string, turns: Turn[]): Scenario => ({
   ...conversation(id, title, turns), category: '候选助手反例',
 });
+
+const pricedPlan = { ...plan, maxPrice: 400 };
+const freePair = { free: plan.courts, price: 8000 };
+const pricedOpening: Turn = {
+  messages: say(ask + '整单原价上限400元，帮我订场'), world: freePair,
+  model: [tool('planBooking', { ...pricedPlan, operation: 'new', mode: 'book', bookText: '帮我订场' })],
+  expect: { outcome: 'book', params: pricedPlan, matrix: 1 },
+};
+const edit = (patch: object) => tool('planBooking', { operation: 'modify', ...patch });
+const editCases = [
+  guard('plan-price-signed-window', '改期后两次降价都回填负数，确认时段前不查场', [
+    pricedOpening,
+    { messages: say('改到周日8到10点'), model: [edit({ date: '2026-12-27', window: ['08:00', '10:00'] })],
+      expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('预算减50'), model: [edit({ maxPrice: -50 })], expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('原价上限再减20元'), model: [edit({ maxPrice: -20 })], expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('晚上'), model: [], world: freePair, expect: { outcome: 'book', matrix: 1, matrixDate: '2026-12-27',
+      params: { ...plan, date: '2026-12-27', window: ['20:00', '22:00'], maxPrice: 330 } } },
+  ]),
+  guard('plan-price-conflict-window', '调价金额冲突时先记住晚间选择，补上限后按新金额查场', [
+    pricedOpening,
+    { messages: say('改到周日8到10点'), model: [tool('ask', { field: 'date' })], expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('预算减50'), model: [edit({ maxPrice: -51 })], expect: { outcome: 'ask', text: /原价上限/ } },
+    { messages: say('晚上'), model: [], expect: { outcome: 'ask', text: /原价上限/ } },
+    { messages: say('原价上限350元'), model: [tool('ask', { field: 'date' })], world: freePair,
+      expect: { outcome: 'book', matrix: 1, params: { ...plan, date: '2026-12-27', window: ['20:00', '22:00'], maxPrice: 350 } } },
+  ]),
+  guard('plan-direct-watch-edit', '直接捡漏误填条件分支，插问、排除和降价后仍可继续改间隔', [
+    { messages: say('周六14到16点，按B7、B6、B4要两块，原价上限400元，帮我捡漏'),
+      model: [tool('planBooking', { ...pricedPlan, operation: 'new', mode: 'conditional', ifInsufficient: 'watch', watchText: '帮我捡漏' })],
+      expect: { outcome: 'watch', params: { ...watch, maxPrice: 400 } } },
+    { messages: say('改到周日8到10点'), model: [tool('ask', { field: 'unsupported' })], expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('你能做什么'), model: [], expect: { outcome: 'text' } },
+    { messages: say('不要B6'), model: [tool('planBooking', { operation: 'supplement', excludeCourts: ['B6'] })],
+      expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('预算减50'), model: [tool('ask', { field: 'action' })], expect: { outcome: 'ask', windowOptions: true } },
+    ...['晚上', '间隔改成15秒'].map((text, i): Turn => ({
+      messages: say(text), model: [], expect: { outcome: 'watch', params: { ...excluded, date: '2026-12-27',
+        window: ['20:00', '22:00'], maxPrice: 350, mode: 'watch', until: '2026-12-26T21:00', intervalMs: i ? 15000 : 10000 } },
+    })),
+  ]),
+  guard('plan-cancel-window', '取消时段后不再提示选择旧时段，下次给新时段时保留改期', [
+    pricedOpening,
+    { messages: say('改到周日8到10点'), model: [tool('ask', { field: 'window' })],
+      expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('8到10点都不要了'), model: [edit({ window: ['20:00', '22:00'] })],
+      expect: { outcome: 'ask', text: /几点打到几点/ } },
+    { messages: say('预算减去50元'), model: [edit({ maxPrice: 50 })],
+      expect: { outcome: 'ask', text: /几点打到几点/ } },
+    { messages: say('下午4到6点'), model: [tool('ask', { field: 'date' })], world: freePair,
+      expect: { outcome: 'book', matrix: 1, params: { ...plan, date: '2026-12-27', window: ['16:00', '18:00'], maxPrice: 350 } } },
+  ]),
+  guard('plan-price-delta', '绝对值、相对金额和无依据的调价分开核对', [
+    pricedOpening,
+    ...['别把预算加50','预算加50元？','每块原价加50元','卡价加50元','预算加50或20元'].map((text): Turn => ({
+      messages: say(text), model: [edit({ maxPrice: 50 })], expect: { outcome: 'ask', text: /整单原价上限/ },
+    })),
+    { messages: say('预算加50'), model: [edit({ maxPrice: 411 })], expect: { outcome: 'ask' } },
+    { messages: say('预算加50'), model: [tool('ask', { field:'date', cardPay:true })], expect: { outcome: 'error', text: unrecognized } },
+    { messages: say('预算加50'), model: [edit({ maxPrice: 50 })], world: freePair,
+      expect: { outcome: 'book', params: { ...plan, maxPrice: 450 }, matrix: 1 } },
+    { messages: say('原价上限再减20元'), model: [edit({ maxPrice: -20 })], world: freePair,
+      expect: { outcome: 'book', params: { ...plan, maxPrice: 430 }, matrix: 1 } },
+    { messages: say('原价降到350元'), model: [edit({ maxPrice: 350 })], world: freePair,
+      expect: { outcome: 'book', params: { ...plan, maxPrice: 350 }, matrix: 1 } },
+  ]),
+  guard('plan-price-restart', '新方案缺上限不能借用此前草稿的价格', [
+    pricedOpening,
+    { messages: say('重新开始，周日帮我订场'), model: [tool('planBooking', {
+      operation: 'new', date: '2026-12-27', mode:'book', bookText:'帮我订场',
+    })], expect: { outcome: 'ask', text: /几点打到几点/ } },
+    { messages: say('预算加50'), model: [tool('ask', { field: 'cardPrice' })],
+      expect: { outcome: 'ask', text: /整单原价上限/ } },
+    { messages: say('14到16点，按B7、B6、B4要两块'), model: [edit({ window: plan.window, courts: plan.courts, courtsNeeded: 2 })],
+      world: freePair, expect: { outcome: 'book', params: { ...plan, date: '2026-12-27' }, matrix: 1 } },
+  ]),
+  ...([
+    ['plan-deny-watch', edit({ mode: 'conditional', ifAvailable: 'book', bookText: '够就订' })],
+    ['plan-deny-watch-ask', tool('ask', { field: 'date' })],
+  ] as const).map(([id, output]) => guard(id, '明确不挂捡漏后拒绝改间隔，够场仍可准备订场卡', [
+    { messages: request, model: [conditional], world: { free: ['B7'] },
+      expect: { outcome: 'watch', params: { ...watch, maxPrice: 500 }, matrix: 1 } },
+    { messages: say('够就订，但别挂'), model: [output],
+      world: { free: ['B7'] }, expect: { outcome: 'preview', params: capped, matrix: 1 } },
+    { messages: say('间隔改成15秒'), model: [], expect: { outcome: 'ask' } },
+    { messages: say('改到周日'), model: [edit({ date:'2026-12-27' })], world: freePair,
+      expect: { outcome: 'book', params: { ...capped, date:'2026-12-27' }, matrix: 1 } },
+  ])),
+  guard('plan-edit-local', '改预约时只采日期，不复用错误回声或遗漏的新动作', [
+    pricedOpening,
+    { messages: say('改预约周日'), model: [tool('planBooking', { operation:'supplement', mode:'book', date:'2026-12-27' })],
+      world: freePair, localOnly: ['B6','B4'], expect: { outcome: 'book', params: { ...pricedPlan, date:'2026-12-27' }, matrix: 1 } },
+    { messages: say('改为周六捡漏'), model: [edit({ date:plan.date })], expect: { outcome: 'ask' } },
+    { messages: say('改到周六'), model: pricedOpening.model, expect: { outcome: 'ask' } },
+    { messages: say('不要重新开始，改到周六'), model: [edit({ date:plan.date })], world: freePair,
+      expect: { outcome: 'book', params: pricedPlan, matrix: 1 } },
+  ]),
+];
 
 // 真实评测仅记录了工具名和结果。用合成参数覆盖误选工具、模式和报价字段，不改变原有配对脚本。
 const twoCourts = { ...plan, courts: ['B7', 'B6'] };
@@ -473,4 +605,4 @@ const guards = [
   ]),
 ];
 
-export const scenarios: Scenario[] = [...courts, ...prices, ...inventory, ...violations, ...later, ...privacy, ...chats, ...shared, ...plans, ...conversations, ...guards, ...modelMistakes];
+export const scenarios: Scenario[] = [...courts, ...prices, ...inventory, ...violations, ...later, ...privacy, ...chats, ...shared, ...plans, ...conversations, ...guards, ...editCases, ...modelMistakes];

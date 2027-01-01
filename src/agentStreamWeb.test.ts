@@ -87,6 +87,10 @@ const release = {
   params: { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 2, maxPrice: 400, mode: 'release', daysBefore: 2, at: '07:00:00' },
 };
 const chatReply = { action: 'text', text: '捡漏会反复查询。直到截止。' };
+const slots = { action: 'ask', text: '请确认早晚', options: [
+  { label: '上午 08:00–10:00', text: '08:00–10:00', choiceId: 'w:0' },
+  { label: '晚上 20:00–22:00', text: '20:00–22:00', choiceId: 'w:1' },
+] };
 
 async function booking(options: { legacy?: boolean } = {}) {
   const page = await open('index.html', ['tasks.js', 'app.js', 'stream.js', 'agent.js'], { ...options, setup: `
@@ -130,6 +134,58 @@ async function booking(options: { legacy?: boolean } = {}) {
   };
   return { ...page, log, last, session, start, send, prepared, granted, idle };
 }
+
+test('流式请求与 JSON 回退都只在点选时携带本批次标识，普通消息和历史不带选项', async () => {
+  for (const fallback of [false, true]) {
+    const page = await booking();
+    if (fallback) {
+      page.replies.push(Response.json(slots), Response.json(release));
+      await (await page.start('8到10点')).done;
+    } else await page.send('8到10点', slots);
+    const first = page.last();
+    assert.deepEqual(Object.keys(first.body), ['messages']);
+    const box = page.el('agent-choices');
+    const [am, pm] = box.children;
+    const done = pm.onclick();
+    assert.equal(box.hidden, true);
+    await am.onclick();
+    await tick();
+    assert.equal(page.calls.length, 2);
+    const selection = page.last();
+    assert.equal(selection.headers['X-Agent-Session'], first.headers['X-Agent-Session']);
+    assert.deepEqual(selection.body, { messages: [...first.body.messages, { role: 'assistant', content: slots.text },
+      { role: 'user', content: slots.options[1].text }], choice: 'w:1' });
+    if (!fallback) selection.emit('result', release);
+    await done;
+    assert.equal(page.el('agent-card').hidden, false);
+    await page.send('你能做什么', chatReply);
+    assert.doesNotMatch(JSON.stringify(page.last().body), /choice|w:1|options/);
+    page.idle();
+  }
+});
+
+test('点选途中确认停止后保留会话，不重画按钮或重放选中文字', async () => {
+  const page = await booking();
+  await page.send('8到10点', slots);
+  const id = page.session();
+  const box = page.el('agent-choices');
+  const button = box.children[1];
+  const done = button.onclick();
+  await tick();
+  page.last().emit('progress', { stage: 'accepted' });
+  await tick();
+  page.el('agent-stop').onclick();
+  page.stops[0](Response.json({ stopped: true }));
+  await done;
+  await button.onclick();
+  assert.equal(box.hidden, true);
+  assert.equal(box.children.length, 0);
+  assert.equal(page.calls.filter(c => c.path === '/api/agent').length, 2);
+  await page.send('上午', release);
+  assert.equal(page.session(), id);
+  assert.deepEqual(page.last().body.messages.map((m: any) => m.content), ['8到10点', slots.text, '上午']);
+  page.idle();
+});
 
 test('边生成边显示，完成后只留下最终结果，读屏只在完成时朗读一次', async () => {
   const html = read('index.html');

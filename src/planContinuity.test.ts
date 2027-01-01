@@ -103,7 +103,11 @@ test('仅排除点名场地，余下不足时追问，不能自行补场或减�
   assert.deepEqual(after.inventory?.selected, ['B7', 'B4']);
   assert.equal((await f.say('B4 也不要了', { operation: 'modify', excludeCourts: ['B4'] })).action, 'ask');
   assert.equal(f.dates.length, 2);
-  assert.deepEqual(draft(await f.move('2026-12-30'), 'book').params, { ...after.params, date: '2026-12-30' });
+  assert.equal((await f.move('2026-12-30')).action, 'ask', '只改日期不能恢复刚排除的 B4');
+  assert.equal(f.dates.length, 2, '候选不足时不查场');
+  const restored = await f.say('B4 加回来，按 B7、B4 要两块', { operation: 'modify', courts: ['B7', 'B4'], courtsNeeded: 2 });
+  assert.deepEqual(draft(restored, 'book').params, { ...after.params, date: '2026-12-30' });
+  assert.deepEqual(f.dates, [params.date, params.date, '2026-12-30']);
 });
 
 test('改期夹带未点名的变更须先拒绝，原草稿和限制继续有效', async () => {

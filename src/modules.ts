@@ -8,6 +8,8 @@ export type Stage = 'accepted' | 'model' | 'inventory' | 'quote';
 export type Live = {
   /** 浏览器断开时触发。之后不应再发起查询，也不应写入会话。 */
   signal: AbortSignal;
+  /** 仅供支持点选的会话核对本轮选项，不属于模型消息。 */
+  choice?: string;
   /** 以下两项只在浏览器接受流式回复时提供。 */
   progress?: (stage: Stage) => void;
   /** 只能传入已经通过安全检查的文字。最终仍以 reply() 的返回值为准。 */
@@ -19,6 +21,7 @@ export type Route = (body: Json, url: URL) => Promise<unknown>;
 export type BusinessModule = {
   id: string;
   name: string;
+  supportsChoice?: boolean;
   page?: string;
   /** 专用页面允许对浏览器公开的资源路径，省略时使用通用聊天页。 */
   assets?: readonly string[];

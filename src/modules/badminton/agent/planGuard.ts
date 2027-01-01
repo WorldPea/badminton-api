@@ -1,11 +1,11 @@
 import { yuanToCents } from '../../../shared/money.ts';
-import { dateFromMs, epochOf, isWeekend } from '../../../shared/time.ts';
+import { addDays, dateFromMs, epochOf, isWeekend } from '../../../shared/time.ts';
 import { validCourts, validDate, validWindow, validWindows } from './draft.ts';
 import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
 import { plain, preferencePlan, readCourts, separateCourtExclusions, startsOver, takeExclusions, usesPreferences, type Preferences } from './preferences.ts';
 import { questions } from './prompt.ts';
-import { checkFirst, multipleDays, numberOf, priceQuestion, readRequest, unsureNote, type Request } from './semantics.ts';
+import { checkFirst, multipleDays, numberOf, priceQuestion, readChange, readRequest, singleClockRange, unsureNote, type Request } from './semantics.ts';
 import type { AgentConfig, AgentOptions, AgentReply, BookingDraft, Inventory, ViewAction, Workflow } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
@@ -13,6 +13,15 @@ const messages = (content: string) => [{ role: 'user', content }];
 export const discussing = /[“”‘’「」『』《》"']|假设|(?:如果|假如|要是)我说|举例|比如|例如|转述|引用|解释|怎么|如何|什么意思|要不要|会不会|能不能|可不可以|是否|吗|规则|进度|记录/;
 export const unsupportedTarget = /(?:换|找|其他|别的|多个|另一家|别家).{0,6}馆|(?:已挂|已经挂|已建|现有|已有).{0,5}任务/;
 export const onlyLook = /(?:仅|只)(?:是|想|要|先|需|[帮给替]我)*(?:试算|[查问看])|先看看|不(?:用|要)操作|[查问看][^,。;]{0,8}(?:可|能)(?:以)?预?订|储值卡多少钱/;
+
+/** 仅供多轮计划使用。撤销某一项、否定和讨论重开都不清空方案。 */
+export function restartsPlan(message: string): boolean {
+  const text = plain(message).replace(/\s/g, '');
+  if (discussing.test(text) || /[?]|是不是|复述|他说|她说/.test(text)) return false;
+  return text.split(/[,。;!]/).some(part => startsOver(part) &&
+    !/(?:不要?|别|无需|不用|并非|没(?:有)?说|没让|不是).{0,8}(?:重|从头|忘|取消|作废|清空)/.test(part) &&
+    !/忘了.{0,8}(?:多少|哪|几)|重新选(?:场地|时段|日期)|(?:之前|刚才|刚刚|前面).{0,6}(?:上限|原价|卡价|预算|[ABV]\d|时段|场号)/i.test(part));
+}
 
 /** 取消和退款只能返回预览，日期也必须有本轮原话依据。 */
 export function checkedView(action: ViewAction, date: string | undefined, text: string, config: AgentConfig, now: number): AgentReply {
@@ -189,7 +198,61 @@ export function windowSupplement(text: string, config: AgentConfig, now: number)
   if (validWindow(window)) return { operation: 'supplement', window };
 }
 
-const simpleDatePattern = /^(?:今天|明天|后天|大后天|(?:[这本下]个?)?(?:周|星期|礼拜)[一二三四五六日天]|元旦|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[日号])$/;
+export type WindowPair = [[string, string], [string, string]];
+
+export function windowChoice(candidates: WindowPair, text: string, config: AgentConfig, now: number) {
+  const answer = plain(text);
+  if (/^(?:上午|早上)[吧。!]*$/.test(answer)) return candidates[0];
+  if (/^晚上[吧。!]*$/.test(answer)) return candidates[1];
+  const window = windowSupplement(answer, config, now)?.window;
+  return candidates.find(w => w.join() === window?.join());
+}
+
+/** 只取用户原话中的两个解释。核对问句可能包含模型猜值，不能反向作为选项来源。 */
+export function ambiguousWindow(original: string, config: AgentConfig, now: number, fresh: boolean): {
+  candidates: WindowPair; local: BookingPlan;
+} | undefined {
+  const text = plain(original);
+  if (discussing.test(text) || unsupportedTarget.test(text) || multipleDays(text) ||
+      /[?]|或|还是|备选|任选|任意|多时段|之间|范围|不行|不要改|别改|没说|不是|开抢时间|截止/.test(text) ||
+      !singleClockRange(text)) return;
+  const { said, actions } = readRequest(messages(text), config, now);
+  const range = said.window;
+  if (!range?.pick || range.label || range.part || range.options?.length !== 2) return;
+  const [am, pm] = range.options;
+  if (!validWindow(am) || !validWindow(pm) || am[0] >= '12:00' ||
+      am.some((t, i) => Number(t.slice(0, 2)) + 12 !== Number(pm[i].slice(0, 2)))) return;
+
+  const local: BookingPlan = { operation: fresh ? 'new' : 'modify' };
+  if (said.date) {
+    const dates = said.date.options;
+    if (said.date.part || !dates?.length) return;
+    if (dates.length === 1 && !said.date.pick) local.date = dates[0];
+    else {
+      // 当天与下周同名星期并列时，改期按下一周的同一天核对。
+      if (dates.length !== 2 || dates[0] !== dateFromMs(now, config.release.tzOffset) || dates[1] !== addDays(dates[0], 7) ||
+          fresh || !/(?:周|星期|礼拜)[一二三四五六日天]/.test(text)) return;
+      local.date = dates[1];
+    }
+    if (!validDate(local.date) || said.date.ok?.(local.date) === false) return;
+  }
+  const cap = only(said.maxPrice);
+  if (cap !== undefined) local.maxPrice = cap;
+  if (fresh && !actions.unsure && !actions.denied.size && actions.wanted.size === 1) {
+    const [mode] = actions.wanted;
+    if (mode !== 'preview') {
+      const quote = original.match(words[mode])?.[0];
+      if (quote) {
+        local.mode = mode;
+        local[mode === 'book' ? 'bookText' : mode === 'watch' ? 'watchText' : 'releaseText'] = quote;
+      }
+    }
+  }
+  return { candidates: [am, pm], local };
+}
+
+const simpleDatePrefix = /^(?:今天|明天|后天|大后天|(?:[这本下]个?)?(?:周|星期|礼拜)[一二三四五六日天]|元旦|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}[日号])/;
+const simpleDatePattern = new RegExp(simpleDatePrefix.source + '$');
 const complexWords = /[?;；\n]|不要?|别|勿|没|无|非|取消|撤销|算了|暂停|或者?|还是|如果|假如|要是|的话|不够|不足|够就|差|缺|少|才|原价|卡价|上限|预算|元|折|每[次轮块]|改[到成]|换[到成]|除|外/;
 const complexTail = new RegExp(`[,，]|${complexWords.source}`);
 
@@ -240,6 +303,56 @@ function exactAction(original: string): Pick<BookingPlan, 'mode' | 'bookText' | 
     return { mode: 'release', releaseText: quote };
   if (/^(?:(?:我?想|我要|帮我|请)?(?:直接|挂个?|开个?)?(?:捡漏|蹲场|盯场)(?:任务)?)$/.test(compact) && words.watch.test(quote))
     return { mode: 'watch', watchText: quote };
+}
+
+/** 只有一句话能独立确定变更项时，才允许纠正模型选错的操作。 */
+export function singleEdit(original: string, old: BookingPlan, config: AgentConfig, now: number, waiting?: WindowPair): BookingPlan | undefined {
+  const text = plain(original).replace(/\s/g, '').replace(/[吧。!]+$/, '');
+  if (discussing.test(text) || unsupportedTarget.test(text) || restartsPlan(text) || /[?]|不是|不要改|别改/.test(text)) return;
+  // 仅撤掉已有的不足分支，不从追问中增设订场动作。
+  if (old.mode === 'conditional' && old.ifAvailable === 'book' && old.ifInsufficient === 'watch' && !old.ifNotOnSale &&
+      /^(?:够场?|凑齐)就(?:预?订场?|预约),?(?:但是?|不过)?(?:不够就)?(?:别|不要?|不用|勿)再?(?:挂(?:捡漏)?(?:任务)?|捡漏)了?$/.test(text))
+    return { operation: 'modify', mode: 'conditional', ifInsufficient: 'preview' };
+  const price = /^(?:整单)?原价上限(?:改成|改为|为)?(\d+(?:\.\d{1,2})?)元?$/.exec(text);
+  if (price) return { operation: 'modify', maxPrice: Number(price[1]) };
+  const date = /^(?:请|帮我)?(?:日期)?(?:改到|改成|改为|换到|换成|调整到|改订|改预约|改预订)(.+)$/.exec(text);
+  if (date && (!/改(?:订|预约|预订)/.test(text) || old.mode === 'book')) {
+    const parsed = exactDate(date[1], config, now, false);
+    if (parsed) return { operation: 'modify', date: parsed };
+    if (simpleDatePattern.test(date[1])) {
+      const days = readRequest(messages(date[1]), config, now).said.date?.options;
+      if (days?.length === 2 && days[0] === dateFromMs(now, config.release.tzOffset))
+        return { operation: 'modify', date: days[1] };
+    }
+  }
+  const { text: rest, excluded } = takeExclusions(text);
+  if (excluded.length && excluded.every(c => old.courts?.includes(c))) {
+    const answer = rest.replace(/了?(?:,其[他余]不变)?$/, '').replace(/^[\s,]+|[\s,]+$/g, '');
+    if (!answer) return { operation: 'modify', excludeCourts: excluded };
+    const window = waiting && windowChoice(waiting, answer, config, now);
+    if (window) return { operation: 'modify', window, excludeCourts: excluded };
+  }
+  if (waiting) {
+    const replace = /^(?:算了,?)?(?:改成|改到|改为|换成)(.+)$/.exec(text)?.[1];
+    const prefix = replace?.match(simpleDatePrefix)?.[0];
+    if (replace && prefix) {
+      const date = exactDate(prefix, config, now, false);
+      const slot = windowSupplement(replace.slice(prefix.length), config, now);
+      if (date && slot) return { operation: 'modify', date, window: slot.window };
+    }
+  }
+  if (!waiting && /^(?:推迟|顺延|延后|提前|提早|往[前后][移推调]?)[一二两三四1-4]个?小时$/.test(text) && !old.windows) {
+    const window = readChange(text, old, false, false).values.window;
+    if (window) return { operation: 'modify', window };
+  }
+  const change = /^(?:改成|改为|换成|换到|改到)(.+)$/.exec(text);
+  if (!change) return;
+  const slot = windowSupplement(change[1], config, now);
+  if (slot) return { ...slot, operation: 'modify' };
+  if (/(?:块|片|场)$/.test(text)) {
+    const count = exactCount(change[1]);
+    if (count) return { operation: 'modify', courtsNeeded: count };
+  }
 }
 
 /** 追问中只补明确的缺项，已确定的动作允许收紧为只查。 */
@@ -424,7 +537,7 @@ export function initialPlan(plan: BookingPlan, original: string, config: AgentCo
   return { ...plan, mode: 'book', bookText: action };
 }
 
-/** 只把明确的不足分支收紧为先查场，保留原价、间隔和所有选场条件交给原校验。 */
+/** 区分独立的捡漏请求和不足时才捡漏，原价、间隔和选场条件仍由原校验核对。 */
 export function conditionalWatch(plan: BookingPlan, original: string): BookingPlan {
   if (plan.operation !== 'new' || (plan.mode && plan.mode !== 'watch' && plan.mode !== 'conditional') ||
       plan.ifAvailable === 'book' || plan.ifNotOnSale === 'release' || plan.ifInsufficient === 'preview' ||
@@ -432,14 +545,25 @@ export function conditionalWatch(plan: BookingPlan, original: string): BookingPl
   if (plan.ifInsufficient !== 'watch' && !(plan.intervalSeconds && plan.watchText)) return plan;
   const clauses = original.split(/[,，。;；!！\n]/).map(s => s.trim());
   const matches = clauses.filter(s => /^(?:不够|不足|没凑齐|凑不齐)就(?:先|帮我)?(?:捡漏|盯着|蹲一下)$/.test(s));
-  if (matches.length !== 1) return plan;
+  const { watchText } = plan;
   const compact = (s: string) => plain(s).replace(/\s/g, '');
-  const text = compact(original);
-  const scope = plain(original).replace(plain(matches[0]), '')
+  const quote = compact(watchText ?? '');
+  const direct = plan.mode === 'conditional' && plan.ifInsufficient === 'watch' && !plan.ifAvailable && !plan.ifNotOnSale &&
+    !plan.needQuote && plan.cardMaxYuan === undefined && quote.includes('捡漏') &&
+    clauses.find(s => s.includes('捡漏') && exactAction(s)?.mode === 'watch');
+  if (matches.length + (direct ? 1 : 0) !== 1) return plan;
+  const scope = plain(original).replace(plain(direct || matches[0]), '')
     .replace(/(?:每隔?|间隔)\s*\d+\s*秒(?:[查刷看]一次)?/, ' ')
     .replace(/(?:整单)?(?:原价)?(?:最多|上限|不超过)\s*\d+(?:\.\d{1,2})?\s*元/, ' ');
   if (!simpleSlot(scope)) return plan;
-  if (plan.watchText && (!words.watch.test(plan.watchText) || !text.includes(compact(plan.watchText)))) return plan;
+  if (direct) {
+    // 只从模型摘录去掉误加的库存前提。长摘录核对整句，动作证据取用户原话中的独立分句。
+    const excerpt = quote.replace(/^(?:如果|若)?(?:场地|余场|库存)?(?:不够|不足|没凑齐|凑不齐|没场)(?:的话)?(?:就|时|则|再|才)?/, '');
+    if (!compact(original).includes(excerpt)) return plan;
+    const { ifInsufficient, ...task } = plan;
+    return { ...task, mode: 'watch', watchText: direct };
+  }
+  if (watchText && (!words.watch.test(watchText) || !compact(original).includes(quote))) return plan;
   return { ...plan, mode: 'conditional', ifInsufficient: 'watch', watchText: matches[0] };
 }
 

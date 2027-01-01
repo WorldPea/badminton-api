@@ -6,7 +6,7 @@ import { localAnswer } from './conversation.ts';
 import { executePlan, futurePrice } from './planExecution.ts';
 import { checkPlan, checkedView, discussing, independentBooking, initialPlan, partialNewPlan, pendingSupplement, requiresTaskCardPrice } from './planGuard.ts';
 import { planInstructions, planSession, type PlanContext } from './planTools.ts';
-import type { PlanToolName } from './planTypes.ts';
+import type { BookingPlan, PlanToolName } from './planTypes.ts';
 import { plain } from './preferences.ts';
 import { badReply, bookingError, history, questions } from './prompt.ts';
 import { multipleDays } from './semantics.ts';
@@ -24,7 +24,7 @@ export function currentText(raw: unknown): string {
 export async function runPlan(
   settings: AgentSettings, config: AgentConfig, text: string, now: number,
   { send, signal, deadline }: Pick<AgentOptions, 'send' | 'signal'> & { deadline?: AbortSignal },
-  context: Pick<PlanContext, 'plan' | 'explain'>, state?: Parameters<typeof planInstructions>[2],
+  context: Pick<PlanContext, 'plan' | 'explain'> & { onAsk?: BookingPlan }, state?: Parameters<typeof planInstructions>[2],
 ): Promise<AgentReply> {
   if (!send) throw new Error(unavailable);
   const fresh = !state?.draft && !state?.pending;
@@ -38,11 +38,13 @@ export async function runPlan(
       instructions: planInstructions(config, now, state), ...session, strictToolReply: true, badReply, unavailable,
       async execute(call, signal) {
         // 只处理单字段追问。纠正后仍经过计划工具的参数、权限和业务校验。
-        if (call.name === 'ask' && Object.keys(call.args).length === 1) {
+        if (call.name === 'ask' && Object.keys(call.args).length === 1 &&
+            typeof call.args.field === 'string' && Object.hasOwn(questions, call.args.field)) {
           if (fresh && !discussing.test(plain(text)) && multipleDays(text)) {
             await session.execute(call, signal);
             return { reply: { action: 'ask', text: questions.unsupported } };
           }
+          if (context.onAsk) return session.execute({ name: 'planBooking', args: context.onAsk }, signal);
           const booking = fresh
             ? (call.args.field === 'unsupported' ? independentBooking(text, config, now) : undefined) ??
               partialNewPlan(text, config, now)

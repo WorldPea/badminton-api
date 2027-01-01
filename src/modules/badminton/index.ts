@@ -189,7 +189,7 @@ async function reply(assistant: ReturnType<typeof createBookingAssistant>, messa
     return fetch(url, init);
   };
   return assistant.reply(id, loadAgentSettings, agentConfig, messages, {
-    reads, readPreferences: () => loadPreferences(), send, signal: live?.signal, onDelta: live?.delta,
+    reads, readPreferences: () => loadPreferences(), send, signal: live?.signal, onDelta: live?.delta, choice: live?.choice,
   });
 }
 
@@ -498,6 +498,7 @@ export function createBadmintonModule(): BusinessModule {
   return {
     id: 'badminton',
     name: '订场助手',
+    supportsChoice: version === 'plan',
     prepare,
     page: '/',
     assets: ['/index.html', '/style.css', '/app.js', '/tasks.js', '/stream.js', '/agent.js', '/module-nav.js'],

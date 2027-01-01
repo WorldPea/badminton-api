@@ -54,7 +54,7 @@ function failure(error: unknown, mod?: BusinessModule): { status: number; messag
  * 每次请求以一个 result 或 error 结尾。被停止时直接结束，浏览器断开后不再写入。
  */
 async function streamReply(
-  res: http.ServerResponse, signal: AbortSignal, mod: BusinessModule, messages: unknown, id?: string,
+  res: http.ServerResponse, signal: AbortSignal, mod: BusinessModule, messages: unknown, id?: string, choice?: string,
 ): Promise<void> {
   const emit = (event: 'progress' | 'delta' | 'result' | 'error', data: unknown) => {
     if (!signal.aborted) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -63,7 +63,7 @@ async function streamReply(
   emit('progress', { stage: 'accepted' });
   try {
     emit('result', await mod.reply(messages, id, {
-      signal, progress: stage => emit('progress', { stage }), delta: text => emit('delta', { text }),
+      signal, choice, progress: stage => emit('progress', { stage }), delta: text => emit('delta', { text }),
     }));
   } catch (error) {
     const { status, message } = failure(error, mod);
@@ -164,10 +164,14 @@ const server = http.createServer(async (req, res) => {
       const gone = new AbortController();
       res.once('close', () => { if (!res.writableFinished) gone.abort(); });
       const body = await readBody(req);
-      if (!body || !Array.isArray(body.messages) || Object.keys(body).length !== 1) throw new Error('请只提交对话消息。');
+      if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages) ||
+          Object.keys(body).some(key => key !== 'messages' && key !== 'choice')) throw new Error('请只提交对话消息。');
       const id = sessionId(req.headers[sessionHeader]);
-      if (wantsEvents(req)) return await streamReply(res, gone.signal, mod, body.messages, id);
-      return json(res, 200, await mod.reply(body.messages, id, { signal: gone.signal }));
+      const { choice } = body;
+      if (choice !== undefined && (!id || !mod.supportsChoice || typeof choice !== 'string' || !/^[\w:-]{1,64}$/.test(choice)))
+        throw new Error('当前会话不支持该选项。');
+      if (wantsEvents(req)) return await streamReply(res, gone.signal, mod, body.messages, id, choice);
+      return json(res, 200, await mod.reply(body.messages, id, { signal: gone.signal, choice }));
     }
 
     mod = enabled.find(item => item.routes?.[key]);

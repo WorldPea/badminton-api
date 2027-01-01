@@ -103,6 +103,90 @@ test('直接挂任务仅准备草稿，显式时刻和偏好在本地核对，�
   assert.deepEqual(f.count, { model: 2, inventory: 0, quote: 0, preferences: 1 });
 });
 
+test('首轮明确直接捡漏，模型误填不足分支时按原条件出捡漏草稿，不查库存', async () => {
+  const text = '周六14到16点，按B7、B6、B4要两块，原价上限400元，帮我捡漏';
+  const saturday = { ...base, date: '2027-01-02', maxPrice: 400 };
+  for (const watchText of ['帮我捡漏', '捡漏']) {
+    const f = fixture();
+    const reply = await f.run(text, { ...saturday, mode: 'conditional', ifInsufficient: 'watch', watchText });
+    assert.equal(reply.action, 'watch', JSON.stringify(reply));
+    assert.deepEqual(reply, await fixture().run(text, { ...saturday, mode: 'watch', watchText }));
+    assert.deepEqual(f.count, { model: 1, inventory: 0, quote: 0, preferences: 0 });
+  }
+  const f = fixture();
+  const other = await f.run('直接捡漏，后天16到18点，按B6、B4要一块，整单原价最多220元，间隔15秒', {
+    ...base, window: ['16:00', '18:00'], courts: ['B6', 'B4'], courtsNeeded: 1, maxPrice: 220, intervalSeconds: 15,
+    mode: 'conditional', ifInsufficient: 'watch', watchText: '捡漏',
+  });
+  assert.equal(other.action, 'watch', JSON.stringify(other));
+  assert.equal(other.params.intervalMs, 15000);
+  assert.equal(other.params.maxPrice, 220);
+  assert.equal(f.count.inventory, 0);
+});
+
+test('独立的捡漏指令不受模型摘录范围或误加的库存条件影响', async () => {
+  const text = '周六14到16点，按B7、B6、B4要两块，原价上限400元，帮我捡漏';
+  const saturday = { ...base, date: '2027-01-02', maxPrice: 400 };
+  const expected = await fixture().run(text, { ...saturday, mode: 'watch', watchText: '帮我捡漏' });
+  assert.equal(expected.action, 'watch');
+  for (const watchText of [text, '原价上限400元，帮我捡漏', '原价上限 400 元, 帮我捡漏',
+    '不够就帮我捡漏', '不够就捡漏', '场地不足时帮我捡漏']) {
+    const f = fixture();
+    const reply = await f.run(text, { ...saturday, mode: 'conditional', ifInsufficient: 'watch', watchText });
+    assert.deepEqual(reply, expected, watchText);
+    assert.deepEqual(f.count, { model: 1, inventory: 0, quote: 0, preferences: 0 });
+  }
+});
+
+test('不能用长摘录覆盖真实缺口、否定、只查或篡改后的条件', async () => {
+  const args = { ...base, mode: 'conditional', ifInsufficient: 'watch', maxPrice: 400 };
+  const prefix = scope + '原价上限400元，';
+  for (const end of ['不够就帮我捡漏', '没场，帮我捡漏']) {
+    for (const stock of [0, 2]) {
+      const f = fixture(stock);
+      const text = prefix + end;
+      const reply = await f.run(text, { ...args, watchText: text });
+      assert.equal(reply.action, stock ? 'preview' : 'watch', end);
+      assert.equal(f.count.inventory, 1);
+    }
+  }
+  const f = fixture();
+  for (const end of ['先别帮我捡漏', '只查余场，帮我捡漏', '帮我捡漏，有场就订', '帮我捡漏，只有卡价低于300元才行']) {
+    const text = prefix + end;
+    assert.equal((await f.run(text, { ...args, watchText: text })).action, 'ask', end);
+  }
+  const text = prefix + '帮我捡漏';
+  for (const watchText of ['不要帮我捡漏', '原价上限500元，帮我捡漏', '不够就帮我捡漏并扣款', '不够就帮我订']) {
+    assert.equal((await f.run(text, { ...args, watchText })).action, 'ask', watchText);
+  }
+  for (const patch of [{ maxPrice: 500 }, { courtsNeeded: 1 }, { courts: ['B4', 'B7', 'B6'] }, { intervalSeconds: 20 }])
+    assert.equal((await f.run(text, { ...args, watchText: text, ...patch })).action, 'ask');
+  assert.equal(f.count.inventory + f.count.quote + f.count.preferences, 0);
+});
+
+test('捡漏的条件、否定和其他动作不能被截成直接捡漏，原始工具参数仍须逐项核对', async () => {
+  const watch = { ...base, mode: 'conditional', ifInsufficient: 'watch', watchText: '捡漏' };
+  for (const end of ['不够就帮我捡漏', '没场，帮我捡漏']) {
+    const f = fixture(2);
+    assert.equal((await f.run(scope + end, watch)).action, 'preview', end);
+    assert.equal(f.count.inventory, 1);
+  }
+  const f = fixture();
+  for (const end of [
+    '有场就帮我捡漏', '只查余场，帮我捡漏', '先别帮我捡漏', '“帮我捡漏”是什么意思',
+    '修改已挂任务，帮我捡漏', '帮我捡漏，够就订', '帮我捡漏，定时开抢', '整单卡价不超过380元才行，帮我捡漏',
+  ]) assert.equal((await f.run(scope + end, watch)).action, 'ask', end);
+  const text = scope + '原价上限400元，帮我捡漏';
+  for (const patch of [
+    { watchText: undefined }, { watchText: '直接捡漏' }, { ifAvailable: 'preview' }, { shortBy: 1 },
+    { date: '2026-12-30' }, { window: ['16:00','18:00'] }, { courts: ['B7','B6','B4','A9'] },
+    { courtsNeeded: 1 }, { maxPrice: 480 }, { maxPrice: undefined }, { intervalSeconds: 15 },
+    { until: '2026-12-28T12:00' }, { cardMaxYuan: 380 },
+  ]) assert.equal((await f.run(text, { ...watch, maxPrice: 400, ...patch })).action, 'ask', JSON.stringify(patch));
+  await assert.rejects(f.run(text, { ...watch, maxPrice: 400, confirm: true }), /未能识别/);
+  assert.equal(f.count.inventory + f.count.quote + f.count.preferences, 0);
+});
+
 test('首次计划缺项追问，排除项不能扩大，额外分支、错误时刻和无依据的参数不能带到卡片', async () => {
   const f = fixture();
   assert.deepEqual(await f.run('后天 B7 一块先看看', { operation: 'new', mode: 'preview', date: base.date, courts: ['B7'], courtsNeeded: 1 }),
