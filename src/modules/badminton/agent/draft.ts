@@ -81,6 +81,8 @@ export function makeDraft(input: JsonObject, config: AgentConfig, now: number): 
     }
     orderedWindows = [...multi].sort((a, b) => daytimeOrder.indexOf(a.join('-')) - daytimeOrder.indexOf(b.join('-')));
     orderedCourts = [...courts].sort((a, b) => b.localeCompare(a));
+    if (orderedWindows.some((w, i) => w !== multi[i]) || orderedCourts.some((c, i) => c !== courts[i]))
+      throw new Error('定时多时段的固定优先级与本次顺序不同，请改用单时段或捡漏。');
     zoneFirst = true;
   }
   const params: BookingParams = {

@@ -66,6 +66,7 @@ async function open(secure = true, tasks: unknown[] = [], candidate?: {
   choices.replaceChildren = () => { choices.children = []; };
   el('agent-max').addEventListener = (event: string, cb: () => void) => { el('agent-max')['on' + event] = cb; };
   el('agent-card').hidden = true;
+  el('agent-review').hidden = true;
   el('agent-card').reset = () => {
     for (const id of ['agent-auto', 'agent-fast', 'agent-pay']) el(id).checked = false;
     for (const id of ['agent-limit', 'agent-max']) el(id).value = '';
@@ -108,7 +109,7 @@ function storage(page: Awaited<ReturnType<typeof open>>, initial = '') {
       setItem: (k, v) => { globalThis.__saved[k] = String(v); },
       removeItem: k => { delete globalThis.__saved[k]; },
     };
-    globalThis.bookingAgent.onReady();`);
+    globalThis.__restore = globalThis.bookingAgent.onReady();`);
   return () => page.run('globalThis.__saved["badminton.agent.state.v1"] || ""') as string;
 }
 
@@ -569,18 +570,17 @@ test('改口请求途中刷新、试算、业务拒绝和重开后均不能恢�
     ...release, action: 'preview', inventory: { status, available: [], selected: [] },
   }))]) {
     await page.send('定时抢场', release);
-    assert.ok(JSON.parse(saved()).draft);
+    assert.deepEqual(Object.keys(JSON.parse(saved())).sort(), ['session', 'stadiumId']);
     const pending = Promise.withResolvers<unknown>();
     const done = page.send('这条改口被拒时不能保存', pending.promise);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(JSON.parse(saved()).draft, null);
+    assert.equal(saved(), '', '处理中刷新不能加载上一份草稿');
     const refreshed = await open();
     storage(refreshed, saved());
     assert.equal(refreshed.el('agent-card').hidden, true);
     pending.resolve(result);
     await done;
-    assert.equal(JSON.parse(saved()).draft, null);
-    assert.equal(JSON.parse(saved()).lastDraftPrompt, '');
+    assert.doesNotMatch(saved(), /draft|lastDraftPrompt|inventory|maxValue/);
     if ('error' in result) {
       assert.equal(page.log.at(-1), result.error);
       assert.doesNotMatch(saved(), /被拒的错误详情|这条改口被拒时不能保存/);
@@ -662,7 +662,7 @@ test('输入框提示可以问助手能做什么，底部说明隐私和普通�
   assert.match(dialog, /请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。/);
 });
 
-test('确认卡支持原价回退、多时段单场回退、替换同日等待任务及一键填入主表单且不带入授权', async () => {
+test('主表单不能放宽双场草稿，确认卡仍可单独勾选回退和替换任务', async () => {
   const waitingTask = {
     id: 'wait-sat-1', date: '2099-12-19', status: 'waiting', mode: 'release',
     plan: { windows: [['14:00', '16:00']], courts: ['B7'], courtsNeeded: 1 },
@@ -683,15 +683,19 @@ test('确认卡支持原价回退、多时段单场回退、替换同日等待�
   assert.match(page.el('agent-summary').textContent, /14:00–16:00 › 16:00–18:00/);
   assert.equal(page.el('agent-flex-row').hidden, false);
 
-  // 一键填入主表单：同步参数但主表单不勾选自动建单或扣卡。
-  page.el('agent-fill-form').onclick();
-  assert.equal(page.run('state.mode'), 'schedule');
-  assert.equal(page.el('weekend-plan').checked, true);
-  assert.equal(page.el('weekend-pair').checked, true);
-  assert.equal(page.el('task-date').value, '2099-12-19');
-  assert.equal(page.el('task-max').value, '480');
-  assert.equal(page.el('task-confirm').checked, false);
-  assert.equal(page.el('card-pay').checked, false);
+  await page.el('agent-fill-form').onclick();
+  assert.match(page.el('agent-error').textContent, /主表单.*时段.*场地/);
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.equal(page.run('state.mode'), 'now');
+  assert.equal(page.el('weekend-plan').checked, false);
+  assert.equal(page.el('weekend-pair').checked, false);
+  assert.equal(page.el('task-date').value, '');
+  assert.equal(page.el('task-max').value, '');
+  await page.submit();
+  assert.deepEqual(page.paths, ['/api/agent'], '不能用需要单场回退的预设提交严格两块需求');
+  assert.equal(page.el('agent-flex').checked, false);
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.match(page.el('agent-error').textContent, /固定两块/);
 
   // 勾选自动建单、扣卡、无卡价按原价回退、单场回退及替换同日等待任务后提交。
   page.el('agent-auto').checked = true;
@@ -721,34 +725,349 @@ test('确认卡支持原价回退、多时段单场回退、替换同日等待�
   assert.equal(submitted.body.maxCardPayment, 360);
 });
 
-test('sessionStorage 恢复同馆未过期草稿时清空全部授权，会话过期后可一键带入上份条件', async () => {
-  const tab = await open();
-  const saved = storage(tab);
-  await tab.send('定时抢场', release);
-  tab.grant();
-  tab.el('agent-max').value = '390';
-  tab.el('agent-max').onchange();
-  const savedRaw = saved();
-  assert.ok(savedRaw);
-  assert.doesNotMatch(savedRaw, /220|agent-pay|cardPay/, '不保存扣卡上限或授权勾选');
+test('主表单回填前核对时段、日期、卡价和完整周末预设，不能丢条件或默认允许单场', async () => {
+  const { run, el, paths } = await open();
+  run(`state.mode = 'watch'; state.selectedCourts = ['B3']; state.date = '2099-12-18';
+    $('from').options = [{ value:'14:00' }]; $('to').options = [{ value:'16:00' }];
+    $('watch-max').value = '420'; $('watch-confirm').checked = true;
+    const draft = ${JSON.stringify(release)};
+    const preset = { ...draft.params, zoneFirst: true, windows: WEEKEND_WINDOWS, courts: WEEKEND_COURTS, courtsNeeded: 1 };
+    const fill = (params, action = 'release', inventory) => bookingWorkbench.fillFromDraft({ ...draft, action, params, inventory });`);
+  for (const call of [
+    "fill({ ...draft.params, window: ['10:00', '12:00'] })",
+    "fill({ ...draft.params, courtsNeeded: 5 })",
+    "fill({ ...draft.params, at: undefined })",
+    "fill(draft.params, 'watch')",
+    "fill({ ...draft.params, windows: WEEKEND_WINDOWS, intervalMs: 10000, until: '2099-12-18T12:00' }, 'watch')",
+    "fill(draft.params, 'book')",
+    "fill({ ...preset, courtsNeeded: 2 })",
+    "fill({ ...preset, courts: WEEKEND_COURTS.slice(1) })",
+    "fill({ ...preset, windows: [...WEEKEND_WINDOWS].reverse() })",
+    "fill({ ...preset, courts: [...WEEKEND_COURTS].reverse() })",
+  ]) {
+    assert.equal(run(call), false, call);
+    assert.equal(run('state.mode'), 'watch');
+    assert.equal(run('state.selectedCourts.join()'), 'B3');
+    assert.equal(el('watch-max').value, '420');
+    assert.equal(el('watch-confirm').checked, true);
+    assert.equal(el('weekend-plan').checked, false);
+    assert.equal(el('weekend-pair').checked, false);
+  }
+  run('state.dates = [{ date: draft.params.date }]');
+  assert.equal(run("fill(draft.params, 'book', { cardPrice: 32000 })"), false);
+  assert.equal(run('state.date'), '2099-12-18');
+  assert.equal(run('fill(preset)'), true);
+  assert.equal(el('weekend-plan').checked, true);
+  assert.equal(el('weekend-pair').checked, false);
+  assert.equal(el('watch-confirm').checked, false);
+  assert.deepEqual(paths, []);
+});
 
-  // 模拟同一标签页刷新重载
+test('单时段按原顺序、数量和时刻填入主表单，清除旧授权、扣卡上限、首发偏移和未指定的预算', async () => {
+  const { run, el, send } = await open();
+  el('from').options = [{ value: '14:00' }];
+  el('to').options = [{ value: '16:00' }];
+  const grants = ['task-confirm', 'task-fast', 'watch-confirm', 'card-pay', 'allow-full-price', 'weekend-plan', 'weekend-pair'];
+  for (const id of grants) el(id).checked = true;
+  el('task-margin').value = '-100';
+  el('task-max').value = '480';
+  el('card-max').value = '390';
+  await send('定时抢场', { ...release, params: { ...release.params, maxPrice: undefined, at: '07:10:03', daysBefore: 6 } });
+  await el('agent-fill-form').onclick();
+  assert.equal(run('state.mode'), 'schedule');
+  assert.equal(run('state.selectedCourts.join()'), 'B7,B4');
+  assert.equal(run('state.courtsNeeded'), 2);
+  assert.equal(el('from').value, '14:00');
+  assert.equal(el('to').value, '16:00');
+  assert.equal(el('task-date').value, release.params.date);
+  assert.equal(el('task-days').value, '6');
+  assert.equal(el('task-at').value, '07:10:03');
+  for (const id of grants) assert.equal(el(id).checked, false, id);
+  for (const id of ['task-max', 'card-max', 'task-margin']) assert.equal(el(id).value, '', id);
+
+  await send('捡漏', { ...release, action: 'watch', params: {
+    ...release.params, mode: 'watch', courts: ['B4', 'B7'], courtsNeeded: 1,
+    until: '2099-12-18T12:34', intervalMs: 15000, maxPrice: 280,
+  } });
+  await el('agent-fill-form').onclick();
+  assert.equal(run('state.mode'), 'watch');
+  assert.equal(run('state.selectedCourts.join()'), 'B4,B7');
+  assert.equal(run('state.courtsNeeded'), 1);
+  assert.equal(el('watch-until').value, '2099-12-18T12:34');
+  assert.equal(run('state.watchUntilManual'), true);
+  assert.equal(el('watch-interval').value, '15');
+  assert.equal(el('watch-max').value, '280');
+
+  run(`state.dates = [{ date: '${release.params.date}' }]; loadMatrix = async () => {};`);
+  el('dates').appendChild = () => {};
+  el('book-max').value = '500';
+  assert.equal(run(`bookingWorkbench.fillFromDraft({action: 'book', params: ${JSON.stringify(release.params)}})`), true);
+  assert.equal(run('state.mode'), 'now');
+  assert.equal(run('state.date'), release.params.date);
+  assert.equal(el('book-max').value, '400');
+});
+
+test('刷新只恢复服务端核实的条件，过期后清除会话，不把金额或操作方式带到新会话', async () => {
+  const page = await open();
+  const saved = storage(page);
+  await page.send('定时抢场', { ...release, revision: 'card-one' });
+  page.grant();
+  page.el('agent-max').value = '390';
+  await page.el('agent-max').onchange();
+  const raw = saved();
+  const session = JSON.parse(raw).session;
+  assert.deepEqual(JSON.parse(raw), { session, stadiumId: 2158 });
+  assert.deepEqual(page.caps, [{ session, revision: 'card-one', maxPrice: 390 }]);
+  await page.send('预检是什么意思', text);
+  assert.doesNotMatch(saved(), /390|订场|预检|agent-pay|cardPay|B7|card-one/);
+
   const reloaded = await open();
-  const restored = storage(reloaded, savedRaw);
-  assert.equal(JSON.parse(restored()).maxValue, '390');
-  assert.equal(reloaded.el('agent-card').hidden, false);
-  assert.deepEqual(reloaded.granted(), [], '刷新恢复后授权勾选一律为空');
+  reloaded.replies.push({ summary: '周日 · B7 › B4 · 原价上限 390 元' });
+  const restored = storage(reloaded, raw);
+  await reloaded.run('__restore');
+  assert.equal(reloaded.requests[0].path, '/api/agent/session');
+  assert.deepEqual(reloaded.requests[0].body, { action: 'restore', session });
+  assert.equal(reloaded.el('agent-card').hidden, true);
+  assert.deepEqual(reloaded.granted(), []);
   assert.equal(reloaded.el('agent-limit').value, '');
-  assert.ok(reloaded.log.some((line: string) => /已恢复本页未提交方案/.test(line)));
-
-  // 模拟 30 分钟后服务端返回已失效，页面出现一键带入按钮
-  const oldSession = JSON.parse(savedRaw).session;
+  assert.ok(reloaded.log.some(line => /已恢复.*B7.*390/.test(line)));
   await reloaded.send('改到周日', { action: 'ask', text: '上一份对话已失效，请点“新对话”后重新说明订场条件。' });
-  assert.equal(reloaded.el('agent-review').hidden, false);
-  assert.equal(reloaded.el('agent-review').textContent, '带入上一份条件重新开始');
-  reloaded.el('agent-review').onclick();
-  assert.match(reloaded.el('agent-input').value, /2099-12-19.*14:00–16:00.*B7、B4.*2 块/);
-  assert.match(reloaded.el('agent-input').value, /原价上限 390 元/);
-  await reloaded.send(reloaded.el('agent-input').value, release);
-  assert.notEqual(reloaded.session(), oldSession, '一键续接开启全新会话标识');
+  assert.equal(restored(), '');
+  assert.equal(reloaded.el('agent-review').hidden, true);
+  assert.equal(reloaded.el('agent-input').value, '');
+  await reloaded.send('定时抢场', ask);
+  assert.notEqual(reloaded.session(), session);
+  assert.doesNotMatch(JSON.stringify(reloaded.requests.at(-1)), /390|B7|周日/);
+});
+
+test('旧缓存、服务重启、未知身份和核验断线均不恢复文字、金额、授权或卡片', async () => {
+  for (const result of [null, { expired: true }, new Error('network')]) {
+    const page = await open();
+    const state = { stadiumId: 2158, session: 'expired-session-01' };
+    if (result) page.replies.push(result);
+    const saved = storage(page, JSON.stringify(result ? state :
+      { ...state, draft: release, maxValue: '390', logItems: [{ text: '私有历史' }] }));
+    await page.run('__restore');
+    assert.equal(saved(), '');
+    assert.deepEqual(page.paths, result ? ['/api/agent/session'] : []);
+    assert.doesNotMatch(JSON.stringify(page.log), /B7|390|私有历史/);
+    assert.equal(page.el('agent-card').hidden, true);
+    assert.equal(page.el('agent-review').hidden, true);
+    assert.deepEqual(page.granted(), []);
+  }
+});
+
+test('手动清空金额后同步 null，插问、回填、后续请求不再沿用旧价，条件摘要仅在页面展示', async () => {
+  const page = await open();
+  const saved = storage(page);
+  page.el('from').options = [{ value: '14:00' }];
+  page.el('to').options = [{ value: '16:00' }];
+  await page.send('定时抢场', release);
+  page.el('agent-max').value = '';
+  await page.el('agent-fill-form').onclick();
+  assert.equal(page.el('task-max').value, '');
+  await page.send('你能做什么', text);
+  assert.equal(page.caps[0].maxPrice, null);
+  assert.equal(page.el('agent-max').value, '');
+  await page.send('预算减50', { action: 'ask', summary: '当前 B7、B4 两块', text: '请说明原价上限' });
+  assert.ok(page.log.some(line => /当前 B7、B4 两块/.test(line)));
+  assert.doesNotMatch(JSON.stringify(page.requests.at(-1)?.body), /400/);
+  assert.deepEqual(Object.keys(JSON.parse(saved())).sort(), ['session', 'stadiumId']);
+  await page.send('清空这次订场条件', { action: 'ask', text: '本次订场条件已清空', cleared: true });
+  assert.equal(saved(), '');
+  assert.equal(page.el('agent-card').hidden, true);
+});
+
+test('换订场账号撤卡并拦截迟到的旧回复，旧方案回填需服务端核实', async () => {
+  const page = await open();
+  page.run("state.header.agentScope = 'first'; bookingAgent.onReady()");
+  const saved = storage(page);
+  await page.send('定时抢场', { ...release, revision: 'old-card' });
+  page.grant();
+  page.replies.push({ error: '对话已失效' });
+  await page.el('agent-fill-form').onclick();
+  assert.equal(page.requests.at(-1)?.path, '/api/agent/session');
+  assert.equal(page.el('agent-card').hidden, true);
+  assert.deepEqual(page.granted(), []);
+  await page.send('定时抢场', release);
+  const pending = Promise.withResolvers<unknown>();
+  const done = page.send('调整日期', pending.promise);
+  await new Promise(resolve => setImmediate(resolve));
+  page.run("state.header.agentScope = 'second'; bookingAgent.onReady()");
+  pending.resolve(release);
+  await done;
+  assert.equal(page.el('agent-card').hidden, true);
+  assert.deepEqual(page.log, []);
+  assert.equal(saved(), '');
+});
+
+test('同页重新打开助手不触发刷新恢复，不撤掉本页仍有效的方案', async () => {
+  const page = await open();
+  storage(page);
+  await page.send('定时抢场', { ...release, revision: 'current' });
+  page.el('agent-close').onclick();
+  page.el('agent-open').onclick();
+  await page.run('bookingAgent.onReady()');
+  assert.deepEqual(page.paths, ['/api/agent']);
+  assert.equal(page.el('agent-card').hidden, false);
+});
+
+test('换账号后旧的任务视图不能继续展示或解锁新会话', async () => {
+  const page = await open();
+  page.run("state.header.agentScope = 'first'; bookingAgent.onReady()");
+  const slow = Promise.withResolvers<any>();
+  page.el('agent').readTasks = () => slow.promise;
+  page.run("const originalRead = api; api = (path, options) => path === '/api/tasks' ? $('agent').readTasks() : originalRead(path, options)");
+  const old = page.el('agent-tasks').onclick();
+  page.run("state.header.agentScope = 'second'; bookingAgent.onReady()");
+  const next = Promise.withResolvers<any>();
+  const answer = page.send('定时抢场', next.promise);
+  await new Promise(resolve => setImmediate(resolve));
+  slow.resolve({ tasks: [] });
+  await old;
+  assert.equal(page.el('agent-send').disabled, true);
+  assert.deepEqual(page.log, ['定时抢场']);
+  next.resolve(release);
+  await answer;
+  assert.equal(page.el('agent-send').disabled, false);
+});
+
+test('手改上限排队时发消息，最终值只保存一次，不用未核实金额提交', async () => {
+  const page = await open();
+  const saved = storage(page);
+  const writes: { maxPrice: number; done: () => void }[] = [];
+  page.el('agent').edit = (value: number) => new Promise<void>(done => writes.push({ maxPrice: value, done }));
+  page.run("const oldApi = api; api = (path, options) => path === '/api/agent/max-price' ? $('agent').edit(JSON.parse(options.body).maxPrice) : oldApi(path, options)");
+  await page.send('定时抢场', { ...release, revision: 'first' });
+  page.el('agent-max').value = '380';
+  const first = page.el('agent-max').onchange();
+  page.el('agent-max').value = '350';
+  const second = page.el('agent-max').onchange();
+  const answer = page.send('现在记住了哪些条件', text);
+  writes[0].done();
+  await first;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved(), '');
+  assert.deepEqual(writes.map(w => w.maxPrice), [380,350]);
+  writes[1].done();
+  await Promise.all([second, answer]);
+  assert.equal(page.el('agent-max').value, '350');
+  assert.deepEqual(page.paths, ['/api/agent','/api/agent']);
+});
+
+test('关掉助手后迟到的偏好不能弹出，重新打开也不能复用上次的面板确认', async () => {
+  const page = await open();
+  page.run(`state.header.agentScope = 'page-id'; bookingAgent.onReady();
+    globalThis.panels = [];
+    globalThis.preferencePanel = { open(data) { panels.push(data); }, reset() {} };`);
+  const result = { action:'preferences', data:{ preferences:{ courts:['B3'] }, canImport:false, version:'v1' } };
+  const pending = Promise.withResolvers<any>();
+  const done = page.send('查看我的习惯', pending.promise);
+  await new Promise(resolve => setImmediate(resolve));
+  page.el('agent-close').onclick();
+  page.el('agent-open').onclick();
+  pending.resolve(result);
+  await done;
+  assert.equal(page.run('panels.length'), 0);
+  await page.send('查看我的习惯', result);
+  assert.equal(page.run('panels.length'), 1);
+  await page.send('定时抢场', release);
+  assert.equal(page.requests.at(-1)!.headers['X-Agent-Scope'], 'page-id');
+  assert.doesNotMatch(JSON.stringify(page.requests.at(-1)!.body), /B3|查看我的习惯|preferences/);
+});
+
+test('习惯面板迟到的旧读取不得覆盖新状态，保存超时后只允许重新读取', async () => {
+  const page = await open();
+  page.run(`state.header.agentScope = 'page-id'; bookingAgent.onReady();
+    $('pref-panel').showModal = function(){this.open = true};
+    $('pref-panel').close = function(){this.open = false};
+    for(const period of ['weekday','weekend']) for(const part of ['start','end']) $('pref-' + period + '-' + part).appendChild = () => {};
+    const originalSetTimeout = setTimeout;
+    globalThis.timeouts = [];
+    setTimeout = (fn, ms) => ms >= 5000 ? timeouts.push(fn) : originalSetTimeout(fn,ms);`);
+  page.run(read('preferences.js'));
+  const first = Promise.withResolvers<any>();
+  page.replies.push(first.promise);
+  const delayed = page.el('agent-manage-pref').onclick();
+  await page.el('pref-close').onclick();
+  const current = { preferences:{ courts:['B3'] }, version:'v1', canImport:false };
+  page.replies.push(current);
+  await page.el('agent-manage-pref').onclick();
+  first.resolve({ preferences:{}, version:'v0', canImport:false });
+  await delayed;
+  assert.equal(page.el('agent-pref').hidden, false);
+  assert.equal(page.el('pref-courts').value, 'B3');
+  page.replies.push({ ...current, proposal:{ id:'proposed', next:{} } });
+  await page.el('pref-clear').onclick();
+  page.replies.push(new Promise(() => {}));
+  const sending = page.el('pref-save').onclick();
+  assert.ok(page.run('timeouts.length'));
+  page.run('timeouts.at(-1)()');
+  await sending;
+  assert.equal(page.el('pref-reload').hidden, false);
+  assert.equal(page.el('pref-close').disabled, false);
+  assert.equal(page.el('pref-save').onclick, null);
+  assert.match(page.el('pref-error').textContent, /重新读取/);
+});
+
+test('历史查询不入对话缓存，选择后只发日期和记录标识，试算撤下旧卡并清空授权', async () => {
+  const page = await open();
+  page.run(`state.header.agentScope = 'episode-page'; bookingAgent.onReady();
+    globalThis.panels = [];
+    globalThis.episodePanel = { open(data) { panels.push(data); }, reset() {} };`);
+  const saved = storage(page);
+  await page.send('定时抢场', release);
+  page.grant();
+  const id = page.session();
+  await page.send('上次为什么没抢到', { action:'episodes', data:{ message:'查询结果仅本地', version:'selection-version' } });
+  assert.equal(page.run('panels.length'), 1);
+  assert.equal(page.el('agent-card').hidden, false);
+  assert.deepEqual(page.granted(), []);
+  assert.doesNotMatch(saved(), /上次|查询结果|selection-version/);
+  page.grant();
+  await page.el('agent-episodes').onclick();
+  assert.deepEqual(page.granted(), []);
+  const trial = { ...release, action:'preview', params:{ ...release.params, courts:['B3'], courtsNeeded:1, maxPrice:undefined },
+    inventory:{ status:'available', available:['B3'], selected:['B3'], totalPrice:20000 } };
+  page.replies.push(trial);
+  const request = { action:'reuse', id:'record-id', date:release.params.date, version:'selection-version', confirmed:true };
+  await page.run(`bookingAgent.episodes(${JSON.stringify(request)})`);
+  assert.equal(page.el('agent-card').hidden, true);
+  assert.ok(page.log.some(line => /B3.*仅试算/s.test(line)));
+  const sent = page.requests.at(-1)!;
+  assert.equal(sent.path, '/api/agent/episodes');
+  assert.deepEqual(sent.body, { ...request, session:id, scope:'episode-page' });
+  await page.submit();
+  await page.send('改期', ask);
+  assert.doesNotMatch(JSON.stringify(page.requests.at(-1)?.body), /record-id|selection-version|B3|查询结果|上次为什么/);
+  assert.doesNotMatch(saved(), /B3|record-id|selection-version/);
+  assert.equal(page.paths.some(p => p === '/api/task' || p === '/api/book'), false);
+});
+
+test('经历请求遇换号、关窗或不合法的建单回包不得弹旧面板、显示旧场地或提交', async () => {
+  const page = await open();
+  page.run(`state.header.agentScope = 'scope-one'; bookingAgent.onReady();
+    globalThis.opened = 0;
+    globalThis.episodePanel = { open() { opened++; }, reset() {} };`);
+  const late = Promise.withResolvers<any>();
+  const answering = page.send('查看订场经历', late.promise);
+  await new Promise(resolve => setImmediate(resolve));
+  page.el('agent-close').onclick();
+  page.el('agent-open').onclick();
+  late.resolve({ action:'episodes', data:{} });
+  await answering;
+  assert.equal(page.run('opened'), 0);
+  const reuse = () => page.run("bookingAgent.episodes({action:'reuse',id:'id',date:'2099-12-19',version:'rev',confirmed:true})");
+  page.replies.push(release);
+  await assert.rejects(reuse());
+  assert.equal(page.el('agent-card').hidden, true);
+  const pending = Promise.withResolvers<any>();
+  page.replies.push(pending.promise);
+  const trial = reuse();
+  await new Promise(resolve => setImmediate(resolve));
+  page.run("state.header.agentScope = 'scope-two'; bookingAgent.onReady()");
+  pending.resolve({ action:'ask', text:'private-reply' });
+  await assert.rejects(trial);
+  assert.deepEqual(page.log, []);
+  assert.equal(page.el('agent-card').hidden, true);
 });

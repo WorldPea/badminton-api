@@ -573,8 +573,7 @@ export function checkMultiWindows(windows: [string, string][], request: Request)
   if (!validWindows(windows)) return false;
   const spoken = request.said.window?.options;
   if (!spoken || request.said.window?.pick || spoken.length !== windows.length) return false;
-  const keys = new Set(spoken.map(w => w.join('-')));
-  return windows.every(w => keys.has(w.join('-')));
+  return windows.every((w, i) => w.join('-') === spoken[i].join('-'));
 }
 
 /** 初次计划不从客户端恢复条件。核对后的参数才有资格读取库存。 */
@@ -660,6 +659,7 @@ export function checkPlan(
     ...plan,
     ...(multi ? { windows: multi, window: undefined } : { window }),
     courts: checked.next.courts,
+    ...(request.excluded.size ? { excludeCourts: [...request.excluded] } : {}),
     courtsNeeded,
     ...(reviewNote ? { reviewNote } : {}),
   };

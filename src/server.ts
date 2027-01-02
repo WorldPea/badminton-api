@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { sessionHeader, sessionId } from './core/session.ts';
 import { runtime, runtimeLabel } from './core/runtime.ts';
 import { webLogin } from './core/webLogin.ts';
-import { loadModules, type BusinessModule } from './modules.ts';
+import { loadModules, type BusinessModule, type Live, type WebSession } from './modules.ts';
 
 delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
 
@@ -54,16 +54,16 @@ function failure(error: unknown, mod?: BusinessModule): { status: number; messag
  * 每次请求以一个 result 或 error 结尾。被停止时直接结束，浏览器断开后不再写入。
  */
 async function streamReply(
-  res: http.ServerResponse, signal: AbortSignal, mod: BusinessModule, messages: unknown, id?: string, choice?: string,
+  res: http.ServerResponse, live: Live, mod: BusinessModule, messages: unknown, id?: string,
 ): Promise<void> {
   const emit = (event: 'progress' | 'delta' | 'result' | 'error', data: unknown) => {
-    if (!signal.aborted) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    if (!live.signal.aborted) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
   emit('progress', { stage: 'accepted' });
   try {
     emit('result', await mod.reply(messages, id, {
-      signal, choice, progress: stage => emit('progress', { stage }), delta: text => emit('delta', { text }),
+      ...live, progress: stage => emit('progress', { stage }), delta: text => emit('delta', { text }),
     }));
   } catch (error) {
     const { status, message } = failure(error, mod);
@@ -134,9 +134,12 @@ const server = http.createServer(async (req, res) => {
   if (stopping) return json(res, 503, { error: '服务正在停止' });
   const url = URL.parse(req.url ?? '/', `http://${HOST}:${PORT}`);
   if (!url) return json(res, 400, { error: '请求地址无效' });
+  let webSession: WebSession | undefined;
   if (authorize) {
     try {
-      if (!await authorize(req, res, url.pathname)) return;
+      const authorized = await authorize(req, res, url.pathname);
+      if (!authorized) return;
+      webSession = authorized;
     } catch {
       return json(res, 500, { error: '登录校验失败，请稍后重试。' });
     }
@@ -170,16 +173,25 @@ const server = http.createServer(async (req, res) => {
       const { choice } = body;
       if (choice !== undefined && (!id || !mod.supportsChoice || typeof choice !== 'string' || !/^[\w:-]{1,64}$/.test(choice)))
         throw new Error('当前会话不支持该选项。');
-      if (wantsEvents(req)) return await streamReply(res, gone.signal, mod, body.messages, id, choice);
-      return json(res, 200, await mod.reply(body.messages, id, { signal: gone.signal, choice }));
+      const live: Live = { signal: gone.signal, choice };
+      if (mod.id === 'badminton' && webSession) live.webSession = webSession;
+      if (mod.id === 'badminton' && req.headers['x-agent-scope'] !== undefined) {
+        const scope = req.headers['x-agent-scope'];
+        if (typeof scope !== 'string') throw new Error('请刷新后重新核对订场账号。');
+        live.agentScope = scope;
+      }
+      if (wantsEvents(req)) return await streamReply(res, live, mod, body.messages, id);
+      return json(res, 200, await mod.reply(body.messages, id, live));
     }
 
     mod = enabled.find(item => item.routes?.[key]);
     const handler = mod?.routes?.[key];
     if (!handler) return json(res, 404, { error: '没有这个接口' });
+    const stopped = key === 'POST /api/agent/episodes' ? new AbortController() : undefined;
+    if (stopped) res.once('close', () => { if (!res.writableFinished) stopped.abort(); });
     const body = req.method === 'POST' ? await readBody(req) : {};
     if (stopping) return json(res, 503, { error: '服务正在停止' });
-    json(res, 200, await handler(body, url));
+    json(res, 200, await handler(body, url, mod?.id === 'badminton' ? webSession : undefined, stopped?.signal));
   } catch (error) {
     const { status, message } = failure(error, mod);
     json(res, status, { error: message });

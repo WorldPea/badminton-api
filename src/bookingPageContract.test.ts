@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -19,7 +20,7 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   const load = (file: string) => import(pathToFileURL(path.join(src, file)).href);
   const config = await load('config.ts');
   config.saveConfig({ ...config.DEFAULT_CONFIG, cardPay: true, contactMobile: '13800000000', maxPrice: 50000 });
-  config.saveCredentials({ xCentreToken: 'test', c: 'test' });
+  config.saveCredentials({ xCentreToken: 'test', c: 'test', accountKey: createHash('sha256').update('13800000000').digest('hex') });
   const plan = { date: '2099-12-19', window: ['14:00', '16:00'], courts: ['B7', 'B4'], courtsNeeded: 1, maxPrice: 500 };
   const venueWrites: string[] = [];
   let reads = 0;
@@ -47,8 +48,10 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   });
 
   const localFetch = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+  const modelBodies: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     assert.equal(String(url), 'https://model.invalid/chat/completions');
+    modelBodies.push(String(init.body));
     const args = { ...plan, operation: 'new', mode: 'book', bookText: '帮我订场' };
     const tool = { id: 'mock', type: 'function', function: { name: 'planBooking', arguments: JSON.stringify(args) } };
     return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [tool] } }] });
@@ -91,7 +94,7 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
       if (!fields.has(id)) fields.set(id, {
         checked: false, value: '', classList: {add(){}, remove(){}, toggle(){}},
         addEventListener(){}, setAttribute(){}, querySelectorAll(){return []},
-        appendChild(){}, focus(){}, reset(){},
+        appendChild(){}, focus(){}, reset(){}, showModal(){ this.open = true; }, close(){ this.open = false; },
       });
       return fields.get(id);
     };`);
@@ -106,6 +109,23 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
     }
   }
   await ready.promise;
+  await run("$('agent-manage-pref').onclick()");
+  assert.equal(run("$('pref-panel').open"), true);
+  await run(`$('pref-courts').value = 'B3、A2';
+    $('pref-count').value = '2';
+    $('pref-edit').oninput();
+    $('pref-preview').onclick()`);
+  const file = path.join(root, 'data/preferences.local.json');
+  assert.equal(fs.existsSync(file), false);
+  assert.match(run("$('pref-new-courts').textContent"), /B3.*A2/);
+  await run("$('pref-save').onclick()");
+  assert.equal(run("$('agent-pref').hidden"), false);
+  assert.equal(fs.existsSync(file), true);
+  run("$('pref-close').onclick(); $('agent-pref').onclick()");
+  assert.match(run("$('agent-input').value"), /按老规矩/);
+  assert.doesNotMatch(run("$('agent-input').value"), /订|扣卡|捡漏|极速/);
+  assert.equal(modelBodies.length, 0);
+  assert.equal(reads, 0);
   await run(`$('card-pay').checked = true;
     $('agent-input').value = '2099-12-19 14 到 16 点，按 B7、B4 要一块，原价上限 500 元，帮我订场';
     $('agent-compose').onsubmit({preventDefault(){}})`);
@@ -113,6 +133,24 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   assert.equal(reads, 1);
   assert.equal(submissions.length, 0);
   assert.equal(venueWrites.length, 0);
+  const original = fs.readFileSync(file, 'utf8');
+  await run(`$('agent-pay').checked = true;
+    $('agent-limit').value = '220';
+    $('agent-input').value = '以后周末默认下午两点到四点';
+    $('agent-compose').onsubmit({preventDefault(){}})`);
+  assert.equal(run("$('pref-panel').open"), true);
+  assert.equal(run("$('pref-new-weekend').textContent"), '14:00–16:00');
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  await run("$('pref-save').onclick()");
+  assert.match(fs.readFileSync(file, 'utf8'), /14:00/);
+  run("$('pref-close').onclick()");
+  assert.equal(run("$('agent-card').hidden"), false);
+  assert.equal(run("$('agent-pay').checked"), false);
+  assert.equal(run("$('agent-limit').value"), '');
+  assert.equal(modelBodies.length, 1);
+  assert.doesNotMatch(modelBodies[0], /B3、A2|以后周末|proposalId|private-/);
+  assert.equal(reads, 1);
+  assert.equal(submissions.length, 0);
   await run("$('agent-max').value = '500.01'; $('agent-run').onclick()");
   assert.match(run("$('agent-error').textContent"), /原价上限/);
   await run("$('agent-max').value = '500'; $('agent-run').onclick()");
@@ -123,6 +161,10 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   assert.deepEqual(submissions[0].courts, ['B4']);
   assert.equal(submissions[0].maxPrice, 500);
   assert.equal(submissions[0].cardPay, false);
+  assert.ok((submissions[0].agentDraft as any)?.revision);
+  const repeated = await localFetch(origin + '/api/book', { method: 'POST', body: JSON.stringify(submissions[0]) });
+  assert.equal(repeated.status, 400);
+  assert.match((await repeated.json()).error, /失效/);
   assert.equal(reads, 2);
   assert.equal(venueWrites.length, 1);
   assert.equal(created?.totalAmount, 50000);
@@ -131,4 +173,5 @@ test('网页助手经真实对话和建单路由提交，只复查命中场地�
   assert.equal(saved.maxPrice, 50000);
   assert.equal(saved.cardPay, false);
   assert.equal(saved.bookedCourt, 'B4');
+  assert.equal(saved.agentDraft, undefined);
 });

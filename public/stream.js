@@ -2,6 +2,7 @@
 globalThis.webFetch = async (path, options) => {
   const response = await fetch(path, options);
   if (response.status === 401 && response.headers?.get('X-Badminton-Login') === 'required') {
+    globalThis.bookingAgent?.invalidate?.();
     location.replace('/login');
     throw new Error('请重新登录订场助手。');
   }

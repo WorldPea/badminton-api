@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { DEFAULT_CONFIG } from './config.ts';
+import { preferenceKey } from './modules/badminton/agent/preferenceStore.ts';
 import { preferencePlan, preferenceScope, type Preferences } from './modules/badminton/agent/preferences.ts';
 import { questions } from './modules/badminton/agent/prompt.ts';
 
@@ -47,7 +49,7 @@ test('逐项按 本次要求、排除、习惯 的顺序取值，后说的覆盖
   assert.deepEqual(resolve('按老规矩', '周六，自动扣卡，上限 440，极速，直接建单')?.defaults, habits);
 });
 
-/** 在临时副本中加载订场模块，时间固定为 2026-12-22 周二。模型、偏好和会话都是虚构的，捡漏草稿不需要场馆凭据。 */
+/** 在临时副本中加载订场模块，时间固定为 2026-12-22 周二。模型、偏好和会话都是虚构的，捡漏草稿不访问场馆。 */
 test('模块对话中补日期、回答追问时沿用习惯，出方案、改口、会话失效或新对话后停止', async t => {
   const prevAssistant = process.env.BADMINTON_ASSISTANT;
   process.env.BADMINTON_ASSISTANT = 'legacy';
@@ -62,7 +64,13 @@ test('模块对话中补日期、回答追问时沿用习惯，出方案、改�
   const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), JSON.stringify(value));
   write('package.json', { type: 'module' });
   write('agent.local.json', { baseUrl: 'https://offline.invalid', apiKey: 'fixture', model: 'test' });
-  write('preferences.local.json', habits);
+  fs.mkdirSync(path.join(root, 'data'));
+  const accountKey = 'synthetic-account';
+  write('data/credentials.json', { accountKey, xCentreToken: 'fake', c: 'fake' });
+  const save = (value: unknown) => write('data/preferences.local.json', {
+    format: 1, imported: false, profiles: { [preferenceKey(accountKey, DEFAULT_CONFIG)]: value },
+  });
+  save(habits);
   const { createBadmintonModule } = await import(pathToFileURL(path.join(root, 'src/modules/badminton.ts')).href);
   let next: [string, Record<string, unknown>];
   const prompts: string[] = [];
@@ -88,7 +96,7 @@ test('模块对话中补日期、回答追问时沿用习惯，出方案、改�
       },
     };
   };
-  const applied = () => /B7、B6、A7.*同时需要 2 块/.test(prompts.at(-1)!);
+  const applied = () => /习惯.*本地/.test(prompts.at(-1)!);
   const watch = 'prepareWatchTask';
   const conditions = ({ params }: any) => params && [params.date, params.window, params.courts, params.courtsNeeded];
   const expected = [plan.date, plan.window, plan.courts, 2];
@@ -98,6 +106,7 @@ test('模块对话中补日期、回答追问时沿用习惯，出方案、改�
   assert.deepEqual(await kept.say('先看看我的任务', 'listTasks'), { action: 'tasks' });
   const reply = await kept.say('周六', watch, plan);
   assert.ok(applied());
+  assert.doesNotMatch(prompts.at(-1)!, /B7|B6|A7|14:00|16:00/);
   assert.deepEqual(conditions(reply), expected);
   assert.doesNotMatch(JSON.stringify(reply), /maxPrice|confirm|fast|cardPay|maxCardPayment|mobile/);
   await kept.say('麻烦间隔短一点', watch, { ...plan, intervalSeconds: 8 });
@@ -155,7 +164,7 @@ test('模块对话中补日期、回答追问时沿用习惯，出方案、改�
   // 沿用期间文件变成无效时不再补条件，也不挡住其他查询。
   const broken = open();
   await broken.say('按老规矩捡漏', 'ask', { field: 'date' });
-  write('preferences.local.json', { ...habits, cardPay: true });
+  save({ ...habits, cardPay: true });
   assert.deepEqual(await broken.say('看看我的任务', 'listTasks'), { action: 'tasks' });
   assert.deepEqual(await broken.say('周六', watch, plan), { action: 'ask', text: questions.window });
   assert.match((await broken.say('按老规矩订周六', watch, plan)).text, /常用条件暂不可用/);

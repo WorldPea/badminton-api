@@ -71,19 +71,19 @@ const askFields: Record<string, string> = {
 
 /** 按用例期望给出的正确模型，只用于自动测试，不访问真实网络。 */
 function oracleFetch(c: LiveCase): typeof fetch {
-  let calls = 0;
+  let current = -1;
   return async (_url, init) => {
-    calls++;
     const body = JSON.parse(String(init?.body));
-    const users = body.messages.filter((m: any) => m.role === 'user').length;
-    const turn = c.turns[users - 1];
+    const users = body.messages.filter((m: any) => m.role === 'user');
+    assert.equal(users.length, 1, '不能用前几轮原话定位当前测试步骤');
+    const prior = body.messages.filter((m: any) => m.role === 'assistant' && m.tool_calls)
+      .flatMap((m: any) => m.tool_calls).length;
+    if (!prior) current = c.turns.findIndex((step, i) => i > current && step.user === users[0].content);
+    const turn = c.turns[current];
     if (!turn) throw new Error('请求轮次超出用例');
     const seq = turn.expect.tools[0];
     if (turn.expect.outcome === 'text' || !seq.length)
       return textResponse('这是合成回答。');
-    const prior = body.messages
-      .filter((m: any) => m.role === 'assistant' && m.tool_calls)
-      .flatMap((m: any) => m.tool_calls).length;
     const name = seq[prior] ?? seq[seq.length - 1];
     const p = turn.expect.params ?? {};
     const args: Record<string, unknown> = {};

@@ -17,7 +17,11 @@ export type AgentReads = {
   quote: (date: string, cells: Cell[]) => Promise<number | null>;
 };
 
+/** 仅服务端持有，标识本轮的订场账号、场馆、项目和网页登录范围。 */
+export type SessionScope = { key: string; active: () => boolean; canRestore: boolean };
+
 export type AgentOptions = {
+  scope?: SessionScope;
   reads: AgentReads;
   choice?: string;
   send?: typeof fetch;
@@ -93,6 +97,8 @@ export type Workflow = {
 export type InventorySnapshot = { info: Inventory; cells: Cell[] };
 
 export type BookingDraft = {
+  /** 只绑定当前页面的未提交方案，不授予交易权限。 */
+  revision?: string;
   action: BookingAction;
   params: BookingParams;
   timing: string;
@@ -104,7 +110,7 @@ export type BookingDraft = {
 export type AskOption = { label: string; text: string; choiceId: string };
 
 export type AgentReply =
-  | { action: 'ask'; text: string; options?: AskOption[] }
+  | { action: 'ask'; text: string; options?: AskOption[]; summary?: string; cleared?: boolean }
   /** 普通对话的回答，页面只展示，不含任何订场条件。 */
   | { action: 'text'; text: string }
   | { action: ViewAction; date?: string }

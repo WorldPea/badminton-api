@@ -191,12 +191,27 @@ test('手改原价上限只更新这一项，之后改其他条件时沿用，�
   const f = chat();
   const first = await f.say(full + '捡漏', ['prepareWatchTask', plan]);
   const before = f.session();
-  for (const bad of [0, -1, 380.123, 500.01, '380', null, NaN]) assert.throws(() => editMaxPrice(before, bad, config), /原价上限需大于 0/);
+  for (const bad of [0, -1, 380.123, 500.01, '380', '', undefined, NaN]) assert.throws(() => editMaxPrice(before, bad, config), /原价上限需大于 0/);
   assert.deepEqual(f.session(), before);
   f.reset(editMaxPrice(before, 380, config));
   assert.deepEqual((await f.say('只改间隔为15秒')).params, { ...first.params, maxPrice: 380, intervalMs: 15000 });
   assert.equal((await f.say('原价上限改成400元')).params.maxPrice, 400);
   assert.equal(editMaxPrice(undefined, 380, config).draft, undefined, '会话失效后不凭空生成草稿');
+});
+
+test('旧助手显式清空原价后，改间隔和模型回传旧金额都不能恢复上限', async () => {
+  const f = chat();
+  await f.say(full + '捡漏', ['prepareWatchTask', plan]);
+  const before = f.session();
+  const cleared = editMaxPrice(before, null, config);
+  assert.equal(before?.draft?.maxPrice, 400);
+  assert.ok(cleared.draft && !Object.hasOwn(cleared.draft, 'maxPrice'));
+  f.reset(cleared);
+  assert.equal((await f.say('只改间隔为15秒')).params.maxPrice, undefined);
+  const day = await f.say('改到周日吧，麻烦了', ['prepareWatchTask', { ...plan, date: '2026-12-27' }]);
+  assert.equal(day.params.date, '2026-12-27');
+  assert.equal(day.params.maxPrice, undefined);
+  assert.equal(editMaxPrice(undefined, null, config).draft, undefined);
 });
 
 test('用户点名的场地以外不得加入，只调先后时不得减少场地', async () => {

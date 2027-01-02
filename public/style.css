@@ -1854,7 +1854,7 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
 .agent-card-actions { display: flex; gap: 8px; }
 #agent-run { flex: 1; padding: 8px; }
 #agent-fill-form { padding: 8px 12px; }
-.agent-tool-btns { display: flex; align-items: center; gap: 6px; }
+.agent-tool-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 #agent-compose { flex-shrink: 0; padding: 10px 18px 13px; border-top: 1px solid var(--line); background: var(--panel); }
 .agent-tools { justify-content: space-between; }
 .agent-tools .hint { font-size: 11px; }
@@ -1880,4 +1880,87 @@ input[type="date"], input[type="time"], select { color-scheme: var(--scheme); }
   .agent-tools .hint { display: none; }
   #agent-input { font-size: 16px; }
   #agent-compose { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+}
+
+/* 常用订场习惯和订场经历 */
+#pref-panel, #episode-panel {
+  width: min(460px, 100vw - 24px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 14px 60px #0004;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+#pref-panel::backdrop, #episode-panel::backdrop { background: #050a1288; }
+#pref-panel [hidden], #pref-error:empty, #pref-status:empty,
+#episode-panel [hidden], #episode-status:empty, #episode-error:empty, #episode-warning:empty { display: none; }
+#pref-close, #episode-close { font-size: 22px; border: none; padding: 2px 6px; line-height: 1; }
+.pref-body, .episode-body { padding: 16px 18px 18px; }
+.pref-body .hint, .episode-body .hint { line-height: 1.6; margin: 4px 0 0; }
+#pref-status, #pref-error { margin-top: 12px; font-size: 13px; }
+#pref-status { color: var(--ok-strong); }
+#pref-error { color: var(--warn); }
+#pref-reload { margin-top: 10px; }
+#pref-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8em;
+  gap: 12px;
+  margin: 16px 0 0;
+  padding: 0;
+  min-width: 0;
+  border: none;
+}
+#pref-fields > div, #pref-import-area { grid-column: 1 / -1; }
+#pref-fields > .hint { margin-top: -5px; }
+#pref-fields input[type="text"], #pref-fields select { height: 36px; }
+.pref-slot { display: grid; grid-template-columns: 4em 1fr auto 1fr auto; gap: 8px; align-items: center; font-size: 13px; }
+#pref-import-area { display: grid; justify-items: start; gap: 8px; padding: 12px; background: var(--panel-2); border-radius: 8px; }
+.pref-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 6px; }
+.pref-actions button { min-height: 36px; }
+#pref-review table {
+  width: 100%;
+  table-layout: fixed;
+  text-align: left;
+  font-size: 13px;
+  margin: 12px 0 18px;
+  border-collapse: collapse;
+}
+#pref-review th, #pref-review td { border-bottom: 1px solid var(--line-2); padding: 10px 4px; }
+#pref-review th { font-weight: 500; color: var(--muted); }
+#pref-review th:first-child { width: 5em; }
+#pref-review .changed { font-weight: 650; color: var(--ok-strong); background: var(--ok-fill); }
+#pref-review .removed { color: var(--warn); background: var(--warn-fill); }
+#episode-panel[open] { display: flex; flex-direction: column; }
+.episode-body { overflow: auto; overscroll-behavior: contain; }
+#episode-status, #episode-error, #episode-warning, #episode-empty, #episode-reload { margin-top: 10px; }
+#episode-status, #episode-warning, #episode-error { font-size: 13px; white-space: pre-line; }
+#episode-status { color: var(--ok-strong); }
+#episode-warning, #episode-error { color: var(--warn); }
+.episode-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.episode-actions button:last-child { margin-left: auto; }
+.episode-actions button { min-height: 32px; }
+#episode-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-top: 12px; }
+#episode-list article { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-size: 13px; }
+#episode-panel h3 { font-size: 14px; margin: 0 0 6px; }
+#episode-list .selected { border-color: var(--accent); }
+#episode-list .pending { border-color: var(--warn); }
+#episode-list .pending strong { color: var(--warn); }
+#episode-list .episode-target { white-space: pre-line; margin: 5px 0; }
+#episode-review { margin-top: 14px; }
+#episode-actual { margin-bottom: 12px; padding: 12px; border-radius: 8px; background: var(--panel-2); font-weight: 600; }
+#episode-date { width: 100%; min-width: 0; }
+@media (max-width: 500px) {
+  #pref-fields input[type="text"], #pref-fields select { font-size: 16px; padding-inline: 4px; }
+  #pref-fields { grid-template-columns: minmax(0, 1fr) 6em; }
+  .pref-slot { grid-template-columns: 3em 1fr auto 1fr auto; gap: 4px; }
+  #agent .agent-head { gap: 6px; padding-inline: 12px; }
+  .pref-body, .episode-body { padding-inline: 12px; }
+  #episode-date { font-size: 16px; }
+  .episode-actions button { min-height: 38px; }
 }

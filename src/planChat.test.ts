@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { agentSettings } from './modules/badminton/agent/client.ts';
-import { conversationPrompt, followUpPrompt, localAnswer } from './modules/badminton/agent/conversation.ts';
+import { conversationPrompt, localAnswer } from './modules/badminton/agent/conversation.ts';
 import { explainPlan } from './modules/badminton/agent/planChat.ts';
 
 const settings = agentSettings({ baseUrl: 'https://model.invalid/v1', apiKey: 'private-model', model: 'scripted' });
@@ -15,7 +15,7 @@ const stream = (...parts: string[]) => new Response(
   { headers: { 'Content-Type': 'text/event-stream' } },
 );
 
-test('能力清单直接取本地说明，其他解释只发送同主题问答与用户原话', async t => {
+test('能力清单直接取本地说明，其他解释只发送本轮原话，追问只附固定主题', async t => {
   const bodies: any[] = [];
   const send: typeof fetch = async (_, init) => {
     bodies.push(JSON.parse(String(init?.body)));
@@ -33,26 +33,27 @@ test('能力清单直接取本地说明，其他解释只发送同主题问答�
   const next = await explainPlan(settings, '再说详细点', 'general', first.chat, { send, deadline });
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies[0].messages, [{ role: 'system', content: conversationPrompt }, { role: 'user', content: question }]);
-  assert.deepEqual(bodies[1].messages, [{ role: 'system', content: conversationPrompt + '\n' + followUpPrompt },
-    { role: 'user', content: question }, { role: 'assistant', content: explanation }, { role: 'user', content: '再说详细点' }]);
+  assert.deepEqual(bodies[1].messages.slice(1), [{ role: 'user', content: '再说详细点' }]);
+  assert.match(bodies[1].messages[0].content.slice(conversationPrompt.length), /追问.*预检/);
+  assert.ok(!JSON.stringify(bodies[1]).includes(question));
+  assert.ok(!JSON.stringify(bodies[1]).includes(explanation));
   for (const body of bodies) {
     assert.equal(body.tool_choice, 'auto');
     assert.deepEqual(body.tools.map((tool: any) => tool.function.name), ['getCapabilities']);
     assert.doesNotMatch(JSON.stringify(body), /private-model|planBooking|prepareBooking/);
   }
-  assert.equal(first.chat.messages.length, 2);
-  assert.equal(next.chat.messages.length, 4);
-  assert.equal(next.chat.topic, 'precheck');
+  assert.deepEqual(first.chat, { topic: 'precheck' });
+  assert.deepEqual(next.chat, first.chat);
 });
 
-test('只逐句展示通过检查的文字，历史保留最终安全答复', async () => {
+test('只逐句展示通过检查的文字，只保留问答主题', async () => {
   const parts: string[] = [];
   const result = await explainPlan(settings, question, 'precheck', undefined, {
     deadline, onDelta: part => parts.push(part), send: async () => stream('预检会先核对', '登录态。', '已帮你', '付款。'),
   });
   assert.deepEqual(parts, ['预检会先核对登录态。']);
   assert.deepEqual(result.reply, { action: 'text', text: localAnswer('precheck') });
-  assert.equal(result.chat.messages.at(-1)?.content, result.reply.text);
+  assert.deepEqual(result.chat, { topic: 'precheck' });
   assert.doesNotMatch(JSON.stringify(result), /已帮你付款/);
 });
 
@@ -67,18 +68,17 @@ test('能力清单后的追问沿用能力主题，可以补充解释', async ()
       return answer(answerText);
     },
   });
-  assert.equal(chat.messages.length, 10);
-  assert.deepEqual(sent, [[...chat.messages, { role: 'user', content: '举个例子' }]]);
+  assert.deepEqual(chat, { topic: 'capability' });
+  assert.deepEqual(sent, [[{ role: 'user', content: '举个例子' }]]);
   assert.equal(next.chat.topic, 'capability');
   assert.equal(next.reply.text, answerText);
 });
 
-test('问答历史只保留最近五轮，不得用任意工具或不可信正文改写问答', async () => {
+test('多次追问不积累历史，不得用任意工具或不可信正文改写主题', async () => {
   const send = async () => answer(explanation);
   let { chat } = await explainPlan(settings, question, 'precheck', undefined, { deadline, send });
   for (let i = 0; i < 5; i++) ({ chat } = await explainPlan(settings, '再详细一点', 'precheck', chat, { deadline, send }));
-  assert.equal(chat.messages.length, 10);
-  assert.equal(chat.messages[0].content, '再详细一点');
+  assert.deepEqual(chat, { topic: 'precheck' });
   const previous = structuredClone(chat);
   await assert.rejects(explainPlan(settings, '举个例子', 'precheck', chat, {
     deadline,

@@ -294,7 +294,7 @@ test('命令行保存订单号失败时停止扣款，旧的在途标记仍保�
   assert.doesNotMatch(retry.stdout, /order\.create|startCardPay/);
 });
 
-function cancel(dir: string, kind: string, ...args: string[]) {
+function cancel(dir: string, kind: string | { status: string; orderId?: unknown }, ...args: string[]) {
   return spawnSync(process.execPath, ['--input-type=module', '-e', `
       import { MtopClient } from './src/mtop.ts';
       import { saveCredentials, saveConfig, DEFAULT_CONFIG } from './src/config.ts';
@@ -302,16 +302,26 @@ function cancel(dir: string, kind: string, ...args: string[]) {
       globalThis.fetch = async () => { throw new Error('测试禁止联网'); };
       saveConfig(DEFAULT_CONFIG);
       saveCredentials({ c: 'test', xCentreToken: 'test', altySsoToken: 'test' });
+      const scenario = ${JSON.stringify(kind)};
       const items = ['s1','s2'].map(subOrderId => ({ subOrderId, refundMoney: 10000, refundStatus: 'NONE' }));
+      let queries = 0;
       MtopClient.prototype.call = async name => {
-        if (name.endsWith('queryById')) return { data: { order: { status: '${kind}' === 'unpaid' ? 'UNPAID' : 'PAID', subOrders: items } } };
-        if (name.endsWith('getRefundMoneyByBooking')) return { data: { result: items } };
+        if (name.endsWith('queryById')) {
+          console.log('queryById');
+          queries++;
+          const order = typeof scenario === 'object' ? scenario : {
+            orderId: scenario === 'switched' && queries > 1 ? 'other-mock' : 'mock',
+            status: scenario === 'unpaid' ? 'UNPAID' : 'PAID',
+          };
+          return { data: { order: { ...order, subOrders: items } } };
+        }
+        if (name.endsWith('getRefundMoneyByBooking')) { console.log('preview'); return { data: { result: items } }; }
         if (name.endsWith('order.close')) { console.log('closeOrder'); return { data: { result: true } }; }
         if (!name.endsWith('startRefund')) throw new Error('unexpected request');
         console.log('startRefund');
         const result = items.map(({ subOrderId }) => ({ subOrderId, refundId: 'r' + subOrderId, amount: 10000, status: 'PROCESSING', refundMethod: 'ORIGIN' }));
-        if ('${kind}' === 'partial') result.pop();
-        if ('${kind}' === 'failed') result[1].status = 'FAILED';
+        if (scenario === 'partial') result.pop();
+        if (scenario === 'failed') result[1].status = 'FAILED';
         return { data: { result } };
       };
       process.argv.splice(1, 0, 'cli.ts', 'cancel', '--id', 'mock');
@@ -320,6 +330,29 @@ function cancel(dir: string, kind: string, ...args: string[]) {
 }
 
 const confirmed = ['--refund', 's2:10000', '--refund', 's1:10000'];
+
+test('命令行取消和退款先核对完整订单号，缺失、串单或类型不符都只查一次', ctx => {
+  const dir = workspace(ctx);
+  for (const status of ['UNPAID', 'PAID']) {
+    for (const orderId of [undefined, 'other-mock', 'mock ', ['mock']]) {
+      const res = cancel(dir, { status, orderId }, ...(status === 'PAID' ? confirmed : []));
+      assert.equal(res.status, 1, res.stderr);
+      assert.match(res.stderr, /订单号.*核对/);
+      assert.doesNotMatch(res.stderr, /mock/);
+      assert.equal(res.stdout.trim(), 'queryById');
+    }
+  }
+});
+
+test('命令行退款已受理后查到别的订单，不展示错误状态或重发申请', ctx => {
+  const res = cancel(workspace(ctx), 'switched', ...confirmed);
+  assert.equal(res.status, 1);
+  assert.equal(res.stdout.match(/startRefund/g)?.length, 1);
+  assert.equal(res.stdout.match(/queryById/g)?.length, 2);
+  assert.doesNotMatch(res.stdout, /子订单退款状态/);
+  assert.match(res.stderr, /核对.*不要重复提交/);
+  assert.doesNotMatch(res.stderr, /mock|未申请退款/);
+});
 
 test('命令行取消和退款意图分开，退款必须确认全部子单与每笔金额', ctx => {
   const dir = workspace(ctx);
@@ -352,5 +385,29 @@ test('命令行退款失败或缺笔时只发一次，退出并提示核对，�
       assert.match(res.stderr, /核对.*不要重复提交/);
       assert.doesNotMatch(res.stdout, /退款已受理|合计申请退款/);
     }
+  }
+});
+
+test('命令行预约仅在开启记录且核实登录账号后保存本次摘要，未知不重试、无上限或授权落入摘要', ctx => {
+  for (const scenario of ['normal','timeout','taken']) {
+    const dir = workspace(ctx);
+    const file = path.join(dir, 'data/episodes.local.json');
+    const init = spawnSync(process.execPath, ['--input-type=module','-e',`
+      import { createHash } from 'node:crypto';
+      import { DEFAULT_CONFIG } from './src/config.ts';
+      import { preferenceKey } from './src/modules/badminton/agent/preferenceStore.ts';
+      import { createEpisodeStore } from './src/modules/badminton/agent/episodeStore.ts';
+      const account = createHash('sha256').update('13900001111').digest('hex');
+      createEpisodeStore().manage(preferenceKey(account, DEFAULT_CONFIG), '', 'enable', true);
+    `], { cwd:dir,encoding:'utf8' });
+    assert.equal(init.status, 0, init.stderr);
+    const result = book(dir, scenario, '--confirm','--window','10:00-12:00','--courts','B7','--max-price','250');
+    assert.equal(result.status, scenario === 'normal' ? 0 : 1);
+    assert.equal(result.stdout.match(/trade.order.create/g)?.length, 1);
+    const raw = fs.readFileSync(file,'utf8');
+    const [profile] = Object.values(JSON.parse(raw).profiles) as any[];
+    assert.equal(profile.entries.length, 1);
+    assert.equal(profile.entries[0].reason, scenario === 'normal' ? 'ordered' : scenario === 'taken' ? 'taken' : 'unknown');
+    assert.doesNotMatch(raw, /demo|13900001111|orderId|mobile|cardPay|maxPrice|fast|confirm/);
   }
 });

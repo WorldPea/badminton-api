@@ -1,5 +1,8 @@
 import fs from 'node:fs';
 import { setKnownModuleIds } from './core/models.ts';
+import type { WebSession } from './core/webLogin.ts';
+
+export type { WebSession };
 
 type Json = Record<string, unknown>;
 /** 展示给用户的处理阶段，只有固定名称，不含参数和内部信息。 */
@@ -10,12 +13,15 @@ export type Live = {
   signal: AbortSignal;
   /** 仅供支持点选的会话核对本轮选项，不属于模型消息。 */
   choice?: string;
+  /** 页面打开时的订场范围，只用于拒绝换号、换馆前发出的过期请求。 */
+  agentScope?: string;
+  webSession?: WebSession;
   /** 以下两项只在浏览器接受流式回复时提供。 */
   progress?: (stage: Stage) => void;
   /** 只能传入已经通过安全检查的文字。最终仍以 reply() 的返回值为准。 */
   delta?: (text: string) => void;
 };
-export type Route = (body: Json, url: URL) => Promise<unknown>;
+export type Route = (body: Json, url: URL, webSession?: WebSession, signal?: AbortSignal) => Promise<unknown>;
 
 /** 只将 id、name 和可选的专用页面路径公开给浏览器。 */
 export type BusinessModule = {

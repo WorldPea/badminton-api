@@ -9,6 +9,7 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import type { WebSession } from './modules.ts';
 
 const username = '订场测试';
 const password = randomBytes(20).toString('base64') + ' +&球';
@@ -76,9 +77,7 @@ function client(port: number) {
   return { origin, request, login };
 }
 
-test('真实网页服务在所有业务路由前校验登录，支持多台设备各自退出', async t => {
-  const { root, auth, load } = await workspace(t);
-  await auth.setWebAccount(username, password);
+async function serveLocal(t: TestContext, load: (file: string) => Promise<unknown>) {
   const previous = process.env.BADMINTON_WEB_ORIGIN;
   process.env.BADMINTON_WEB_ORIGIN = domain;
   t.after(() => {
@@ -98,8 +97,61 @@ test('真实网页服务在所有业务路由前校验登录，支持多台设�
   if (!server.listening) await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const port = address.port;
-  const { origin, request, login } = client(port);
+  return { port: address.port, ...client(address.port) };
+}
+
+test('订场对话、流式回复和业务路由只接收已验证的网页登录会话，重新登录、退出和到期使旧引用失效', async t => {
+  const { root, auth, load } = await workspace(t);
+  await auth.setWebAccount(username, password);
+  fs.writeFileSync(path.join(root, 'src/modules.ts'), `
+    export const seen = [];
+    const record = session => { seen.push(session); return { ok: true }; };
+    export function loadModules() {
+      return new Map(['badminton', 'knowledge'].map(id => [id, {
+        id, page: id === 'badminton' ? '/' : undefined,
+        reply: (_, id, live) => record(live.webSession),
+        routes: { ['POST /api/' + id]: (_, url, session) => record(session) },
+      }]));
+    }
+  `);
+  const { seen }: { seen: (WebSession | undefined)[] } = await load('modules.ts');
+  const { origin, request, login } = await serveLocal(t, load);
+  const enter = async (headers = {}) => (await login(form(), headers)).headers['set-cookie']![0].split(';')[0];
+  const cookie = await enter();
+  const send = async (cookie: string, route = '/api/agent', accept = 'application/json') => {
+    const response = await request(route, { cookie, origin, accept, 'x-agent-session': 'same-agent-session' }, '{"messages":[]}');
+    assert.equal(response.status, 200);
+    const session = seen.shift();
+    if (session) {
+      assert.ok(session.active());
+      assert.ok(session.id && !cookie.includes(session.id) && !response.text.includes(session.id));
+    }
+    return session;
+  };
+  const first = await send(cookie);
+  assert.ok(first);
+  assert.equal((await send(cookie, '/api/agent', 'text/event-stream'))?.id, first.id);
+  assert.equal((await send(cookie, '/api/badminton'))?.id, first.id);
+  assert.equal(await send(cookie, '/api/agent?module=knowledge'), undefined);
+  assert.equal(await send(cookie, '/api/knowledge'), undefined);
+  const other = await send(await enter());
+  assert.ok(other && other.id !== first.id && first.active());
+  const renewed = await enter({ cookie });
+  assert.equal(first.active(), false);
+  const next = await send(renewed);
+  assert.ok(next && next.id !== first.id);
+  assert.equal((await request('/logout', { cookie: renewed, origin }, '')).status, 303);
+  assert.equal(next.active(), false);
+  assert.equal(other.active(), true);
+  const future = Date.now() + 7 * 86400_000;
+  t.mock.method(Date, 'now', () => future);
+  assert.equal(other.active(), false);
+});
+
+test('真实网页服务在所有业务路由前校验登录，支持多台设备各自退出', async t => {
+  const { root, auth, load } = await workspace(t);
+  await auth.setWebAccount(username, password);
+  const { origin, request, login, port } = await serveLocal(t, load);
 
   await t.test('匿名只见登录页，直接访问订单、建单、退款、定时任务与流式对话均被拦截', async () => {
     for (const route of ['/', '/assistant.html', '/index.html', '/app.js']) {

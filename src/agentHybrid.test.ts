@@ -176,10 +176,10 @@ test('普通问答与订场历史互不带入，不影响仅查询等旧要求',
   const order = [...say('仅查询周六的场'), bot('从几点打到几点？')];
   const f = fixture(text('你好，有什么可以帮你？'), tools(call('ask', { field: 'window' })));
   await f.run(say('你好', ...order, ...help));
-  assert.deepEqual(f.requests[0].messages.slice(1), say('你好', ...help));
+  assert.deepEqual(f.requests[0].messages.slice(1), say('你好'));
   // “讲讲捡漏”含有任务名称，不能因此解除上文的只读要求。
   await f.run(say('B7、B4 两块', ...order, ...say('讲讲捡漏的原理'), bot('按间隔反复查询。')));
-  assert.deepEqual(f.requests[1].messages.slice(1), say('B7、B4 两块', ...order));
+  assert.deepEqual(f.requests[1].messages.slice(1), say('B7、B4 两块'));
   assert.ok(!names(f.requests[1]).includes('prepareWatchTask'));
 });
 

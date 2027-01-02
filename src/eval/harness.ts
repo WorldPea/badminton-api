@@ -4,6 +4,7 @@ import { agentReply, type AgentReads } from '../modules/badminton/agent/index.ts
 import { createBookingAssistant } from '../modules/badminton/agent/assistant.ts';
 import { planReply, runPlan } from '../modules/badminton/agent/planner.ts';
 import { createPlanAssistant } from '../modules/badminton/agent/planSession.ts';
+import type { Preferences } from '../modules/badminton/agent/preferences.ts';
 import type { BookingParams, Inventory } from '../modules/badminton/agent/types.ts';
 
 /** 离线评测运行器。真实的 Agent 代码处理脚本化模型输出和合成库存，不读本机配置，不访问网络。 */
@@ -113,9 +114,21 @@ export function createLegacyTarget(): Target {
   return (messages, send, reads, signal) => app.reply('offline-legacy-session', () => settings, config, messages, { now, reads, send, signal });
 }
 
-export function createPlanTarget(): Target {
+export function createPlanTarget(readPreferences?: () => Preferences | undefined): Target {
   const app = createPlanAssistant({ now: () => now });
-  return (messages, send, reads, signal) => app.reply('offline-plan-session', settings, config, messages, { now, reads, send, signal });
+  return (messages, send, reads, signal) => app.reply('offline-plan-session', settings, config, messages, { now, reads, send, signal, readPreferences });
+}
+
+/** 空消息代表在经历面板确认了本次日期和实订场次，其他轮次仍走原对话。 */
+export function createEpisodeTarget(choice: { date: string; window: [string, string]; courts: string[] }): Target {
+  const app = createPlanAssistant({ now: () => now });
+  const id = 'offline-episode-session';
+  const scope = { key: 'offline-account', active: () => true, canRestore: true };
+  return async (messages, send, reads, signal) => {
+    if (messages.length) return app.reply(id, settings, config, messages, { now, reads, send, signal, scope });
+    const context = await app.getEpisodeContext(id, config, scope);
+    return app.previewEpisode(id, config, scope, { ...choice, context }, reads, signal);
+  };
 }
 
 /** 在合成模型返回合法计划前触发该轮截止信号，不替换全局时钟。 */

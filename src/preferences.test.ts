@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { loadPreferences, preferenceNote, resolvePreferences, usesPreferences, type Preferences } from './modules/badminton/agent/preferences.ts';
+import { loadPreferences, resolvePreferences, usesPreferences, type Preferences } from './modules/badminton/agent/preferences.ts';
 
 const habits: Preferences = {
   courts: ['B7', 'B6', 'A7'], courtsNeeded: 2,
@@ -49,10 +49,10 @@ test('仅在当前消息明确要求时启用', () => {
     '按老规矩', '按照老规矩订周六的场', '请帮我按我的习惯订明天的场', '周六下午按平时的习惯订场', '按我平时的习惯来',
     '明晚按老规矩,不够就捡漏', '不要B7，其他按老规矩', '周六，还是按老规矩吧', '我们周日按老规矩，原价不超过 500 元',
     '查一下 12-26 按老规矩有没有场', '按老规矩订周六的场，不要拆场',
-    '按常用的习惯订周六', '周日按平时那样订场', '明天按常用配置试算',
+    '按常用的习惯订周六', '周日按平时那样订场', '明天按常用配置试算', '按习惯订', '按习惯查周六', '按常用习惯查明天',
   ]) assert.equal(usesPreferences(message), true, message);
   for (const message of [
-    '订周六下午两块场', '我的习惯是什么', '老规矩', '按习惯订',
+    '订周六下午两块场', '我的习惯是什么', '老规矩', '不按习惯订', '按习惯订吗', '按习惯订是什么意思',
     '不要按老规矩', '别按我的习惯', '这次不按老规矩', '我不想按平时的习惯订', '没说按老规矩', '无需按老规矩', '按老规矩就不用了',
     '按老规矩，算了', '按老规矩？不用了', '取消周六按老规矩挂的任务', '要不要按老规矩',
     '他说按老规矩', '朋友问：按老规矩', '“按老规矩”', '「按老规矩」订周六', '解释一下按老规矩', '“按老规矩订周六',
@@ -126,14 +126,11 @@ test('用户说了时段或块数时不补该项，上午和晚上等说法只�
   });
 });
 
-test('补充信息只含校验过的条件，声明用户要求优先且不构成授权', () => {
-  const full = preferenceNote(habits);
-  assert.match(full, /B7、B6、A7；同时需要 2 块；打球日期为周一至周五时用 20:00–22:00；打球日期为周六或周日时用 14:00–16:00。/);
-  assert.match(full, /用户明确说过的条件始终优先/);
-  assert.match(full, /不代表用户同意建单、挂任务、付款或极速/);
-  const partial = preferenceNote({ weekendWindow });
-  assert.match(partial, /只有：打球日期为周六或周日时用 14:00–16:00。/);
-  assert.doesNotMatch(partial, /undefined|B7|周一至周五/);
+test('本地偏好只投影校验过的选场条件，不把其他信息带入会话', () => {
+  const local = { ...habits, maxPrice: 400, cardPay: true, mobile: 'private-mobile', fast: true };
+  assert.deepEqual(resolvePreferences('按老规矩订周六', local), habits);
+  assert.deepEqual(resolvePreferences('按老规矩订周六', { weekendWindow }), { weekendWindow });
+  assert.equal(resolvePreferences('周六帮我订场', local), undefined);
 });
 
 test('最长消息和重复文字不会造成明显的匹配延迟', () => {

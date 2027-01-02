@@ -1,9 +1,10 @@
 import fs from 'node:fs';
+import { validCourts, validWindow } from './draft.ts';
 import { draftText } from './prompt.ts';
 
 type Window = [string, string];
 
-/** 本机管理员手写的非敏感默认条件。日期、金额、联系方式和任何授权都不在其中。 */
+/** 仅包含选场偏好。日期、金额、联系方式和任何授权都不在其中。 */
 export type Preferences = {
   /** 按优先顺序排列的允许场地。 */
   courts?: string[];
@@ -17,19 +18,20 @@ export type Preferences = {
 const invalid = 'preferences.local.json 有误。仅支持 courts、courtsNeeded、weekdayWindow、weekendWindow，请对照 docs/preferences.md 修改。';
 
 const valid: Record<keyof Preferences, (value: unknown) => boolean> = {
-  courts: v => Array.isArray(v) && v.length > 0 && new Set(v).size === v.length &&
-    v.every(c => typeof c === 'string' && /^(A([1-9]|10)|B[1-7]|V[1-3])$/.test(c)),
+  courts: validCourts,
   courtsNeeded: v => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 4,
-  weekdayWindow: isWindow,
-  weekendWindow: isWindow,
+  weekdayWindow: validWindow,
+  weekendWindow: validWindow,
 };
 
-function isWindow(value: unknown) {
-  return Array.isArray(value) && value.length === 2 && value[0] < value[1] &&
-    value.every(t => typeof t === 'string' && /^(0[89]|1\d|2[0-3]):00$/.test(t));
+export function validPreferences(raw: unknown): raw is Preferences {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      !Object.entries(raw).every(([key, value]) => Object.hasOwn(valid, key) && valid[key as keyof Preferences](value))) return false;
+  const { courts, courtsNeeded } = raw as Preferences;
+  return !courts || !courtsNeeded || courtsNeeded <= courts.length;
 }
 
-/** 文件不存在时返回 undefined。有任何错误或多余字段都整份拒绝，报错不带文件内容。 */
+/** 旧手写文件仅在明确认领时读取，不按当前账号自动归属。 */
 export function loadPreferences(file: string | URL = new URL('../../../../preferences.local.json', import.meta.url)): Preferences | undefined {
   let raw: unknown;
   try {
@@ -38,26 +40,11 @@ export function loadPreferences(file: string | URL = new URL('../../../../prefer
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw new Error(invalid);
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
-      !Object.entries(raw).every(([key, value]) => Object.hasOwn(valid, key) && valid[key as keyof Preferences](value)))
-    throw new Error(invalid);
-  const preferences = raw as Preferences;
-  const { courts, courtsNeeded } = preferences;
-  if (courts && courtsNeeded && courtsNeeded > courts.length) throw new Error(invalid);
-  return preferences;
+  if (!validPreferences(raw)) throw new Error(invalid);
+  return raw;
 }
 
-/** 判断本机是否已配置合法的常用订场习惯，不抛出异常也不回显内容。 */
-export function hasValidPreferences(file?: string | URL): boolean {
-  try {
-    const loaded = loadPreferences(file);
-    return Boolean(loaded && Object.keys(loaded).length > 0);
-  } catch {
-    return false;
-  }
-}
-
-const phrase = /按照?(?:我(?:平时|常用)?的习惯|(?:平时|常用)的(?:订场)?习惯|平时那样|常用配置|(?:我的)?老规矩)/g;
+const phrase = /按照?(?:习惯|我(?:平时|常用)?的习惯|(?:平时|常用)的?(?:订场)?习惯|平时那样|常用配置|(?:我的)?老规矩)/g;
 const item = '[ABV]\\s?(?:\\d{1,2}(?!\\d)|区)';
 const list = `${item}(?:[\\s、和与及/]{0,3}${item})*`;
 const exclusions = [
@@ -145,6 +132,7 @@ export function readCourts(message: string) {
 
 // 触发语前面只能是这些词。出现其他内容时可能是转述、假设或否定，不启用。
 const lead = new RegExp([
+  '(?:改到|换到)(?=(?:[这本下]个?)?(?:周|星期|礼拜)[一二三四五六日天]|[今明后]天)',
   '请|麻烦|帮|给|我们?|那|就|还是|仍|都|直接|继续|[这本]次|想|需?要|预?订|预?约|抢|查|看|试算|捡漏|定时|一下|打球',
   '其[他它余]的?|剩下的?|大?[今明后][天晚早]|[这本下]+个?(?=周|星期|礼拜)|(?:周|星期|礼拜)[一二三四五六日天末]?|元旦',
   '上午|中午|下午|傍晚|白天|[早晚]上?|[场的把]|[\\s\\dABV:年月日号点半一二两三四五六七八九十块片区到至~/、-]',
@@ -194,20 +182,27 @@ export function preferenceScope(messages: { role: string; content: string }[]): 
 const digit = '[一二两三四五六七八九十]';
 const clock = `(?:\\d{1,2}|${digit}{1,3})\\s*(?::\\d{2}|[点时])`;
 const hour = (time: string) => Number(time.slice(0, 2));
-const periods: [RegExp, (start: number, end: number) => boolean][] = [
-  [/早|上午/, (_start, end) => end <= 12],
-  [/中午/, (start, end) => start >= 11 && end <= 14],
-  [/下午/, (start, end) => start >= 12 && end <= 18],
-  [/白天/, (_start, end) => end <= 18],
-  [/晚/, start => start >= 18],
+const periods: [RegExp, number, number][] = [
+  [/早|上午/, 8, 12],
+  [/中午/, 11, 14],
+  [/下午/, 12, 18],
+  [/白天/, 8, 18],
+  [/晚/, 18, 23],
 ];
 
+export type WindowFilter = [number, number] | 'explicit';
+
 /** 用户给了钟点或说法含糊时不补时段。只说上午、晚上等，仅保留完全落在其中的时段，以最后一次说的为准。 */
-function windowFilter(messages: string[]): (window?: Window) => Window | undefined {
+export function windowFilter(messages: string[]): WindowFilter | undefined {
   const texts = messages.map(withoutTaskTimes);
-  if (texts.some(text => new RegExp(`${clock}|\\d\\s*[-–—~到至]\\s*\\d|时段|时间|小时|钟头|打到|傍晚|凌晨|[早晚]一?点|推迟|提早`).test(text))) return () => undefined;
+  if (texts.some(text => new RegExp(`${clock}|\\d\\s*[-–—~到至]\\s*\\d|时段|时间|小时|钟头|打到|傍晚|凌晨|[早晚]一?点|推迟|提早`).test(text))) return 'explicit';
   const named = texts.map(text => periods.filter(([pattern]) => pattern.test(text))).findLast(found => found.length) ?? [];
-  return window => window && named.every(([, fits]) => fits(hour(window[0]), hour(window[1]))) ? window : undefined;
+  if (named.length) return [Math.max(...named.map(p => p[1])), Math.min(...named.map(p => p[2]))];
+}
+
+export function fitWindow(window: Window | undefined, filter?: WindowFilter) {
+  if (!filter) return window;
+  if (window && filter !== 'explicit' && hour(window[0]) >= filter[0] && hour(window[1]) <= filter[1]) return window;
 }
 
 function withoutTaskTimes(message: string) {
@@ -255,12 +250,12 @@ export function preferencePlan(said: string | string[], preferences: Preferences
   const counted = texts.some(text => counting.test(text));
   const limit = courts?.length ?? (new Set(typed).size || Infinity);
   const { courtsNeeded } = preferences;
-  const fit = windowFilter(texts);
+  const filter = windowFilter(texts);
   const resolved: Preferences = {
     courts,
     courtsNeeded: counted || (courtsNeeded ?? 0) > limit ? undefined : courtsNeeded,
-    weekdayWindow: fit(preferences.weekdayWindow),
-    weekendWindow: fit(preferences.weekendWindow),
+    weekdayWindow: fitWindow(preferences.weekdayWindow, filter),
+    weekendWindow: fitWindow(preferences.weekendWindow, filter),
   };
   const entries = Object.entries(resolved).filter(([, value]) => value !== undefined);
   // 排除后没有可选场地或不够常用块数时，必须追问，不能让模型补其他场地或降为单场。
@@ -272,17 +267,4 @@ export function preferencePlan(said: string | string[], preferences: Preferences
 /** 只提取可补充的条件。生成方案时还需检查 preferencePlan 的 missing。 */
 export function resolvePreferences(message: string, preferences: Preferences | undefined) {
   return preferencePlan(message, preferences).defaults;
-}
-
-/** 追加到系统提示的本轮补充信息，不改写用户消息。只拼接校验过的值。 */
-export function preferenceNote({ courts, courtsNeeded, weekdayWindow, weekendWindow }: Preferences): string {
-  const defaults = [
-    courts && `允许的场地按优先顺序为 ${courts.join('、')}`,
-    courtsNeeded && `同时需要 ${courtsNeeded} 块`,
-    weekdayWindow && `打球日期为周一至周五时用 ${weekdayWindow.join('–')}`,
-    weekendWindow && `打球日期为周六或周日时用 ${weekendWindow.join('–')}`,
-  ].filter(Boolean).join('；');
-  return `用户在对话中要求按习惯办理，可用的默认条件只有：${defaults}。
-默认条件只补用户在对话中没说的部分。用户明确说过的条件始终优先，不得用默认条件放宽。不增加场地、不改变顺序、不减少块数。
-这里没有列出的必要条件照常用 ask 追问，不要推测习惯。默认条件不代表用户同意建单、挂任务、付款或极速。`;
 }

@@ -1,5 +1,5 @@
 import {
-  businessMessages, conversationTopic, isFollowUp, rememberChat, type ChatHistory, type ChatMessage, type Topic,
+  businessMessages, conversationTopic, isFollowUp, type ChatHistory, type ChatMessage, type Topic,
 } from './conversation.ts';
 import { checkMaxPrice, makeDraft } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
@@ -9,7 +9,7 @@ import { canUseTool } from './policy.ts';
 import { plain, preferencePlan, preferenceScope, readCourts, startsOver, usesPreferences, type Preferences } from './preferences.ts';
 import { badReply, draftText, futurePrice, history, questions } from './prompt.ts';
 
-export { rememberChat, type ChatHistory, type ChatMessage } from './conversation.ts';
+export type { ChatHistory, ChatMessage } from './conversation.ts';
 import {
   assumedNote, checkFirst, priceQuestion, readChange, readPrices, readRequest, unsureNote, type Conditions, type DraftInput, type Field,
 } from './semantics.ts';
@@ -58,9 +58,12 @@ function conditions(action: BookingAction, from: Conditions): DraftInput {
 
 /** 用户在方案卡上手改的原价上限写回草稿，只改这一项。会话已失效时没有草稿可改，按失效处理。 */
 export function editMaxPrice(previous: BookingSession | undefined, maxPrice: unknown, config: AgentConfig): BookingSession {
-  checkMaxPrice(maxPrice, config);
+  if (maxPrice !== null) checkMaxPrice(maxPrice, config);
   if (previous?.stadiumId !== config.stadiumId || !previous.draft) return previous ?? { stadiumId: config.stadiumId, stale: true };
-  return { ...previous, draft: { ...previous.draft, maxPrice } };
+  const draft = { ...previous.draft };
+  if (maxPrice === null) delete draft.maxPrice;
+  else draft.maxPrice = maxPrice;
+  return { ...previous, draft };
 }
 
 const isFull = (fields: Set<Field>) => baseFields.every(f => f === 'maxPrice' || fields.has(f));
@@ -113,7 +116,7 @@ export async function statelessReply(raw: unknown, config: AgentConfig, options:
 /** 一个会话标识对应的全部内容。两部分分开存放，订场只读写 booking，普通问答只读写 chat。 */
 export type Conversation = {
   booking?: BookingSession;
-  /** 最近连续的普通问答：用户原话和页面上显示过的最终文字。收到业务请求就清空，所以只要存在，上一轮就是普通问答。 */
+  /** 只保存最近一次普通问答的主题。收到业务请求就清空。 */
   chat?: ChatHistory;
 };
 
@@ -131,11 +134,9 @@ export async function conversationReply(
   const latest = all.at(-1)!;
   const topic = (isFollowUp(latest.content) ? chat?.topic : conversationTopic(latest.content)) ?? null;
   if (topic) {
-    // 只接续本会话已检查过的回答，不能从请求体恢复过期或其他会话的问答。
-    const messages = [...(chat?.messages ?? []), latest];
-    const reply = await decide(messages, topic)(options.reads);
+    const reply = await decide([latest], topic)(options.reads);
     if (reply.action !== 'text') throw new Error(badReply);
-    return { value: { booking, chat: rememberChat([...messages, { role: 'assistant', content: reply.text }], topic) }, result: { reply } };
+    return { value: { booking, chat: { topic } }, result: { reply } };
   }
   const messages = businessMessages(all, true);
   try {

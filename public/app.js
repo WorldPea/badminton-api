@@ -742,9 +742,15 @@ function orderDetail(o) {
   return parts;
 }
 
+async function fetchCheckedOrder(path, orderId) {
+  if (typeof orderId !== 'string' || !orderId || orderId.trim() !== orderId) throw new Error('订单号无效，请核对原订单');
+  const data = await api(`${path}?id=${encodeURIComponent(orderId)}`);
+  if (data?.order?.orderId !== orderId) throw new Error('查到的订单号与请求不符，请核对原订单');
+  return data;
+}
+
 async function fetchOrderLive(orderId) {
-  const data = await api(`/api/order?id=${encodeURIComponent(orderId)}`);
-  return data.order;
+  return (await fetchCheckedOrder('/api/order', orderId)).order;
 }
 
 async function queryOrder(orderId) {
@@ -931,7 +937,7 @@ function showFallbackStatus(o, reason) {
 async function refundOrder(orderId) {
   let preview;
   try {
-    preview = await api(`/api/refund/preview?id=${encodeURIComponent(orderId)}`);
+    preview = await fetchCheckedOrder('/api/refund/preview', orderId);
   } catch (error) {
     return toast(error.message);
   }
@@ -1181,9 +1187,20 @@ function updateTaskReleasePreview() {
 async function refreshAll() {
   try {
     const header = await api('/api/state');
+    const changed = state.header?.agentScope && state.header.agentScope !== header.agentScope;
     state.header = header;
     state.config = header.config;
     state.dates = header.days;
+    if (changed) {
+      globalThis.bookingAgent?.onReady?.();
+      for (const id of ['task-confirm', 'task-fast', 'watch-confirm', 'card-pay', 'allow-full-price', 'weekend-plan', 'weekend-pair'])
+        $(id).checked = false;
+      for (const id of ['task-max', 'watch-max', 'book-max', 'card-max', 'task-margin', 'mobile', 'task-date']) $(id).value = '';
+      state.watchUntilManual = state.taskDateManual = false;
+      state.date = null;
+      setSelectedCourts([]);
+      syncWeekendPlan();
+    }
 
     const canReserve = state.dates.filter((d) => d.canReserve);
     if (!state.date || !state.dates.some((d) => d.date === state.date)) {
@@ -1347,58 +1364,72 @@ globalThis.bookingWorkbench = {
   fillFromDraft(draft) {
     if (!draft?.params) return false;
     const { action, params } = draft;
+    const { date, window: slot, windows, courts, courtsNeeded, maxPrice } = params;
+    const reject = message => {
+      $('agent-error').textContent = message + '，未改动主表单。';
+      return false;
+    };
     const targetMode = action === 'watch' ? 'watch' : action === 'release' ? 'schedule' : 'now';
-    setBookMode(targetMode);
     const isWeekendPreset = Boolean(params.zoneFirst);
+    if (!date || !Array.isArray(courts) || ![1, 2, 3, 4].includes(courtsNeeded) ||
+        courts.length < courtsNeeded || new Set(courts).size !== courts.length)
+      return reject('请核对本次日期、场地和块数');
+    if (targetMode === 'schedule' && (!Number.isInteger(params.daysBefore) || !params.at))
+      return reject('请核对本次定时开抢时间');
+    if (targetMode === 'watch' && (!params.until || !Number.isInteger(params.intervalMs / 1000)))
+      return reject('请核对本次捡漏截止时间和间隔');
+    // 周末预设会替换整份时段和名单，双场选项还会允许单场回退。核对完再切换表单。
+    if (isWeekendPreset) {
+      if (targetMode === 'now' || courtsNeeded !== 1 || JSON.stringify(windows) !== JSON.stringify(WEEKEND_WINDOWS) ||
+          JSON.stringify(courts) !== JSON.stringify(WEEKEND_COURTS))
+        return reject('主表单的周末预设无法保留本次时段、场地顺序或块数');
+    } else if (windows || !slot || ![...($('from').options || [])].some(o => o.value === slot[0]) ||
+        ![...($('to').options || [])].some(o => o.value === slot[1])) {
+      return reject('主表单无法完整保留本次时段');
+    }
+    if (targetMode === 'now' && !state.dates.some(d => d.date === date))
+      return reject('主表单的场次矩阵没有这一天');
+    if (draft.inventory?.cardPrice !== undefined)
+      return reject('主表单无法保留本次卡价试算条件');
+
+    setBookMode(targetMode);
     $('weekend-plan').checked = isWeekendPreset;
     $('weekend-pair').checked = false;
     syncWeekendPlan();
     if (!isWeekendPreset) {
-      const slot = params.windows?.[0] || params.window;
-      if (slot) {
-        if ([...($('from').options || [])].some((o) => o.value === slot[0])) $('from').value = slot[0];
-        if ([...($('to').options || [])].some((o) => o.value === slot[1])) $('to').value = slot[1];
-      }
-      if (params.courts?.length) setSelectedCourts(params.courts);
-      if (params.courtsNeeded) setCourtsNeeded(params.courtsNeeded);
-    } else if (params.courtsNeeded === 2) {
-      $('weekend-pair').checked = true;
-      syncPayment();
+      $('from').value = slot[0];
+      $('to').value = slot[1];
+      setSelectedCourts(courts);
+      setCourtsNeeded(courtsNeeded);
     }
+    const amount = maxPrice == null ? '' : String(maxPrice);
     if (targetMode === 'now') {
-      if (params.date && state.dates.some((d) => d.date === params.date)) {
-        state.date = params.date;
-        renderDates();
-        loadMatrix();
-      }
-      if (params.maxPrice != null) $('book-max').value = String(params.maxPrice);
+      state.date = date;
+      renderDates();
+      loadMatrix();
+      $('book-max').value = amount;
     } else {
-      if (params.date) {
-        $('task-date').value = params.date;
-        state.taskDateManual = true;
-      }
-      const maxEl = $(targetMode === 'watch' ? 'watch-max' : 'task-max');
-      if (params.maxPrice != null && maxEl) maxEl.value = String(params.maxPrice);
+      $('task-date').value = date;
+      state.taskDateManual = true;
       if (targetMode === 'schedule') {
-        if (params.daysBefore != null) $('task-days').value = String(params.daysBefore);
-        if (params.at) $('task-at').value = params.at;
+        $('task-max').value = amount;
+        $('task-margin').value = '';
+        $('task-days').value = String(params.daysBefore);
+        $('task-at').value = params.at;
         syncDaysPresets();
         updateTaskReleasePreview();
       } else {
-        if (params.intervalMs != null) $('watch-interval').value = String(Math.round(params.intervalMs / 1000));
-        if (params.until) {
-          $('watch-until').value = params.until;
-          state.watchUntilManual = true;
-        } else {
-          state.watchUntilManual = false;
-          syncWatchUntil();
-        }
+        $('watch-max').value = amount;
+        $('watch-interval').value = String(params.intervalMs / 1000);
+        $('watch-until').value = params.until;
+        state.watchUntilManual = true;
         updateWatchPreview();
       }
     }
     for (const id of ['task-confirm', 'task-fast', 'watch-confirm', 'card-pay', 'allow-full-price']) {
       if ($(id)) $(id).checked = false;
     }
+    $('card-max').value = '';
     syncPayment();
     $('book-panel')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
     toast('已填入主页面表单，请核对授权后提交');

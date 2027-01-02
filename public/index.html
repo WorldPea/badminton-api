@@ -237,6 +237,7 @@
     <dialog id="agent" aria-labelledby="agent-title">
       <div class="agent-head">
         <h2 id="agent-title">订场助手</h2>
+        <button type="button" class="small ghost" id="agent-manage-pref" aria-haspopup="dialog" aria-controls="pref-panel">管理习惯</button>
         <button type="button" class="small ghost" id="agent-new">新对话</button>
         <button type="button" class="ghost" id="agent-close" aria-label="关闭订场助手">×</button>
       </div>
@@ -279,6 +280,7 @@
         <div class="agent-tools">
           <div class="agent-tool-btns">
             <button type="button" id="agent-tasks" class="small ghost">查看当前任务</button>
+            <button type="button" id="agent-episodes" class="small ghost" aria-haspopup="dialog" aria-controls="episode-panel">订场经历</button>
             <button type="button" id="agent-pref" class="small ghost" hidden>按常用习惯</button>
           </div>
           <span class="hint">Enter 发送 · Shift+Enter 换行</span>
@@ -288,13 +290,118 @@
           <button id="agent-send" class="primary" type="submit">发送</button>
           <button id="agent-stop" type="button" hidden>停止</button>
         </div>
-        <div class="hint">AI 会收到对话，按需收到余场数量和报价。请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。</div>
+        <div class="hint">管理习惯不调用模型。需要 AI 时会发送本轮消息。请勿输入手机号、订单号或密钥。普通回答不代表成交，订单状态请在小程序核对。</div>
       </form>
+    </dialog>
+    <dialog id="pref-panel" aria-labelledby="pref-title" aria-describedby="pref-scope">
+      <div class="agent-head">
+        <h2 id="pref-title">常用订场习惯</h2>
+        <button type="button" class="ghost" id="pref-close" aria-label="关闭习惯面板">×</button>
+      </div>
+      <div class="pref-body">
+        <div id="pref-scope"></div>
+        <p class="hint">新需求说“按老规矩”才会使用。保存不改变当前方案。临时停用可说“这次不按习惯”。建单和扣卡仍需另行确认。</p>
+        <div id="pref-status" role="status"></div>
+        <form id="pref-edit" hidden autocomplete="off">
+          <fieldset id="pref-fields">
+            <label>场地优先顺序
+              <input id="pref-courts" type="text" placeholder="例如 B7、B6、A7" autocapitalize="characters" spellcheck="false" maxlength="100" />
+            </label>
+            <label>同时要几块
+              <select id="pref-count">
+                <option value="">不设置</option>
+                <option value="1">1 块</option>
+                <option value="2">2 块</option>
+                <option value="3">3 块</option>
+                <option value="4">4 块</option>
+              </select>
+            </label>
+            <div class="hint">请按优先顺序填写场号，用顿号或空格分隔。工作日和周末共用同一块数。</div>
+            <div class="pref-slot" role="group" aria-label="工作日时段">
+              <span>工作日</span>
+              <select id="pref-weekday-start" aria-label="工作日开始时间"><option value="">开始</option></select>
+              <span>至</span>
+              <select id="pref-weekday-end" aria-label="工作日结束时间"><option value="">结束</option></select>
+              <button type="button" class="small ghost" id="pref-weekday-clear" aria-label="清除工作日时段">清除</button>
+            </div>
+            <div class="pref-slot" role="group" aria-label="周末时段">
+              <span>周末</span>
+              <select id="pref-weekend-start" aria-label="周末开始时间"><option value="">开始</option></select>
+              <span>至</span>
+              <select id="pref-weekend-end" aria-label="周末结束时间"><option value="">结束</option></select>
+              <button type="button" class="small ghost" id="pref-weekend-clear" aria-label="清除周末时段">清除</button>
+            </div>
+            <div class="hint">每项都可留空。清除已有内容后，确认保存才会删除。</div>
+            <section id="pref-import-area" hidden>
+              <div>发现未绑定的旧习惯</div>
+              <label class="check"><input type="checkbox" id="pref-owner" />我确认旧配置属于当前订场账号和本场馆</label>
+              <button type="button" id="pref-import" disabled>预览导入</button>
+            </section>
+            <div class="pref-actions">
+              <button type="button" id="pref-clear" class="danger" disabled>清空全部</button>
+              <button type="button" id="pref-preview" class="primary" disabled>预览修改</button>
+            </div>
+          </fieldset>
+        </form>
+        <section id="pref-review" hidden>
+          <table>
+            <thead><tr><th scope="col">习惯</th><th scope="col">当前</th><th scope="col">修改后</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">场地顺序</th><td id="pref-old-courts"></td><td id="pref-new-courts"></td></tr>
+              <tr><th scope="row">同时块数</th><td id="pref-old-count"></td><td id="pref-new-count"></td></tr>
+              <tr><th scope="row">工作日</th><td id="pref-old-weekday"></td><td id="pref-new-weekday"></td></tr>
+              <tr><th scope="row">周末</th><td id="pref-old-weekend"></td><td id="pref-new-weekend"></td></tr>
+            </tbody>
+          </table>
+          <div class="pref-actions">
+            <button type="button" id="pref-cancel" class="ghost">取消修改</button>
+            <button type="button" id="pref-save" class="primary" disabled>确认保存</button>
+          </div>
+        </section>
+        <div id="pref-error" role="alert"></div>
+        <button type="button" id="pref-reload" hidden>重新读取</button>
+      </div>
+    </dialog>
+    <dialog id="episode-panel" aria-labelledby="episode-title" aria-describedby="episode-scope">
+      <div class="agent-head">
+        <h2 id="episode-title">订场经历</h2>
+        <button type="button" class="ghost" id="episode-close" aria-label="关闭订场经历">×</button>
+      </div>
+      <div class="episode-body">
+        <div id="episode-scope"></div>
+        <div id="episode-status" role="status"></div>
+        <div id="episode-error" role="alert"></div>
+        <button type="button" id="episode-reload" hidden>重新读取</button>
+        <section id="episode-history" hidden>
+          <p class="hint">默认关闭。开启后只记录新经历，最多保留最近 20 条，最长 90 天。关闭后停止新增，查单时仍会更新已有记录。</p>
+          <div class="episode-actions">
+            <button type="button" id="episode-toggle" disabled>开启记录</button>
+            <button type="button" id="episode-clear" class="small danger" disabled>清空经历</button>
+          </div>
+          <div id="episode-warning" role="alert"></div>
+          <div id="episode-empty" class="hint" hidden>当前没有可查看的订场经历。</div>
+          <div id="episode-list"></div>
+        </section>
+        <section id="episode-review" hidden>
+          <h3>参考实订场次</h3>
+          <div id="episode-actual"></div>
+          <label>本次打球日期
+            <input type="date" id="episode-date" required autocomplete="off" />
+          </label>
+          <p class="hint">只重新查询余场，不带入历史金额、操作方式或授权。不会建单、挂任务或扣卡。</p>
+          <div class="episode-actions">
+            <button type="button" id="episode-back" class="ghost">返回列表</button>
+            <button type="button" id="episode-apply" class="primary" disabled>确认并重新试算</button>
+          </div>
+        </section>
+      </div>
     </dialog>
     <div id="toast" class="toast"></div>
     <script src="/tasks.js"></script>
     <script src="/stream.js"></script>
     <script src="/app.js"></script>
+    <script src="/preferences.js"></script>
+    <script src="/episodes.js"></script>
     <script src="/agent.js"></script>
     <script src="/module-nav.js"></script>
     <script>

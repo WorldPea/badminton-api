@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 // 这台机器的 ~/.zshrc 里有 `export NODE_TLS_REJECT_UNAUTHORIZED=0`，
 // 会把这个进程的证书校验也关掉。脚本要带着登录态请求第三方域名，显式恢复校验。
@@ -16,12 +17,17 @@ import {
   type AppConfig,
 } from './config.ts';
 import { LoginExpiredError, MtopClient, type Credentials } from './mtop.ts';
-import { bookingAccountKey, BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError, paymentNote, POLL_LEAD_MS, submitRefund, type GrabOptions } from './domain.ts';
+import {
+  bookingAccountKey, BURST_WINDOW_MS, currentAccount, fetchMatrix, grab, orderNotice, OrderRefusedError, OrderUnknownError,
+  paymentNote, POLL_LEAD_MS, queryVerifiedOrder, RefundUnconfirmedError, submitRefund, type GrabOptions,
+} from './domain.ts';
 import { acquireExecution } from './executionOwner.ts';
 import { orderTail, redact } from './core/diagnostics.ts';
 import { runtime, runtimeLabel } from './core/runtime.ts';
 import { yuanToCents } from './shared/money.ts';
 import { Scheduler } from './scheduler.ts';
+import { createEpisodeStore } from './modules/badminton/agent/episodeStore.ts';
+import { preferenceKey } from './modules/badminton/agent/preferenceStore.ts';
 import { buildOrderPayload } from './orderPayload.ts';
 import { availabilityGrid, type Plan, type Selection } from './select.ts';
 import { formatProxyState, proxyStateAt, restoreProxyState, switchToProxyman } from './proxy.ts';
@@ -42,6 +48,8 @@ import {
   todayInTz,
   waitUntil,
 } from './util.ts';
+
+const episodes = createEpisodeStore();
 
 const USAGE = `badminton-api — 乐动力订场客户端
 
@@ -404,12 +412,14 @@ async function cmdBook(args: Args): Promise<void> {
   try {
     const context = clientOrFail(!!args.flags.get('verbose'));
     if (owner) {
-      scheduler = new Scheduler({ restore: false, getApi: () => context });
+      scheduler = new Scheduler({ restore: false, getApi: () => context, recordEpisode: episodes.record });
       process.once('SIGINT', interrupt);
       process.once('SIGTERM', interrupt);
     }
     await runBook(args, context, scheduler);
   } finally {
+    // 命令失败时外层会立即退出。先让已排队的本地结果记录完成，不重发任何请求。
+    if (scheduler) await nextTurn();
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
     owner?.release(scheduler);
@@ -444,7 +454,11 @@ async function runBook(args: Args, { api, config, client, credentials }: ReturnT
   if (confirm && !mobile) throw new Error('没有手机号：填 data/config.json 的 contactMobile，或加 --mobile');
 
   const executor = scheduler && { scheduler, accountKey: await bookingAccountKey(api) };
-  if (executor) await executor.scheduler.checkCliBooking(api, date, executor.accountKey);
+  const profile = executor && (!credentials.accountKey || credentials.accountKey === executor.accountKey)
+    ? preferenceKey(executor.accountKey, config) : undefined;
+  const episode = episodes.tag(profile, config);
+  if (executor) await executor.scheduler.checkCliBooking(api, date, executor.accountKey,
+    (order, at) => episodes.observe(profile, order, at));
   // 预热：先跑一次轻请求，既验证登录态，又把 DNS/TLS 连接建好，别让握手吃掉开售那一下的延迟
   const warmStart = Date.now();
   const stadium = await api.stadiumDetail(config.stadiumId);
@@ -517,7 +531,7 @@ async function runBook(args: Args, { api, config, client, credentials }: ReturnT
     },
   };
   const result = executor
-    ? await executor.scheduler.bookCli(api, { ...config, cardPay }, { ...options, accountKey: executor.accountKey })
+    ? await executor.scheduler.bookCli(api, { ...config, cardPay }, { ...options, accountKey: executor.accountKey, episode })
     : await grab(api, { ...config, cardPay: false }, options);
 
   switch (result.kind) {
@@ -571,12 +585,14 @@ async function runBook(args: Args, { api, config, client, credentials }: ReturnT
 // ---------------------------------------------------------------- order / count
 
 async function cmdOrder(args: Args): Promise<void> {
-  const { api } = clientOrFail();
+  const { api, config, credentials } = clientOrFail();
   const id = flagString(args, 'id') ?? args.positional[1];
   if (!id) fail('缺少 --id');
 
   await guard(async () => {
-    const { order } = await api.orderById(id);
+    const at = Date.now();
+    const { order } = await queryVerifiedOrder(api, id);
+    if (credentials.accountKey) episodes.observe(preferenceKey(credentials.accountKey, config), order, at);
     console.log(`订单 ${orderTail(order.orderId)}`);
     console.log(`状态 ${order.status}｜应付 ${money(order.price)}｜已付 ${money(order.payment)}｜退款 ${money(order.refund ?? 0)} (${order.refundStatus})`);
     const rows = (order.subOrders ?? []).map((s) => [
@@ -591,7 +607,8 @@ async function cmdOrder(args: Args): Promise<void> {
 }
 
 async function cmdCancel(args: Args): Promise<void> {
-  const { api } = clientOrFail();
+  const { api, config, credentials } = clientOrFail();
+  const profile = credentials.accountKey ? preferenceKey(credentials.accountKey, config) : undefined;
   const id = flagString(args, 'id');
   if (!id?.trim()) fail('缺少 --id');
   if ([...args.flags.keys()].some(key => key !== 'id' && key !== 'refund') || args.lists.get('id')?.length !== 1 || args.positional.length)
@@ -603,12 +620,18 @@ async function cmdCancel(args: Args): Promise<void> {
   });
 
   await guard(async () => {
-    const { order } = await api.orderById(id);
+    const at = Date.now();
+    const { order } = await queryVerifiedOrder(api, id);
+    if (profile) {
+      episodes.observe(profile, order, at);
+      await nextTurn();
+    }
 
     if (order.status === 'UNPAID') {
       if (confirmed) fail('订单尚未支付，未退款也未取消，请重新核对订单状态');
       const ok = await api.closeOrder(id);
       if (!ok) fail(`取消 ${orderTail(id)} 失败`);
+      episodes.observe(profile, { orderId: id, status:'CLOSED' }, Date.now(), 'closed');
       console.log(`✓ 已取消未支付订单 ${orderTail(id)}，场次已释放`);
       return;
     }
@@ -636,7 +659,14 @@ async function cmdCancel(args: Args): Promise<void> {
     const total = refundable.reduce((sum, p) => sum + p.refundMoney, 0);
 
     if (!confirmed) fail(`订单已支付，可退合计 ${money(total)}，未申请退款。核对后为每笔可退子单追加 --refund 子单号:金额分`);
-    const results = await submitRefund(api, id, refundable, confirmed);
+    const results = await submitRefund(api, id, refundable, confirmed).catch(async error => {
+      if (error instanceof RefundUnconfirmedError) {
+        episodes.observe(profile, { orderId:id, status:'PAID', refundStatus:'UNCERTAIN' }, Date.now(), 'refund');
+        await nextTurn();
+      }
+      throw error;
+    });
+    episodes.observe(profile, { orderId:id, status:'PAID', refundStatus:'PROCESSING' }, Date.now(), 'refund');
     for (const r of results) {
       console.log(
         `✓ 退款已受理：${orderTail(r.refundId)}｜${money(r.amount)}｜${r.status}｜${r.refundMethod}`,
@@ -644,7 +674,12 @@ async function cmdCancel(args: Args): Promise<void> {
     }
     console.log(`  合计申请退款 ${money(total)}，原路退回`);
 
-    const after = await api.orderById(id);
+    await nextTurn();
+    const recheckedAt = Date.now();
+    const after = await queryVerifiedOrder(api, id).catch(() => {
+      throw new Error('退款已受理，未能确认原订单的最新状态。请到小程序核对，不要重复提交');
+    });
+    episodes.observe(profile, after.order, recheckedAt);
     const sub = after.order.subOrders.map((s) => `${orderTail(s.subOrderId)}:${s.refundStatus}`).join('  ');
     console.log(`  订单状态 ${after.order.status}｜子订单退款状态 ${sub}`);
     if (results.some((r) => r.status === 'PROCESSING')) {

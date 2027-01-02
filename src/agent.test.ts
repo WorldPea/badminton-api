@@ -102,10 +102,10 @@ function fixture(calls: unknown[], count = 2) {
   const config = { ...DEFAULT_CONFIG, contactMobile:'13800000000', serverChanKey:'private-key', cardPay:true };
   const run = (raw: unknown = messages, target = settings) =>
     agentReply(target, config, raw, { now, reads, send });
-  return { requests, metrics, records, reads, run };
+  return { requests, metrics, records, reads, run, send };
 }
 
-test('按工具协议发送最近对话和白名单，单步定时不读场馆，不依赖模型正文', async () => {
+test('按工具协议仅发送当前消息和白名单，单步定时不读场馆，不依赖模型正文', async () => {
   const { run, requests, metrics } = fixture([tool('prepareReleaseTask', plan)]);
   assert.deepEqual(await run(), draft({ action:'release' }));
   assert.equal(requests.length, 1);
@@ -117,7 +117,7 @@ test('按工具协议发送最近对话和白名单，单步定时不读场馆�
   assert.equal(body.tool_choice, 'required');
   assert.equal(body.thinking, undefined);
   assert.match(body.messages[0].content, /2026-12-22/);
-  assert.deepEqual(body.messages.slice(1), messages);
+  assert.deepEqual(body.messages.slice(1), messages.slice(-1));
   assert.doesNotMatch(options.body, /private-key|13800000000|secret-key/);
   assert.ok(body.tools.every((t:any)=>t.type==='function' && t.function.parameters.additionalProperties === false));
   assert.equal(metrics.matrix, 0);
@@ -170,6 +170,26 @@ test('三轮查场、试算卡价、展示结果只用一次库存，不包含�
   assert.doesNotMatch(JSON.stringify(requests.map(r=>r.body)), /private-|reserveId|cardId|payment/);
 });
 
+test('旧助手在本地补出习惯，第二轮也不外发旧对话和本地补出的工具参数', async t => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('不允许发出真实请求'));
+  const f = fixture([tool('queryAvailableCourts', { date: plan.date }), tool('previewBooking')]);
+  const raw = [
+    { role: 'user', content: '按老规矩，只查余场' }, { role: 'assistant', content: '请提供日期，原价上限 398 元' },
+    { role: 'user', content: '周六' },
+  ];
+  const result = await agentReply(settings, DEFAULT_CONFIG, raw, {
+    reads: f.reads, send: f.send, now, readPreferences: () => ({ courts: plan.courts, courtsNeeded: 2, weekendWindow: ['14:00', '16:00'] }),
+  });
+  assert.equal(result.action, 'preview', JSON.stringify(result));
+  assert.deepEqual(result.params, plan);
+  assert.equal(f.requests.length, 2);
+  for (const { body } of f.requests) {
+    assert.doesNotMatch(JSON.stringify(body.messages), /按老规矩|398|B7|B4|14:00|16:00/);
+    assert.ok(!body.tools.some((t: any) => t.function.name === 'prepareBooking'));
+  }
+  assert.deepEqual(JSON.parse(f.requests[1].body.messages.at(-2).tool_calls[0].function.arguments), { date: plan.date });
+});
+
 test('新的订场请求可复用调用 ID，重新读取库存并使用新的选场条件', async () => {
   const second = { ...plan, courts: ['B4'], courtsNeeded: 1 };
   const f = fixture([tool('queryAvailableCourts', plan), tool('previewBooking'), tool('previewBooking', second)]);
@@ -180,7 +200,7 @@ test('新的订场请求可复用调用 ID，重新读取库存并使用新的�
   assert.deepEqual(reply.inventory.selected, ['B4']);
   assert.equal(f.metrics.matrix, 2);
   assert.equal(f.requests[2].body.tools.length, 14);
-  assert.deepEqual(f.requests[2].body.messages.slice(1), messages);
+  assert.deepEqual(f.requests[2].body.messages.slice(1), messages.slice(-1));
 });
 
 test('保留订场助手的配置、模型故障和敏感消息提示', async () => {

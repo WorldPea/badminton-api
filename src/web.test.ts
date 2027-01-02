@@ -756,13 +756,14 @@ test('本地订单和退款预览按当前账号和日期匹配，不回传订�
   const { el, run, requests, log, send, execute } = await agentPage();
   run(`const originalApi=api;
     const paths=[];
+    let previewId='private-id';
     api=async (path, options)=>{
       paths.push(path);
       if(path==='/api/orders')return {account:'mine',orders:[
         {account:'mine',orderId:'private-id',date:'2099-12-19',courts:['A5'],window:['14:00','16:00'],status:'PAID'},
         {account:'other',orderId:'other-id',date:'2099-12-19',courts:['A7'],window:['14:00','16:00'],status:'PAID'},
       ]};
-      if(path==='/api/refund/preview?id=private-id')return {order:{status:'PAID'},items:[
+      if(path==='/api/refund/preview?id=private-id')return {order:{orderId:previewId,status:'PAID'},items:[
         {refundStatus:'NONE',refundMoney:16000},{refundStatus:'FULLY',refundMoney:99900}]};
       const reply=await originalApi(path,options);
       if(action==='refundPreview'||action==='orders')return {action,date:'2099-12-19'};
@@ -774,6 +775,12 @@ test('本地订单和退款预览按当前账号和日期匹配，不回传订�
   assert.doesNotMatch(log.join(' '),/private-id|other-id|A7/);
   assert.equal(el('agent-review').hidden,false);
   await execute();
+  const start = log.length;
+  run("previewId='other-id'");
+  await send('refundPreview','再次核对可退金额');
+  assert.match(log.at(-1)!, /未能完成查询/);
+  assert.doesNotMatch(log.slice(start).join(' '), /预计可退|private-id|other-id/);
+  assert.equal(el('agent-review').hidden,true);
   await send('ask', '你好');
   assert.equal(el('agent-review').hidden,true);
   assert.doesNotMatch(JSON.stringify(requests), /private-id|other-id|A5|A7|可退 ¥160/);
@@ -816,6 +823,20 @@ function recorded(mode: string, reply: (path: string, body?: any) => unknown) {
   view.run(`document.querySelector = () => null; api = (path, options) => $('page').api(path, options)`);
   return { ...view, calls, posts: () => calls.filter(([, body]) => body) };
 }
+
+test('网页取消和退款预览回包串单或缺号时，不弹确认、不提交、不更新状态', async () => {
+  for (const status of ['UNPAID', 'PAID']) for (const orderId of ['other-1234', undefined, 1234]) {
+    const { run, el, questions, calls } = recorded('now', () => ({
+      order: { orderId, status, payment: 22000 }, items: [{ subOrderId: 's1', refundMoney: 22000, refundStatus: 'NONE' }],
+    }));
+    await run("refundOrder('1234')");
+    assert.deepEqual(calls, [['/api/refund/preview?id=1234', undefined]]);
+    assert.deepEqual(questions, []);
+    assert.equal(run('state.orderLive.size'), 0);
+    assert.match(el('toast').textContent, /订单号.*核对/);
+    assert.doesNotMatch(el('toast').textContent, /1234/);
+  }
+});
 
 test('取消和退款提交确认框里展示的动作、场次和金额，收不到结果时不重发', async () => {
   const item = (subOrderId: unknown, refundMoney: number, refundStatus = 'NONE') => ({ subOrderId, refundMoney, refundStatus });
@@ -959,4 +980,26 @@ test('主页面和助手确认卡提交自动建单时，都写明日期、时�
     assert.equal(body.confirm, true);
     for (const value of [body.date, body.windows ?? body.window, body.courts, body.courtsNeeded, body.maxPrice]) assert.ok(value, JSON.stringify(body));
   }
+});
+
+test('刷新时订场范围变化清空主表单场地、金额和授权，不能借旧表单提交', async () => {
+  const { run, el, requests } = page();
+  const header = { agentScope: 'new', today: '2099-01-01', days: [{ date: '2099-01-03' }], stadium: {},
+    config: { maxPrice: 50000, cardPay: true, release: { daysBefore: 2, time: '07:00:00', tzOffset: '+08:00' } } };
+  const grants = ['task-confirm','task-fast','watch-confirm','card-pay','allow-full-price','weekend-plan','weekend-pair'];
+  const limits = ['book-max','task-max','watch-max','card-max','task-margin'];
+  for (const id of grants) el(id).checked = true;
+  for (const id of limits) el(id).value = '390';
+  await run(`state.initialized = true;
+    state.header = {agentScope:'old'};
+    renderDates = loadMatrix = () => {};
+    const originalApi = api;
+    api = (path, options) => path === '/api/state' ? ${JSON.stringify(header)} : originalApi(path, options);
+    refreshAll()`);
+  for (const id of grants) assert.equal(el(id).checked, false);
+  for (const id of limits) assert.equal(el(id).value, '');
+  assert.equal(run('state.selectedCourts.length'), 0);
+  assert.doesNotMatch(el('toast').textContent ?? '', /无效|失败|Error/);
+  await el('task-add').onclick();
+  assert.deepEqual(requests, []);
 });

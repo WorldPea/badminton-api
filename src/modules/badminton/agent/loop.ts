@@ -2,17 +2,14 @@ import { runAgent } from '../../../core/index.ts';
 import { AgentLoopError } from '../../../core/loop.ts';
 import { isWeekend } from '../../../shared/time.ts';
 import { unavailable } from './client.ts';
-import {
-  businessMessages, conversationMessages, conversationPrompt, conversationTopic, converse, followUpPrompt, isFollowUp,
-  type Topic,
-} from './conversation.ts';
-import { makeDraft, startedWindow } from './draft.ts';
+import { businessMessages, chatPrompt, conversationTopic, converse, isFollowUp } from './conversation.ts';
+import { makeDraft, startedWindow, validDate } from './draft.ts';
 import { inspectCourts } from './inventory.ts';
 import { executePlan } from './planExecution.ts';
 import {
   allCourtsBooking, checkedPreview, checkPlan, independentBooking, listedBooking, requiresTaskCardPrice, selectionQuestion, startedToday,
 } from './planGuard.ts';
-import { plain, preferenceNote, preferencePlan, preferenceScope, separateCourtExclusions, usesPreferences, type Preferences } from './preferences.ts';
+import { plain, preferencePlan, preferenceScope, separateCourtExclusions, usesPreferences, type Preferences } from './preferences.ts';
 import { badReply, bookingError, draftText, futurePrice, history, instructions, questions } from './prompt.ts';
 import { checkFirst, multipleSlots, readRequest } from './semantics.ts';
 import { bookingSession } from './tools.ts';
@@ -82,10 +79,8 @@ export async function agentReply(
   const latest = all.at(-1)!.content;
   const topic = decided === undefined ? conversationTopic(latest) : decided;
   if (topic) {
-    // 会话传入主题时，消息全部取自服务端保存的普通问答，不必再筛选。
-    const messages = decided ? all : conversationMessages(all);
-    const prompt = decided && isFollowUp(latest) ? conversationPrompt + '\n' + followUpPrompt : conversationPrompt;
-    return converse(settings, messages, topic, prompt, { send, signal, onDelta });
+    const prompt = chatPrompt(topic, !!decided && isFollowUp(latest));
+    return converse(settings, all.slice(-1), topic, prompt, { send, signal, onDelta });
   }
   const messages = businessMessages(all);
   const flow = readWorkflow(messages);
@@ -102,7 +97,7 @@ export async function agentReply(
     try {
       ({ defaults, missing } = preferencePlan(scope, readPreferences()));
       if (latest && missing) return { action: 'ask', text: questions[missing] };
-      if (defaults) system += '\n' + preferenceNote(defaults);
+      if (defaults) system += '\n用户启用了习惯。未说明的常用场地、块数和时段由本地补充，不猜测这些值。';
     } catch {
       if (latest) return { action: 'ask', text: '常用条件暂不可用，请直接说明日期、时段、场地顺序和块数。' };
     }
@@ -188,9 +183,17 @@ export async function agentReply(
   };
   const session = bookingSession(turn);
   try {
-    return await runAgent<AgentReply, ToolName>(settings, messages, {
+    // 旧消息仅供本地核对限制。工具回传仍使用模型本轮的原始参数，不带本地偏好。
+    return await runAgent<AgentReply, ToolName>(settings, messages.slice(-1), {
       instructions: system, ...session, badReply, unavailable,
       async execute(call, cancel) {
+        if (defaults && !fixed && validDate(call.args.date) &&
+            ['previewBooking', 'prepareBooking', 'prepareWatchTask', 'prepareReleaseTask', 'queryAvailableCourts', 'queryCardPrice'].includes(call.name)) {
+          const { courts, courtsNeeded, weekdayWindow, weekendWindow } = defaults;
+          const window = isWeekend(call.args.date) ? weekendWindow : weekdayWindow;
+          const args = { ...(courts && { courts }), ...(courtsNeeded && { courtsNeeded }), ...(window && { window }), ...call.args };
+          return session.execute({ name: call.name, args }, cancel);
+        }
         // 先校验原工具调用，不能用本地纠正掩盖模型夹带的授权参数。
         const result = await session.execute(call, cancel);
         if (call.name !== 'ask') return result;

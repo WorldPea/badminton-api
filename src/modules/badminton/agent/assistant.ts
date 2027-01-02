@@ -3,7 +3,7 @@ import type { Topic } from './conversation.ts';
 import { agentReply } from './loop.ts';
 import { createPlanAssistant } from './planSession.ts';
 import { conversationReply, editMaxPrice, statelessReply, type Conversation } from './session.ts';
-import type { AgentConfig, AgentOptions, AgentReads, AgentReply, AgentSettings } from './types.ts';
+import type { AgentConfig, AgentOptions, AgentReads, AgentReply, AgentSettings, SessionScope } from './types.ts';
 
 type Running = { stop: () => void; written: Promise<boolean> };
 
@@ -64,11 +64,20 @@ export function createBookingAssistant(version: 'legacy' | 'plan', now?: () => n
 
   return {
     reply,
-    async editMaxPrice(id: string, config: AgentConfig, maxPrice: unknown) {
-      if (candidate) return candidate.editMaxPrice(id, config, maxPrice);
+    async editMaxPrice(id: string, config: AgentConfig, maxPrice: unknown, scope?: SessionScope, revision?: string) {
+      if (candidate) return candidate.editMaxPrice(id, config, maxPrice, scope, revision);
       return sessions.run(id, async previous => ({
         value: { ...previous, booking: editMaxPrice(previous?.booking, maxPrice, config) }, result: undefined,
       }));
+    },
+    restore: candidate?.restore,
+    getEpisodeContext: candidate?.getEpisodeContext,
+    previewEpisode: candidate?.previewEpisode,
+    checkDraft: candidate?.checkDraft,
+    separateMemory: candidate?.separateMemory,
+    async clear(id: string) {
+      if (candidate) return candidate.clear(id);
+      return sessions.run(id, async () => ({ value: {}, result: undefined }));
     },
     async stop(id: string) {
       // 先停止这一刻执行中和排队的所有请求，再确认有没有任何一轮写入会话。

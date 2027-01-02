@@ -5,21 +5,36 @@ import { mergeCourts } from './planCourts.ts';
 import { checkActions, checkMultiWindows, checkPlan, checkPrice, deniesAction, discussing, gap, onlyLook, restartsPlan, unsupportedTarget, type CheckedPlan } from './planGuard.ts';
 import { checkTiming } from './planTiming.ts';
 import type { BookingPlan } from './planTypes.ts';
-import { plain, preferencePlan, takeExclusions, usesPreferences, type Preferences } from './preferences.ts';
+import { fitWindow, plain, preferencePlan, readCourts, takeExclusions, usesPreferences, windowFilter, type Preferences, type WindowFilter } from './preferences.ts';
 import { questions } from './prompt.ts';
 import { multipleDays, numberOf, priceQuestion, readChange, readRequest, unsureNote } from './semantics.ts';
 import type { AgentConfig, AgentOptions } from './types.ts';
 import { readWorkflow } from './workflow.ts';
 
 /** 显式条件和习惯分开保存，撤销习惯时只撤销由习惯补的值。 */
-export type SavedPlan = { plan: BookingPlan; defaults?: Preferences; reviewNote?: string };
+export type SavedPlan = {
+  plan: BookingPlan; defaults?: Preferences; inheritedCourts?: string[]; reviewNote?: string;
+  /** 保留用户先说的时段限制，随后按习惯时不能用下午场补上午。 */
+  period?: WindowFilter;
+};
 export type Missing = keyof typeof questions;
 
-export function resolvePlan({ plan, defaults, reviewNote }: SavedPlan): CheckedPlan {
+export function withoutPreferences({ plan, inheritedCourts, reviewNote, period }: SavedPlan): SavedPlan {
+  const next = { ...plan };
+  delete next.usePreferences;
+  if (inheritedCourts) {
+    const kept = plan.courts?.filter(c => !inheritedCourts.includes(c));
+    if (kept?.length) next.courts = kept;
+    else delete next.courts;
+  }
+  return { plan: next, reviewNote, period };
+}
+
+export function resolvePlan({ plan, defaults, reviewNote, period }: SavedPlan): CheckedPlan {
   const excluded = plan.excludeCourts ?? [];
   const courts = plan.courts ?? defaults?.courts?.filter(c => !excluded.includes(c) && !excluded.includes(c[0] + '区'));
-  const window = plan.windows?.length ? undefined
-    : (plan.window ?? (plan.date && isWeekend(plan.date) ? defaults?.weekendWindow : defaults?.weekdayWindow));
+  const byDate = !plan.date ? undefined : isWeekend(plan.date) ? defaults?.weekendWindow : defaults?.weekdayWindow;
+  const window = plan.windows?.length ? undefined : plan.window ?? fitWindow(byDate, period);
   return { ...plan, courts, window, courtsNeeded: plan.courtsNeeded ?? defaults?.courtsNeeded, ...(reviewNote ? { reviewNote } : {}) };
 }
 
@@ -288,9 +303,14 @@ export function updatePlan(
   }
 
   // 先保存已核对的排除项，再由 missingField 追问块数或场号。改期也不能恢复已经排除的场地。
+  const { typed, zones } = readCourts(scope);
+  const narrowing = !typed.length && (zones.length > 0 || excluded.length > 0);
   const staging = deferWindow || (edit.waiting && !patch.window && !patch.windows) ||
-    (!!old && (excluded.length > 0 || missing === 'courts' || missing === 'courtsNeeded'));
-  const courts = mergeCourts(old, patch, scope, selected, staging);
+    (!!old && (narrowing || excluded.length > 0 || missing === 'courts' || missing === 'courtsNeeded'));
+  // 缩小范围或补场时以快照中剩余的场地为准，记住哪些场号随本次习惯一起撤销。
+  const base = old?.usePreferences && !old.courts && (narrowing || /加上|增加|添加|再加|补上/.test(scope))
+    ? { ...old, courts: resolvePlan(previous!).courts } : old;
+  const courts = mergeCourts(base, patch, scope, selected, staging, previous?.defaults?.courtsNeeded);
   if (typeof courts === 'string') return courts;
   Object.assign(plan, remember(patch), courts);
   if (old && !query) {
@@ -307,21 +327,31 @@ export function updatePlan(
     return questions.watch;
 
   let defaults = plan.usePreferences && !fresh ? previous?.defaults : undefined;
-  if (plan.usePreferences && usesPreferences(scope)) {
+  // 每份需求首次启用时确定快照。重复说“按老规矩”不能把后来保存的新名单和块数带入本次。
+  if (plan.usePreferences && !old?.usePreferences && usesPreferences(scope)) {
     try {
-      const preference = preferencePlan(scope, readPreferences?.());
-      if (preference.missing) return questions[preference.missing];
+      const habits = readPreferences?.();
+      const preference = preferencePlan(scope, habits);
       defaults = preference.defaults;
+      // 候选不足时保留需求量，由会话保存日期、时段和排除项后再追问。
+      if (preference.missing === 'courtsNeeded') defaults = { ...defaults, courtsNeeded: habits?.courtsNeeded };
     } catch {
       return '常用条件暂不可用，请直接说明打球时段、场地顺序和块数。';
     }
   }
+  const period = plan.window || plan.windows ? undefined
+    : said.window?.part ? windowFilter([scope]) ?? 'explicit' : previous?.period;
   const reviewNote = softUnsure.length ? unsureNote(softUnsure)
     : !patch.date && !patch.window && !patch.windows ? previous?.reviewNote : undefined;
-  const saved: SavedPlan = { plan, defaults, ...(reviewNote ? { reviewNote } : {}) };
+  let saved: SavedPlan = { plan, defaults, period, ...(reviewNote ? { reviewNote } : {}) };
+  const inherited = base !== old ? base?.courts : previous?.inheritedCourts;
+  if (inherited && plan.courts && !change.reference) {
+    saved.inheritedCourts = inherited.filter(c => plan.courts!.includes(c) && !typed.includes(c));
+    if (!plan.usePreferences) saved = withoutPreferences(saved);
+  }
   const resolved = resolvePlan(saved);
   if (resolved.courts && !(staging && !resolved.courts.length) && !validCourts(resolved.courts)) return questions.courts;
-  if (!staging && resolved.courts && resolved.courtsNeeded && resolved.courts.length < resolved.courtsNeeded) return questions.courtsNeeded;
+  if (!staging && !defaults && resolved.courts && resolved.courtsNeeded && resolved.courts.length < resolved.courtsNeeded) return questions.courtsNeeded;
   if (resolved.shortBy && resolved.courtsNeeded && resolved.shortBy > resolved.courtsNeeded) return questions.courtsNeeded;
   return saved;
 }

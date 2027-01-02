@@ -23,7 +23,9 @@ export const BURST_INTERVAL_MS = 150;
 const MAX_BACKOFF_MS = 2000;
 
 /** 校验时场次已被别人订走：可以回去重新选场 */
-export class SlotTakenError extends Error {}
+export class SlotTakenError extends Error {
+  rejection?: 'locked' | 'taken';
+}
 /** 账户状态或优惠导致不能按本流程下单：重试没用 */
 export class OrderRefusedError extends Error {}
 /** 只有当前组合不满足卡价且尚未发单，可以继续检查同轮的其他候选。 */
@@ -280,7 +282,11 @@ export function slotRejection(error: unknown): 'taken' | 'locked' | undefined {
 function classifyCreateError(error: unknown, reusedCard: boolean): Error {
   if (error instanceof LoginExpiredError) return error;
   const rejection = slotRejection(error);
-  if (rejection) return new SlotTakenError(rejection === 'locked' ? '本次建单锁定失败' : '建单时场已被抢走');
+  if (rejection) {
+    const failure = new SlotTakenError(rejection === 'locked' ? '本次建单锁定失败' : '建单时场已被抢走');
+    failure.rejection = rejection;
+    return failure;
+  }
   if (error instanceof MtopError && error.ret.length === 1 && typeof error.ret[0] === 'string') {
     const ret = error.ret[0];
     if (reusedCard && !AMBIGUOUS_RET_RE.test(ret) && /^FAIL_BIZ_DISCOUNT_INVALID(::|$)/.test(ret)) {
@@ -447,6 +453,16 @@ export function paymentNote(placed: PlacedOrder, deadline: string): string {
   return `请在 ${deadline} 前到小程序支付，超时自动取消`;
 }
 
+/** 先核对完整订单号，再使用状态或更新本地记录。不能转数字或只比较尾号。 */
+export async function queryVerifiedOrder(api: Api, orderId: string) {
+  if (typeof orderId !== 'string' || !orderId || orderId.trim() !== orderId) throw new Error('订单号无效，请核对原订单');
+  const result = await api.orderById(orderId);
+  if (result?.order?.orderId !== orderId) throw new Error('查到的订单号与请求不符，请核对原订单');
+  return result;
+}
+
+export class RefundUnconfirmedError extends Error {}
+
 /** 只提交一次。退款回执可能乱序，必须和提交前最后核对的每笔子单、金额对应。 */
 export async function submitRefund(api: Api, orderId: string, items: RefundPreview[],
   confirmed: Pick<RefundPreview, 'subOrderId' | 'refundMoney'>[]) {
@@ -467,20 +483,20 @@ export async function submitRefund(api: Api, orderId: string, items: RefundPrevi
   const unknown = '退款申请已发出，但没有确认全部受理。' + verify;
   const results = await api.startRefund({ orderId, subOrderIds: items.map(item => item.subOrderId) }).catch(error => {
     if (error instanceof LoginExpiredError) throw error;
-    throw new Error(unknown, { cause: error });
+    throw new RefundUnconfirmedError(unknown, { cause: error });
   });
-  if (!Array.isArray(results)) throw new Error(unknown);
+  if (!Array.isArray(results)) throw new RefundUnconfirmedError(unknown);
   for (const receipt of results) {
-    if (!validId(receipt?.subOrderId)) throw new Error(unknown);
+    if (!validId(receipt?.subOrderId)) throw new RefundUnconfirmedError(unknown);
     const id = String(receipt.subOrderId);
-    if (!expected.has(id)) throw new Error(unknown);
-    if (receipt.status === 'FAILED' || receipt.status === 'FAIL') throw new Error('有子单退款失败。' + verify);
+    if (!expected.has(id)) throw new RefundUnconfirmedError(unknown);
+    if (receipt.status === 'FAILED' || receipt.status === 'FAIL') throw new RefundUnconfirmedError('有子单退款失败。' + verify);
     if (!validId(receipt.refundId) || receipt.amount !== expected.get(id) ||
         (receipt.status !== 'PROCESSING' && receipt.status !== 'SUCCESS') ||
-        (receipt.failureMessage != null && receipt.failureMessage !== '')) throw new Error(unknown);
+        (receipt.failureMessage != null && receipt.failureMessage !== '')) throw new RefundUnconfirmedError(unknown);
     expected.delete(id);
   }
-  if (expected.size) throw new Error(unknown);
+  if (expected.size) throw new RefundUnconfirmedError(unknown);
   return results;
 }
 
@@ -551,6 +567,8 @@ export async function payByCard(
   }
 }
 
+export type GrabMiss = { records: MatrixCourt[]; plan: Plan } | { error: unknown };
+
 export type GrabOptions = {
   date: string;
   plan: Plan;
@@ -604,6 +622,8 @@ export type GrabOptions = {
   onSlotTaken?: () => void;
   onHit?: (selection: Selection, attempts: number) => void;
   onPolled?: (attempts: number, ms: number) => void;
+  /** 仅供本地收尾归因。未命中与读取失败都可能以超时结束，不能用同一条结果推断库存。 */
+  onMiss?: (miss: GrabMiss) => void;
 };
 
 export type GrabResult =
@@ -658,7 +678,15 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
   let errors = 0;
   let onSale = false;
   let ownOrderLogged = false;
-  const timeout = (): GrabResult => ({ kind: onSale ? 'not-enough' : 'not-on-sale', attempts });
+  // 仅在轮询结束时复核最后一次未命中的库存完整性，不占用下一次选场的时间。
+  let lastEmpty: GrabMiss | undefined;
+  const observeMiss = (miss: GrabMiss) => {
+    try { o.onMiss?.(miss); } catch { /* 观测失败不能影响轮询或重试。 */ }
+  };
+  const timeout = (): GrabResult => {
+    if (lastEmpty) observeMiss(lastEmpty);
+    return { kind: onSale ? 'not-enough' : 'not-on-sale', attempts };
+  };
   const expired = () => !o.singleAttempt && !(now() < o.deadline);
   const windowOpen = ([start, end]: [string, string]) => {
     if (!o.pruneStarted) return true;
@@ -716,9 +744,12 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
         throw new Error('目标场地数据不完整，待重新查询');
       }
       selections = roundSelections(records, plan, o);
+      if (o.onMiss) lastEmpty = !selections.length ? { records, plan } : undefined;
       errors = 0;
     } catch (error) {
       if (error instanceof LoginExpiredError) throw error;
+      lastEmpty = undefined;
+      if (o.onMiss) observeMiss({ error });
       errors += 1;
       if (errors === 1 || errors % 10 === 0) {
         o.log(`第 ${attempts} 次查询出错（连续 ${errors} 次）：${(error as Error).message}`);
@@ -777,6 +808,7 @@ export async function grab(api: Api, config: AppConfig, o: GrabOptions): Promise
       } catch (error) {
         if (error instanceof CancelledError) return { kind: 'cancelled', attempts };
         if (error instanceof WindowExpiredError) continue poll;
+        if (o.onMiss) observeMiss({ error });
         if (error instanceof CardQuoteUnavailableError && selection !== selections.at(-1)) continue;
         if (
           error instanceof LoginExpiredError ||

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { MatrixCourt } from './api.ts';
 import { DEFAULT_CONFIG } from './config.ts';
 import { agentReply, agentSettings, type AgentReads } from './modules/badminton/agent/index.ts';
-import { conversationPrompt, followUpPrompt, isFollowUp, localAnswer, type Topic } from './modules/badminton/agent/conversation.ts';
+import { conversationPrompt, isFollowUp, localAnswer, type Topic } from './modules/badminton/agent/conversation.ts';
 import { conversationReply, editMaxPrice, statelessReply, type Conversation } from './modules/badminton/agent/session.ts';
 import { releaseSentences, safeAnswer } from './modules/badminton/agent/textGuard.ts';
 import { SessionStore } from './core/session.ts';
@@ -70,14 +70,17 @@ test('追问只认整句都匹配的固定说法，带日期、数字、场号�
   assert.ok(performance.now() - started < 500, '长文本不会让匹配变慢');
 });
 
-test('紧接普通问答的追问沿用话题，把之前的问答交给模型，回答照样检查', async () => {
+test('紧接普通问答的追问仅沿用话题，不外发上一轮原文，回答照样检查', async () => {
   for (const value of followUps) {
     const f = chat();
     await f.say(question, text(answer));
     assert.deepEqual(await f.say(value, text('比如有人临时退场，捡漏就能及时发现。')), { action: 'text', text: '比如有人临时退场，捡漏就能及时发现。' }, value);
     const [first, second] = f.requests;
     assert.equal(first.messages[0].content, conversationPrompt, '首次提问的请求内容不变');
-    assert.deepEqual(second.messages, [{ role: 'system', content: conversationPrompt + '\n' + followUpPrompt }, user(question), bot(answer), user(value)]);
+    assert.deepEqual(second.messages.slice(1), [user(value)]);
+    assert.match(second.messages[0].content.slice(conversationPrompt.length), /追问.*捡漏/);
+    assert.ok(!JSON.stringify(second).includes(question));
+    assert.ok(!JSON.stringify(second).includes(answer));
     assert.deepEqual([second.tool_choice, second.tools.map((t: any) => t.function.name)], ['auto', ['getCapabilities']]);
     // 话题沿用上一轮：不安全的回答换成同一话题的说明。
     assert.deepEqual(await f.say('再详细一点', text('已帮你挂好捡漏任务。')), { action: 'text', text: localAnswer('modes') });
@@ -127,9 +130,10 @@ test('聊天与订场互不带入，草稿、stale 和手改的原价上限在�
   assert.deepEqual([changed.params.maxPrice, changed.params.intervalMs, f.requests.length], [380, 15000, before]);
   assert.equal((await f.session())!.chat, undefined);
 
-  // 自己保存全部历史的客户端，连同追问一起去掉。
+  // 自己保存全部历史的客户端也只能发送本轮原话给模型。
   await f.post([...history, user(question), bot(answer), user('再详细一点'), bot('有人退场时会发现。'), user('改到周日吧，麻烦了')], 'a', call('prepareWatchTask', { ...plan, date: '2026-12-27' }));
-  assert.deepEqual(f.requests.at(-1).messages.slice(1), [...history, user('改到周日吧，麻烦了')]);
+  assert.deepEqual(f.requests.at(-1).messages.slice(1), [user('改到周日吧，麻烦了')]);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1).messages), /B7|B4|380|捡漏是什么|有人退场时会发现/);
 
   // 会话失效后先闲聊，旧对话仍然不能拼出草稿。
   const stale = chat();
@@ -148,37 +152,35 @@ test('带业务内容的“追问”一律按业务处理', async () => {
   }
 });
 
-test('没有会话标识时维持原样，不同会话互不可见，出错的提问不进入上下文', async () => {
+test('没有会话标识时也不外发旧问答，不同会话互不可见，出错的提问不进入上下文', async () => {
   const f = chat();
   await f.post([user(question)], undefined, text(answer));
   await f.post([user(question), bot(answer), user('再详细一点')], undefined, call('ask', { field: 'date' }));
   assert.equal(f.requests[1].tool_choice, 'required');
   await f.post([user(question), bot(answer), user('为什么这样')], undefined, text(answer));
-  assert.deepEqual(f.requests[2].messages, [{ role: 'system', content: conversationPrompt }, user(question), bot(answer), user('为什么这样')]);
+  assert.deepEqual(f.requests[2].messages, [{ role: 'system', content: conversationPrompt }, user('为什么这样')]);
 
   await f.say(question, text(answer));
   await f.post([user('再详细一点')], 'b', call('ask', { field: 'date' }));
   assert.equal(f.requests.at(-1).tool_choice, 'required', '另一个会话看不到');
   await assert.rejects(f.say('预检有什么用', new Response('', { status: 500 })));
   await f.say('再详细一点', text(answer));
-  assert.deepEqual(f.requests.at(-1).messages.slice(1), [user(question), bot(answer), user('再详细一点')]);
+  assert.deepEqual(f.requests.at(-1).messages.slice(1), [user('再详细一点')]);
+  assert.match(f.requests.at(-1).messages[0].content.slice(conversationPrompt.length), /追问.*捡漏/);
   await assert.rejects(f.say('再详细一点，电话 13800000000'), /手机号/);
 });
 
-test('只保留最近几轮，总长度有上限，保存的只有原话和显示过的文字', async () => {
+test('长问答只保留主题，模型输入不随轮次增长', async () => {
   const f = chat();
   for (let i = 0; i < 8; i++) await f.say(question + '？'.repeat(i), text(answer));
-  const { messages, topic } = (await f.session())!.chat!;
-  assert.deepEqual([messages.length, topic], [10, 'modes']);
-  assert.deepEqual(messages[0], user(question + '？？？'));
-  assert.ok(f.requests.every(r => r.messages.length <= 12));
+  assert.deepEqual((await f.session())!.chat, { topic: 'modes' });
 
   const long = '捡漏会反复查询。'.repeat(100).slice(0, 800);
   for (let i = 0; i < 6; i++) await f.say('展开讲讲', text(long));
-  const kept = (await f.session())!.chat!.messages;
-  assert.ok(kept.reduce((n, m) => n + m.content.length, 0) <= 3000);
-  assert.deepEqual(kept.at(-1), bot(long));
-  assert.deepEqual(kept.map(m => m.role), kept.map((_, i) => i % 2 ? 'assistant' : 'user'));
+  assert.deepEqual((await f.session())!.chat, { topic: 'modes' });
+  assert.ok(f.requests.every(r => r.messages.length === 2));
+  assert.ok(!JSON.stringify(f.requests).includes(long));
+  assert.deepEqual(f.requests.at(-1).messages, f.requests.at(-6).messages);
 });
 
 // ---- 逐句放出 ----
@@ -276,7 +278,7 @@ test('服务端不把客户端附带的旧回复写入新会话的普通问答',
   await f.post([user('你好'), bot('曾经的订场条件 B7 原价 380'), user(question)], 'new', text(answer));
   assert.deepEqual(f.requests[0].messages.slice(1), [user(question)]);
   await f.post([user('具体说说')], 'new', text(answer));
-  assert.deepEqual(f.requests[1].messages.slice(1), [user(question), bot(answer), user('具体说说')]);
+  assert.deepEqual(f.requests[1].messages.slice(1), [user('具体说说')]);
 });
 
 test('过期后直接说全条件，后续改间隔、改价和重新查场都不读过期前的条件', async () => {
@@ -296,7 +298,7 @@ test('过期后直接说全条件，后续改间隔、改价和重新查场都�
   messages.push(summary, user('改到周日吧，麻烦了'));
   const changed = await f.post(messages, 'a', call('prepareWatchTask', { ...plan, date: '2026-12-27' }));
   assert.equal(changed.params.maxPrice, 350);
-  assert.deepEqual(f.requests.at(-1).messages.slice(1), messages.slice(expired.length));
+  assert.deepEqual(f.requests.at(-1).messages.slice(1), messages.slice(-1));
   assert.equal(f.preferences(), 0);
 });
 

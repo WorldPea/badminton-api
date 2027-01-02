@@ -12,12 +12,15 @@ const same = (left: string[], right: string[] | undefined) =>
 /** 只保存用户明确的条件。习惯补出的场地和块数仅在试算时使用。 */
 export function mergeCourts(
   old: BookingPlan | undefined, patch: BookingPlan, text: string, selected: string[] | undefined, allowEmpty = false,
+  defaultCount?: number,
 ): Scope | string {
   const message = plain(text);
-  const habits = message.replace(/默认(?:开售|开抢|截止|轮询|间隔)/g, '').replace(/撤销/g, '取消');
-  const discussing = /[?吗]|能不能|可不可以|例如|假设|比如|解释|意思/.test(message);
+  const habits = message.replace(/默认(?:开售|开抢|截止|轮询|间隔)/g, '').replace(/撤销/g, '取消').replace(/停用/g, '禁用');
+  const discussing = /[?吗“”‘’「」『』"']|能不能|可不可以|例如|假设|比如|解释|意思|他说|她说|转述|引用/.test(message);
+  const clauses = habits.split(/[,。;!\n]/);
   const keep = discussing || (startsOver(habits) && !restartsPlan(habits)) ||
-    /(?:不要?|别|勿)(?:再|去)?(?:忽略|取消|改|动|跳过|禁用)/.test(habits);
+    (clauses.some(usesPreferences) && !clauses.some(dropsPreferences)) ||
+    /(?:不要?|别|勿)(?:再|去)?(?:忽略|取消|改|动|跳过|禁用)|(?:不是|并非)(?:不按|不用|别用|不要用)/.test(habits);
   const usePreferences = usesPreferences(message) || (!!old?.usePreferences && (keep || !dropsPreferences(habits)));
   if (patch.usePreferences !== undefined && patch.usePreferences !== usePreferences) return questions.courts;
 
@@ -53,10 +56,12 @@ export function mergeCourts(
     const said = readList(found, previous, change.values.courts);
     if (zones.length && !typed.length) {
       // 只在已有白名单内筛选或调整区域优先级，不能按区推测场号。
-      if (!courts) return questions.courts;
-      const rank = (c: string) => zones.includes(c[0]) ? zones.indexOf(c[0]) : zones.length;
-      if (/优先|先选|先要/.test(found.text)) courts.sort((a, b) => rank(a) - rank(b));
-      else courts = courts.filter(c => zones.includes(c[0]));
+      if (courts) {
+        const rank = (c: string) => zones.includes(c[0]) ? zones.indexOf(c[0]) : zones.length;
+        if (/优先|先选|先要/.test(found.text)) courts.sort((a, b) => rank(a) - rank(b));
+        else courts = courts.filter(c => zones.includes(c[0]));
+      } else if (!usePreferences || old?.usePreferences || patchCourts) return questions.courts;
+      // 首次按习惯时名单尚未读取，留给 preferencePlan 按区域筛选。
     } else if (said?.options?.length === 1) {
       const next = said.options[0].filter(allowed);
       // 提到一块场地或调整先后，不表示放弃其余候选。
@@ -80,8 +85,9 @@ export function mergeCourts(
     return questions.courtsNeeded;
   const courtsNeeded = count?.options?.[0] ?? old?.courtsNeeded;
   // 排除后不足时忽略模型自行减少的块数，保留原需求和剩余名单一起追问。
-  const shortage = allowEmpty && found.excluded.length && !count && courts && courtsNeeded && courts.length < courtsNeeded;
-  if ((!shortage && patch.courtsNeeded !== undefined && patch.courtsNeeded !== courtsNeeded) ||
+  const required = courtsNeeded ?? (usePreferences ? defaultCount : undefined);
+  const shortage = allowEmpty && found.excluded.length && !count && courts && required && courts.length < required;
+  if ((!shortage && patch.courtsNeeded !== undefined && patch.courtsNeeded !== required) ||
       (courtsNeeded !== undefined && (courtsNeeded < 1 || courtsNeeded > 4))) return questions.courtsNeeded;
   return {
     courts, courtsNeeded, excludeCourts: excluded.size ? [...excluded] : undefined,

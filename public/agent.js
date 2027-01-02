@@ -15,9 +15,12 @@
   const newSession = () => globalThis.crypto?.randomUUID?.();
   let session = newSession();
   let history = [];
-  let logItems = [];
   let current = null;
-  let lastDraftPrompt = '';
+  let resumed = false;
+  let priceWrite;
+  let generation = 0;
+  let closedCount = 0;
+  let activeScope = state.header?.agentScope;
   let activeStadiumId = state.config?.stadiumId;
   let choiceBatch = null;
   let restoredOnce = false;
@@ -70,28 +73,14 @@
     try { globalThis.sessionStorage?.removeItem?.(storageKey); } catch {}
   }
 
-  // 仅保存本标签页的脱敏对话记录与未授权草稿，绝不保存任何建单、极速或扣卡勾选。
+  // 页面缓存只用来找回同一会话。恢复内容一律由服务端重新核对。
   function persistState() {
     try {
       if (!globalThis.sessionStorage || !session) return;
-      const stadiumId = current?.stadiumId ?? state.config?.stadiumId;
-      if (!history.length && !current && !logItems.length) return clearSaved();
-      globalThis.sessionStorage.setItem(storageKey, JSON.stringify({
-        session,
-        stadiumId,
-        history: history.slice(-10),
-        logItems: logItems.slice(-24),
-        draft: current ? {
-          action: current.action,
-          params: current.params,
-          timing: current.timing,
-          expiresAt: current.expiresAt,
-          stadiumId: current.stadiumId,
-          inventory: current.inventory,
-        } : null,
-        maxValue: current ? $('agent-max').value : '',
-        lastDraftPrompt: current ? lastDraftPrompt : '',
-      }));
+      if (priceWrite || (!history.length && !current && !resumed)) return clearSaved();
+      if (current && String(current.params.maxPrice ?? '') !== String($('agent-max').value) &&
+          Number($('agent-max').value) !== current.params.maxPrice) return clearSaved();
+      globalThis.sessionStorage.setItem(storageKey, JSON.stringify({ session, stadiumId: state.config?.stadiumId }));
     } catch {}
   }
 
@@ -129,7 +118,7 @@
       return;
     }
     if (input.value.trim()) {
-      say('输入框有未发送内容，请先清空或编辑后再发。', 'hint', false);
+      say('输入框有未发送内容，请先清空或编辑后再发。', 'hint');
       input.focus();
       return;
     }
@@ -161,28 +150,12 @@
     bottom(nearBottom());
   }
 
-  function draftPromptOf(draft) {
-    if (!draft?.params) return '';
-    const p = draft.params;
-    const slots = (p.windows ?? [p.window]).map(w => w.join('–')).join(' 或 ');
-    const cap = $('agent-max')?.value || p.maxPrice;
-    const modeText = draft.action === 'release' ? '帮我挂定时抢场'
-      : draft.action === 'watch' ? '帮我挂捡漏'
-      : draft.action === 'book' ? '帮我订场' : '只查余场';
-    return `${p.date} ${slots}，按 ${p.courts.join('、')} 顺序要 ${p.courtsNeeded} 块` +
-      (cap ? `，原价上限 ${cap} 元` : '') + `，${modeText}`;
-  }
-
-  function say(text, className = '', record = true) {
+  function say(text, className = '') {
     const follow = className === 'agent-user' || nearBottom();
     const line = document.createElement('div');
     line.className = className;
     line.textContent = text;
     $('agent-log').appendChild(line);
-    if (record) {
-      logItems.push({ text, className });
-      if (logItems.length > 24) logItems = logItems.slice(-24);
-    }
     $('agent-start').hidden = $('agent-log').childElementCount > 0;
     bottom(follow);
   }
@@ -192,6 +165,8 @@
     busy = Boolean(text);
     $('agent-progress').textContent = text;
     for (const id of ['agent-new', 'agent-tasks', 'agent-send']) $(id).disabled = busy;
+    if ($('agent-manage-pref')) $('agent-manage-pref').disabled = busy;
+    if ($('agent-episodes')) $('agent-episodes').disabled = busy;
     $('agent-start').hidden = $('agent-log').childElementCount > 0;
     bottom(follow);
   }
@@ -209,9 +184,11 @@
   }
 
   function resetChat() {
+    globalThis.preferencePanel?.reset();
+    globalThis.episodePanel?.reset();
     history = [];
-    logItems = [];
-    lastDraftPrompt = '';
+    resumed = false;
+    priceWrite = undefined;
     clearChoices();
     session = newSession();
     clearSaved();
@@ -239,6 +216,7 @@
 
   async function ask(messages, choice = undefined) {
     const headers = session ? { 'X-Agent-Session': session } : undefined;
+    if (headers && state.header?.agentScope) headers['X-Agent-Scope'] = state.header.agentScope;
     // api() 的默认请求头会被整体替换，需一并写上 Content-Type。
     if (!globalThis.streamAgent) {
       try {
@@ -253,7 +231,7 @@
     try {
       return await streamAgent('/api/agent', { messages, choice, headers, signal: request.controller.signal, onEvent(event, data) {
         request.started = true;
-        if (!request.stopping) showEvent(event, data);
+        if (pending === request && !request.stopping) showEvent(event, data);
       } });
     } catch (error) {
       const stopped = await request.stopping;
@@ -262,8 +240,10 @@
         throw Object.assign(new Error('已停止，但未能确认服务端是否处理完。'), { lost: true });
       throw error;
     } finally {
-      pending = null;
-      streaming(false);
+      if (pending === request) {
+        pending = null;
+        streaming(false);
+      }
     }
   }
 
@@ -297,7 +277,7 @@
 
   // 查询打断后保留方案和填写的原价上限，建单、极速和扣卡须重新勾选。
   function restore({ draft, max, granted }) {
-    if (granted) say('方案已保留，建单、极速和扣卡授权需重新勾选。', 'hint', false);
+    if (granted) say('方案已保留，建单、极速和扣卡授权需重新勾选。', 'hint');
     discard();
     current = draft;
     $('agent-max').value = max;
@@ -317,8 +297,9 @@
     };
   }
 
-  async function listTasks(date, cancel = false) {
+  async function listTasks(stale, date, cancel = false) {
     const { tasks: all } = await api('/api/tasks');
+    if (stale()) return;
     const tasks = all.filter(t => !date || t.date === date);
     const pending = tasks.filter(needsAttention);
     const active = tasks.filter(isActiveTask);
@@ -344,8 +325,9 @@
     });
   }
 
-  async function listOrders(date, refund) {
+  async function listOrders(stale, date, refund) {
     const data = await api('/api/orders');
+    if (stale()) return;
     if (!data.account) return say('无法核对当前账号，请先检查登录态。');
     const orders = data.orders.filter(o => o.account === data.account && (!date || o.date === date));
     if (!orders.length) return say('最近的本地记录中没有匹配当前账号和日期的订单。');
@@ -358,7 +340,8 @@
     say(lines.join('\n'));
     if (!refund) return;
     if (orders.length === 1) {
-      const { order, items } = await api('/api/refund/preview?id=' + encodeURIComponent(orders[0].orderId));
+      const { order, items } = await fetchCheckedOrder('/api/refund/preview', orders[0].orderId);
+      if (stale()) return;
       if (order.status !== 'PAID' || isTerminalOrder(order)) return say('订单当前为' + liveStatus(order).text + '，未申请退款。');
       const refundable = items.filter(i => i.refundStatus === 'NONE');
       if (!refundable.length) return say('当前没有可退场次。');
@@ -370,26 +353,29 @@
   // 普通回答由模型自由生成，只展示文字，不触发查询或交易，也不代表实际执行状态。
   function showText(text) {
     if (typeof text !== 'string' || !text.trim()) {
-      say('未收到有效回答，请重新描述。未执行交易。', 'agent-warn', false);
+      say('未收到有效回答，请重新描述。未执行交易。', 'agent-warn');
       return false;
     }
     say(text);
     return true;
   }
 
-  async function showLocalView({ action, date }) {
-    if (action === 'tasks' || action === 'cancelTaskPreview') return listTasks(date, action === 'cancelTaskPreview');
-    if (action === 'orders' || action === 'refundPreview') return listOrders(date, action === 'refundPreview');
+  async function showLocalView({ action, date }, stale) {
+    if (action === 'tasks' || action === 'cancelTaskPreview') return listTasks(stale, date, action === 'cancelTaskPreview');
+    if (action === 'orders' || action === 'refundPreview') return listOrders(stale, date, action === 'refundPreview');
     if (action === 'login') {
       try {
         const { credentials } = await api('/api/state');
+        if (stale()) return;
         return say(credentials ? '已通过场馆查询，当前登录态可用。' : '没有登录态，请先登录。');
       } catch {
+        if (stale()) return;
         return say('当前无法通过场馆查询验证登录态，请检查登录和网络。');
       }
     }
     if (action === 'stadium') {
       const { stadium } = state.header || await api('/api/state');
+      if (stale()) return;
       return say([stadium.name, stadium.address, stadium.workdayTime && '工作日 ' + stadium.workdayTime,
         stadium.weekendTime && '周末 ' + stadium.weekendTime].filter(Boolean).join('\n'));
     }
@@ -479,13 +465,11 @@
       if (cardPrice !== undefined) summary.push(cardPrice == null ? '未获取到合格的储值卡报价。'
         : `储值卡试算 ${money(cardPrice)} · 约 ${+(10 * cardPrice / totalPrice).toFixed(2)} 折，试算不扣款。`);
       if (status === 'overBudget') {
-        lastDraftPrompt = '';
-        say(summary.join('\n') + '\n超过原价上限。未建单。', 'agent-warn', false);
+        say(summary.join('\n') + '\n超过原价上限。未建单。', 'agent-warn');
         persistState();
         return;
       }
       if (action === 'preview') {
-        lastDraftPrompt = '';
         say(summary.join('\n') + '\n仅试算，未锁场。');
         persistState();
         return;
@@ -498,11 +482,10 @@
           (params.maxPrice != null && totalPrice / 100 > params.maxPrice)) throw new Error('试算结果与条件不符，请重新核对。');
       // 复查库存时只允许试算命中的场地，缺任意一块即失败。
       summary.push('尚未锁场，提交时会复查这组场地。');
-      draft = { ...draft, params: { ...params, courts: selected, maxPrice: params.maxPrice ?? totalPrice / 100 } };
+      draft = { ...draft, params: { ...params, courts: selected } };
     }
     if (draft.expiresAt <= nowMs()) throw new Error('方案时间已过，请重新指定时间。');
     current = { ...draft, venue };
-    lastDraftPrompt = draftPromptOf(current);
     $('agent-summary').textContent = summary.join('\n');
     $('agent-max').value = current.params.maxPrice ?? '';
     $('agent-max').placeholder = `建单必填，最高 ${money(state.config.maxPrice)}`;
@@ -512,45 +495,66 @@
     bottom(true);
   }
 
-  // 手改的原价上限先写回服务端草稿和对话文字，之后只改其他条件时才不会恢复成旧值。
+  function forgetPage() {
+    discard();
+    resetChat();
+    clearContents($('agent-log'));
+    input.value = '';
+    $('agent-start').hidden = false;
+  }
+
+  // 空输入与未编辑不同。失去焦点和发下一句可能同时触发，按顺序只写一次。
   async function syncMaxPrice() {
-    const typed = $('agent-max').value;
-    if (!current || typed === '' || Number(typed) === current.params.maxPrice) return;
     const draft = current;
-    const maxPrice = Number(typed);
-    if (session) await post('/api/agent/max-price', { session, maxPrice });
+    if (!draft) return;
+    while (priceWrite) await priceWrite;
+    if (draft !== current) return;
+    const field = $('agent-max');
+    if (field.validity?.badInput) throw new Error('请检查整单原价上限。');
+    const maxPrice = field.value === '' ? null : Number(field.value);
+    if (maxPrice === (draft.params.maxPrice ?? null)) return;
+    if (maxPrice !== null && (!Number.isFinite(maxPrice) || maxPrice <= 0 || Math.round(maxPrice * 100) / 100 !== maxPrice ||
+        maxPrice > state.config.maxPrice / 100)) throw new Error('请检查整单原价上限。');
+    if (session) {
+      const write = priceWrite = post('/api/agent/max-price', { session, maxPrice, revision: draft.revision });
+      try { await write; } finally { if (priceWrite === write) priceWrite = undefined; }
+    }
     if (current !== draft) return;
-    current.params = { ...current.params, maxPrice };
-    lastDraftPrompt = draftPromptOf(current);
+    current.params = { ...current.params, maxPrice: maxPrice ?? undefined };
     const last = history.at(-1);
-    if (last) last.content = last.content.replace(/，原价上限 [\d.]+ 元|$/, `，原价上限 ${maxPrice} 元`);
+    if (last) last.content = last.content.replace(/，原价上限 [\d.]+ 元|$/, maxPrice === null ? '' : `，原价上限 ${maxPrice} 元`);
   }
 
   async function chat(text, localTasks = false, choice = undefined) {
     if (busy || !text) return;
     clearChoices();
+    const turn = generation;
+    const closed = closedCount;
     const requestSession = session;
     const stadiumId = state.config?.stadiumId;
-    const stale = () => session !== requestSession || stadiumId !== state.config?.stadiumId;
+    const stale = () => turn !== generation || session !== requestSession || stadiumId !== state.config?.stadiumId;
     if (!localTasks) {
       progress('正在核对方案…');
       if (current) clearSaved();
       try {
         await syncMaxPrice();
-        if (stale()) return progress();
+        if (stale()) return;
       } catch (error) {
+        if (turn !== generation) return;
         progress();
         if (stale()) return;
-        persistState();
+        if (/已失效/.test(error.message)) {
+          forgetPage();
+          return say(error.message, 'hint');
+        }
         return warn(error.message);
       }
     }
     const previous = current && { draft: current, max: $('agent-max').value, granted: grants.some(id => $(id).checked) };
-    const prevLogItems = logItems.slice();
     const prevHistory = history;
     if (!localTasks) {
       discard();
-      persistState();
+      clearSaved();
       input.value = '';
       resizeInput();
     }
@@ -559,7 +563,7 @@
     try {
       if (localTasks) {
         if (previous) restore(previous);
-        return await listTasks();
+        return await listTasks(stale);
       }
       const messages = [...history.slice(-10), { role: 'user', content: text }];
       let reply;
@@ -573,7 +577,7 @@
         if (stale()) return;
         if (error.stopped) {
           keep = true;
-          if (error.partial) say(error.partial + '（未完成）', '', false);
+          if (error.partial) say(error.partial + '（未完成）');
           if (previous) restore(previous);
         }
         if (error.lost) {
@@ -582,19 +586,22 @@
         }
         throw error;
       } finally {
-        if (previous && !keep && !stale()) say(withdrawn, 'hint', false);
+        if (previous && !keep && !stale()) say(withdrawn, 'hint');
       }
       if (keep) {
         if (previous) restore(previous);
-        if (reply.action === 'text') {
-          if (!showText(reply.text)) logItems = prevLogItems;
+        if (reply.action === 'episodes') {
+          if (closed === closedCount) globalThis.episodePanel.open(reply.data);
+        } else if (reply.action === 'preferences') {
+          if (closed === closedCount) globalThis.preferencePanel.open(reply.data);
+        } else if (reply.action === 'text') {
+          showText(reply.text);
         } else {
           try {
-            await showLocalView(reply);
+            await showLocalView(reply, stale);
           } catch {
             if (stale()) return;
-            logItems = prevLogItems;
-            say('未能完成查询，请在主页面核对。未执行交易。', 'agent-warn', false);
+            say('未能完成查询，请在主页面核对。未执行交易。', 'agent-warn');
           }
         }
         if (!stale()) persistState();
@@ -602,24 +609,16 @@
       }
       if (reply.action === 'ask') {
         const expired = typeof reply.text === 'string' && /已失效/.test(reply.text);
-        const carryPrompt = expired ? lastDraftPrompt : '';
-        lastDraftPrompt = '';
-        if (previous && !expired) say('可继续补充条件，或点“新对话”重新开始。', 'hint', false);
+        if (expired || reply.cleared) {
+          forgetPage();
+          say(reply.text, 'hint');
+          return;
+        }
+        if (previous) say('可继续补充条件，或点“新对话”重新开始。', 'hint');
+        if (typeof reply.summary === 'string' && reply.summary) say('已记住：' + reply.summary, 'hint');
         if (!previous || reply.text !== withdrawn) say(reply.text);
         history = [...messages, { role: 'assistant', content: reply.text }];
-        if (expired && carryPrompt) {
-          review.hidden = false;
-          review.textContent = '带入上一份条件重新开始';
-          review.onclick = () => {
-            if (busy) return;
-            discard();
-            resetChat();
-            input.value = carryPrompt;
-            resizeInput();
-            input.focus();
-          };
-        }
-        if (!expired && reply.options !== undefined) showChoices(reply.options);
+        if (reply.options !== undefined) showChoices(reply.options);
         persistState();
       } else {
         const p = reply.params;
@@ -630,16 +629,18 @@
         showDraft(reply);
       }
     } catch (error) {
+      if (turn !== generation) return;
       if (!localTasks && !error.lost) {
         history = prevHistory;
-        logItems = prevLogItems;
-        if (!error.stopped) lastDraftPrompt = '';
+        if (error.message.includes('已保留本次条件')) resumed = true;
         persistState();
       }
-      say(error.message, error.stopped ? 'hint' : 'agent-warn', false);
+      say(error.message, error.stopped ? 'hint' : 'agent-warn');
     } finally {
-      progress();
-      input.focus();
+      if (turn === generation) {
+        progress();
+        if (!$('pref-panel')?.open && !$('episode-panel')?.open) input.focus();
+      }
     }
   }
 
@@ -648,8 +649,33 @@
     bottom();
   }
 
+  async function verifyCard(draft, fill) {
+    const turn = generation;
+    progress('正在核对本次方案…');
+    try {
+      await syncMaxPrice();
+      if (current !== draft) return false;
+      if (fill) {
+        const checked = await post('/api/agent/session', { action: 'check', session, revision: draft.revision });
+        if (!checked.valid) throw new Error('方案已失效');
+      }
+      return current === draft;
+    } catch (error) {
+      if (current !== draft) return false;
+      if (/已失效/.test(error.message)) {
+        forgetPage();
+        say('方案已失效，请重新说明条件。', 'hint');
+      } else warn('未能核对本次方案，请检查原价上限和连接。未提交或回填。');
+      return false;
+    } finally {
+      if (turn === generation) progress();
+    }
+  }
+
   async function run() {
     if (busy || !current) return;
+    const turn = generation;
+    if (current.revision && !await verifyCard(current, false)) return;
     const { action, params, timing, venue, stadiumId, expiresAt } = current;
     const immediate = action === 'book';
     const order = immediate || $('agent-auto').checked;
@@ -660,6 +686,8 @@
     const { window: singleWindow, windows: multiWindows, ...restParams } = params;
     const slotPayload = multiWindows?.length ? { windows: multiWindows } : { window: singleWindow };
     const flexEnabled = !immediate && Boolean(params.zoneFirst) && params.courtsNeeded === 2 && Boolean($('agent-flex')?.checked);
+    if (params.zoneFirst && params.courtsNeeded === 2 && !flexEnabled)
+      return warn('此定时多时段模式不支持固定两块。可改为单时段或捡漏，未提交任务。');
     const waitingSameDay = !immediate && current.action === 'release' && flexEnabled
       ? waitingTasksOf(params.date).filter(t => t.mode !== 'watch') : [];
     const replaceId = waitingSameDay.length === 1 && Boolean($('agent-replace')?.checked) ? waitingSameDay[0].id : undefined;
@@ -669,6 +697,7 @@
       ...(replaceId ? { replaceId } : {}),
       maxPrice: !order && !$('agent-max').value ? state.config.maxPrice / 100 : Number($('agent-max').value),
     };
+    if (session && current.revision) payload.agentDraft = { session, revision: current.revision };
     if (action === 'release') payload.fast = order && $('agent-fast').checked;
     const title = [venue, timing, payload.fast ? '极速模式，跳过前置校验' : '',
       replaceId ? `替换原等待任务 ${replaceId}` : '', names[action]].filter(Boolean).join('\n');
@@ -688,6 +717,7 @@
     try {
       if (immediate) {
         const data = await post('/api/book', payload);
+        if (turn !== generation) return;
         const { paid, unknown } = bookingStatus(data);
         if (paid) {
           const payment = data.cardPay?.paid ? data.cardPay.payment : data.order.payment;
@@ -698,64 +728,141 @@
         loadOrders();
       } else {
         const { task } = await post('/api/task', payload);
+        if (turn !== generation) return;
         const policy = !task.confirm ? '只探路' : task.cardPay ? `自动建单，扣卡上限 ${money(task.maxCardPayment)}` : '自动建单，手动付款';
         say(`已挂${names[action]}任务 · ${policy}\n${task.releaseText} · 原价上限 ${money(task.maxPrice)}\n任务编号 ${task.id}`);
         loadTasks();
       }
     } catch (error) {
+      if (turn !== generation) return;
       const reason = error.status ? error.message.replace(/\d{11,}/g, '***') : '未收到有效结果。';
-      say(reason + (immediate ? ' 请先到小程序核对原订单，切勿重复建单或付款。' : ' 请先核对任务列表，勿重复提交。'), 'agent-warn', false);
+      say(reason + (immediate ? ' 请先到小程序核对原订单，切勿重复建单或付款。' : ' 请先核对任务列表，勿重复提交。'), 'agent-warn');
     } finally {
-      progress();
+      if (turn === generation) progress();
     }
   }
 
-  function restoreFromSessionStorage() {
+  function invalidate() {
+    generation++;
+    pending?.controller.abort();
+    pending = null;
+    streaming(false);
+    forgetPage();
+    progress();
+  }
+
+  async function restoreFromSessionStorage() {
     const stadiumId = state.config?.stadiumId;
     if (stadiumId == null) return;
-    const changed = activeStadiumId != null && activeStadiumId !== stadiumId;
+    const scope = state.header?.agentScope;
+    const changed = (activeStadiumId != null && activeStadiumId !== stadiumId) ||
+      (activeScope != null && activeScope !== scope);
     activeStadiumId = stadiumId;
-    if (changed) {
-      pending?.controller.abort();
-      discard();
-      resetChat();
-      clearContents($('agent-log'));
-      $('agent-start').hidden = false;
-      return;
-    }
-    if (busy || (restoredOnce && (history.length || current)) || !state.header?.stadium?.name) return;
+    activeScope = scope;
+    if (changed) return invalidate();
+    if (busy || restoredOnce || current || history.length || resumed || !state.header?.stadium?.name) return;
     const saved = readSaved();
+    if (!saved) return clearSaved();
     restoredOnce = true;
-    if (!saved) return;
-    if (saved.stadiumId !== state.config.stadiumId) return clearSaved();
-    if (typeof saved.session === 'string' && saved.session) session = saved.session;
-    if (Array.isArray(saved.history)) history = saved.history;
-    if (Array.isArray(saved.logItems) && saved.logItems.length) {
-      logItems = [];
-      clearContents($('agent-log'));
-      for (const item of saved.logItems) {
-        if (item && typeof item.text === 'string') say(item.text, typeof item.className === 'string' ? item.className : '');
+    if (!session || saved.stadiumId !== stadiumId || typeof saved.session !== 'string' ||
+        !/^[\w-]{16,64}$/.test(saved.session) || Object.keys(saved).some(k => !['session', 'stadiumId'].includes(k)))
+      return clearSaved();
+    const turn = generation;
+    progress('正在核对本次订场条件…');
+    try {
+      const restored = await post('/api/agent/session', { action: 'restore', session: saved.session });
+      if (turn !== generation || state.config?.stadiumId !== stadiumId) return;
+      if (restored.expired || typeof restored.summary !== 'string' || !restored.summary) {
+        forgetPage();
+        return say('上次对话已失效，请重新说明订场条件。', 'hint');
       }
+      discard();
+      session = saved.session;
+      resumed = true;
+      say('已恢复本次条件：' + restored.summary + '。未恢复库存、报价或交易授权。', 'hint');
+      if (restored.question) say(restored.question);
+      if (restored.options) showChoices(restored.options);
+      else if (!restored.question) {
+        review.hidden = false;
+        review.textContent = '按当前条件重新试算';
+        review.onclick = () => chat('重新试算');
+      }
+    } catch {
+      if (turn !== generation) return;
+      forgetPage();
+      say('无法核实上次对话，请重新说明订场条件。', 'hint');
+    } finally {
+      if (generation === turn) progress();
     }
-    if (saved.draft && saved.draft.expiresAt > nowMs()) {
-      try {
-        showDraft(saved.draft);
-        if (saved.maxValue) $('agent-max').value = saved.maxValue;
-        lastDraftPrompt = draftPromptOf(current);
-        persistState();
-        say('已恢复本页未提交方案，建单、极速和扣卡授权需重新勾选。', 'hint', false);
-      } catch {
-        discard();
-        lastDraftPrompt = '';
+  }
+
+  function showPreferenceStatus(preferences) {
+    const enabled = Object.keys(preferences).length > 0;
+    state.header.hasPreferences = enabled;
+    $('agent-pref').hidden = !enabled;
+  }
+
+  async function memoryRequest(path, fields) {
+    const turn = generation;
+    const scope = state.header?.agentScope;
+    const id = session;
+    if (!id || !scope) throw new Error('请先刷新页面，核对登录状态和场馆。');
+    const controller = globalThis.AbortController && new AbortController();
+    let timer;
+    try {
+      const data = await Promise.race([
+        api(path, {
+          method: 'POST', body: JSON.stringify({ ...fields, session: id, scope }), signal: controller?.signal,
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller?.abort();
+            reject(new Error('核对超时，请重新读取。'));
+          }, fields.action === 'reuse' ? 32000 : 10000);
+        }),
+      ]);
+      if (turn !== generation || session !== id || scope !== state.header?.agentScope)
+        throw new Error('订场账号或场馆已变化，请重新核对。');
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function episodes(fields) {
+    if (fields.action !== 'reuse') return memoryRequest('/api/agent/episodes', fields);
+    if (busy || input.value.trim()) throw Object.assign(new Error('请先处理当前输入，再参考订场经历。'), { status: 400 });
+    const turn = generation;
+    progress('正在按实订场次重新试算…');
+    discard();
+    clearSaved();
+    try {
+      const result = await memoryRequest('/api/agent/episodes', fields);
+      if (result.action === 'ask') {
+        if (/已失效/.test(result.text)) forgetPage();
+        throw Object.assign(new Error(result.text), { status: 400 });
+      }
+      if (result.action !== 'preview' || result.revision) throw new Error('未收到有效试算。');
+      // 不把实订场号、摘要或标识写进后续聊天历史。
+      resumed = true;
+      showDraft(result);
+    } catch (error) {
+      if (turn === generation && error.status && !/已失效/.test(error.message)) {
+        if (error.message.includes('已保留本次试算条件')) resumed = true;
         persistState();
       }
-    } else if (saved.draft || saved.lastDraftPrompt) {
-      persistState();
+      throw error;
+    } finally {
+      if (turn === generation) progress();
     }
   }
 
   globalThis.bookingAgent = {
+    preferences: fields => memoryRequest('/api/agent/preferences', fields),
+    episodes,
+    showPreferenceStatus,
     onReady: restoreFromSessionStorage,
+    invalidate,
     syncTasks: () => { if (current) syncCard(); },
   };
 
@@ -769,31 +876,75 @@
     input.focus();
     bottom(true);
   };
-  $('agent-close').onclick = () => { clearChoices(); dialog.close(); };
-  dialog.addEventListener?.('cancel', clearChoices);
+  function leaveDialog() {
+    closedCount++;
+    clearChoices();
+  }
+  $('agent-close').onclick = () => { leaveDialog(); dialog.close(); };
+  dialog.addEventListener?.('cancel', leaveDialog);
   scrollBox.addEventListener?.('scroll', syncToBottom, { passive: true });
   if (toBottom) toBottom.onclick = () => bottom(true, true);
   input.addEventListener?.('input', resizeInput);
-  $('agent-max').addEventListener?.('change', () => { if (current) persistState(); });
+  $('agent-max').addEventListener?.('input', clearSaved);
+  $('agent-max').addEventListener?.('change', async () => {
+    if (!current) return;
+    clearSaved();
+    const draft = current;
+    try {
+      await syncMaxPrice();
+      if (draft === current && !busy) persistState();
+    } catch (error) {
+      if (current !== draft) return;
+      if (/已失效/.test(error.message)) {
+        forgetPage();
+        say(error.message, 'hint');
+      } else warn(error.message);
+    }
+  });
   for (const id of ['agent-auto', 'agent-pay', 'agent-allow-full', 'agent-flex', 'agent-replace']) {
     if ($(id)) $(id).onchange = syncCard;
   }
   $('agent-run').onclick = run;
   if ($('agent-fill-form')) {
-    $('agent-fill-form').onclick = () => {
+    $('agent-fill-form').onclick = async () => {
       if (busy || !current) return;
-      const typed = $('agent-max').value;
-      const draft = typed !== '' && Number.isFinite(Number(typed))
-        ? { ...current, params: { ...current.params, maxPrice: Number(typed) } }
-        : current;
-      if (globalThis.bookingWorkbench?.fillFromDraft?.(draft)) dialog.close();
+      const draft = current;
+      if (draft.expiresAt <= nowMs()) return warn('方案时间已过，请重新指定时间。');
+      if (draft.revision && !await verifyCard(draft, true)) return;
+      const field = $('agent-max');
+      const maxPrice = field.value === '' ? undefined : Number(field.value);
+      if (field.validity?.badInput || (maxPrice !== undefined && (!Number.isFinite(maxPrice) ||
+          maxPrice <= 0 || Math.round(maxPrice * 100) / 100 !== maxPrice || maxPrice > state.config.maxPrice / 100)))
+        return warn('请检查整单原价上限。');
+      const copy = { ...draft, params: { ...draft.params, maxPrice } };
+      if (globalThis.bookingWorkbench?.fillFromDraft?.(copy)) dialog.close();
+    };
+  }
+  if ($('agent-manage-pref')) {
+    $('agent-manage-pref').onclick = () => {
+      if (busy) return;
+      if (current) restore({ draft: current, max: $('agent-max').value, granted: grants.some(id => $(id).checked) });
+      return globalThis.preferencePanel.open();
+    };
+  }
+  if ($('agent-episodes')) {
+    $('agent-episodes').onclick = async () => {
+      if (busy) return;
+      const turn = generation;
+      const closed = closedCount;
+      if (current) {
+        restore({ draft: current, max: $('agent-max').value, granted: grants.some(id => $(id).checked) });
+        try { await syncMaxPrice(); }
+        catch (error) { if (turn === generation) warn(error.message); return; }
+      }
+      if (turn === generation && closed === closedCount && !busy) return globalThis.episodePanel.open();
     };
   }
   if ($('agent-pref')) {
     $('agent-pref').onclick = () => {
       if (busy) return;
       const cur = input.value.trim();
-      input.value = !cur ? '按老规矩订 ' : /老规矩|习惯|平时那样|常用配置/.test(cur) ? cur : cur + '，按老规矩';
+      input.value = !cur ? '按老规矩' : /老规矩|习惯|平时那样|常用配置/.test(cur) ? cur : cur + '，按老规矩';
       resizeInput();
       input.focus();
     };
@@ -802,10 +953,10 @@
   stopButton.onclick = stop;
   card.onsubmit = e => e.preventDefault();
   $('agent-new').onclick = () => {
-    discard();
-    resetChat();
-    clearContents($('agent-log'));
-    input.value = '';
+    if (session && state.header?.agentScope) {
+      post('/api/agent/session', { action: 'clear', session }).catch(() => {});
+    }
+    forgetPage();
     resizeInput();
     progress();
     bottom(true);

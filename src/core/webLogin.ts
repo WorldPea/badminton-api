@@ -7,7 +7,9 @@ const lifetime = 7 * 24 * 60 * 60;
 const maxSessions = 100;
 const accountFile = path.resolve(import.meta.dirname, '../../data/web-account.local.json');
 const sessionFile = path.resolve(import.meta.dirname, '../../data/web-sessions.local.json');
-type WebSession = { origin: string; expires: number };
+type StoredSession = { origin: string; expires: number };
+/** 仅在服务端传递。异步操作结束时可再次核对退出、重新登录和到期。 */
+export type WebSession = { id: string; active: () => boolean };
 
 function derive(password: string, salt: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -66,13 +68,13 @@ function loadSessions(sign: (entries: unknown) => string) {
     const { entries, signature } = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
     if (Array.isArray(entries) && entries.length <= maxSessions && signature === sign(entries)) {
       const now = Date.now();
-      return new Map<string, WebSession>(entries.filter(([, session]) =>
+      return new Map<string, StoredSession>(entries.filter(([, session]) =>
         typeof session.origin === 'string' && Number.isSafeInteger(session.expires) && session.expires > now));
     }
   } catch {
     // 首次启动或会话文件损坏时只允许重新登录，仍保留账号校验。
   }
-  return new Map<string, WebSession>();
+  return new Map<string, StoredSession>();
 }
 
 async function readForm(req: IncomingMessage) {
@@ -105,7 +107,7 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
   const sign = (entries: unknown) => createHmac('sha256', account.hash)
     .update(account.salt).update(account.username).update('\0').update(JSON.stringify(entries)).digest('hex');
   let sessions = loadSessions(sign);
-  function updateSessions(remove: string | undefined, add?: [string, WebSession]) {
+  function updateSessions(remove: string | undefined, add?: [string, StoredSession]) {
     const next = new Map(sessions);
     const now = Date.now();
     for (const [key, session] of next) {
@@ -122,7 +124,7 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
   let attempts: number[] = [];
   let checking = false;
 
-  return async function authorize(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
+  return async function authorize(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<WebSession | false> {
     const port = req.socket.localPort;
     const host = req.headers.host;
     const secure = httpsOrigin !== undefined && httpsOrigin === 'https://' + host;
@@ -189,7 +191,7 @@ export function webLogin(required: boolean, httpsOrigin?: string) {
       cookie('');
       redirect('/login');
     } else if (active) {
-      return true;
+      return { id: key, active: () => sessions.get(key) === session && session.expires > Date.now() };
     } else if (pathname.startsWith('/api/')) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', 'X-Badminton-Login': 'required' })
         .end('{"error":"请重新登录订场助手。"}');

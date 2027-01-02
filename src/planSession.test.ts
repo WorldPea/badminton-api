@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG } from './config.ts';
 import { agentSettings } from './modules/badminton/agent/client.ts';
 import { createBookingAssistant } from './modules/badminton/agent/assistant.ts';
 import { createPlanAssistant } from './modules/badminton/agent/planSession.ts';
+import type { Preferences } from './modules/badminton/agent/preferences.ts';
 import { questions } from './modules/badminton/agent/prompt.ts';
 import type { AgentOptions, AgentReply } from './modules/badminton/agent/types.ts';
 
@@ -28,10 +29,13 @@ function fixture(clock = () => now) {
   const dates: string[] = [];
   const calls = { preferences: 0, matrix: 0, quote: 0 };
   const stock = { free: ['B7','B6','B4','B3'] };
+  const habits: { current?: Preferences } = { current: {
+    courts: ['B7','B6','B4'], courtsNeeded: 2, weekdayWindow: ['14:00','16:00'], weekendWindow: ['16:00','18:00'],
+  } };
   const options: AgentOptions = {
     readPreferences: () => {
       calls.preferences++;
-      return { courts: ['B7','B6','B4'], courtsNeeded: 2, weekdayWindow: ['14:00','16:00'], weekendWindow: ['16:00','18:00'] };
+      return habits.current;
     },
     reads: {
       matrix: async date => {
@@ -61,7 +65,7 @@ function fixture(clock = () => now) {
     return assistant.reply(session, () => assert.fail('本地补答不读取模型配置'), { ...DEFAULT_CONFIG, stadiumId },
       [{ role: 'user', content }], { ...options, choice, signal });
   }
-  return { say, choose, requests, calls, dates, assistant, stock };
+  return { say, choose, requests, calls, dates, assistant, stock, habits };
 }
 
 function params(result: AgentReply, action: string) {
@@ -400,16 +404,17 @@ test('本次整单卡价达标才订，仍查库存和报价，不误判为持�
   assert.deepEqual(calls, { preferences: 0, matrix: 1, quote: 1 });
 });
 
-test('失败的库存请求不会覆盖旧草稿，之后仍按原日期和时段处理', async () => {
+test('库存查询失败保留已核实的改期和降价，撤销旧命中，重新试算不重复追问', async () => {
   const { say, assistant } = fixture();
   params(await say(start, plan), 'book');
-  await assert.rejects(assistant.reply(id, settings, DEFAULT_CONFIG, [{ role: 'user', content: '改到 2026-12-31' }], {
-    send: async () => tool({ ...modify, date: '2026-12-31' }),
+  await assert.rejects(assistant.reply(id, settings, DEFAULT_CONFIG, [{ role: 'user', content: '改到 2026-12-31，原价上限改成350元' }], {
+    send: async () => tool({ ...modify, date: '2026-12-31', maxPrice: 350 }),
     reads: { matrix: async () => { throw new Error('private-error'); }, quote: async () => null },
   }), /未能确认完整场次/);
-  const next = params(await say('原价上限改成 410 元', { ...modify, maxPrice: 410 }), 'book');
-  assert.equal(next.date, plan.date);
-  assert.deepEqual(next.window, plan.window);
+  assert.equal((await say('就订刚才那两块', { ...modify, useSelected: true })).action, 'ask');
+  const retry = params(await say('再查一下', async () => assert.fail('按已知条件重查无需模型')), 'preview');
+  assert.deepEqual(retry, { date: '2026-12-31', window: plan.window, courts: plan.courts, courtsNeeded: 2, maxPrice: 350 });
+  assert.equal(params(await say('原价上限改成 410 元', { ...modify, maxPrice: 410 }), 'preview').date, '2026-12-31');
 });
 
 test('模型错误追问时也要保留明确只查要求，改期不恢复订场', async () => {
@@ -909,7 +914,11 @@ test('手动改价失败也会阻止旧按钮，成功重填后只使用最新�
   expired(await f.choose(old.text, old.choiceId));
   assert.equal(f.calls.matrix, 1);
   await f.assistant.editMaxPrice(id, DEFAULT_CONFIG, 350);
-  assert.equal(params(await f.say('改到周日', askDate), 'preview').maxPrice, 350);
+  const [, evening] = choices(await f.say('改到周日', askDate));
+  assert.equal(f.calls.matrix, 1, '手动改价不能回到改口前的时段');
+  assert.deepEqual(params(await f.choose(evening.text, evening.choiceId), 'preview'), {
+    ...saturday, date: sunday, window: pm, maxPrice: 350,
+  });
 });
 
 test('同时改价和改期但新时段已开始，不能恢复旧选项和较高的旧上限', async () => {
@@ -957,7 +966,8 @@ test('换时段、手改价、换馆和过期作废旧选项，原批次不能�
   const [manual] = choices(await f.say(moveText, movePatch));
   await f.assistant.editMaxPrice(id, DEFAULT_CONFIG, 350);
   expired(await f.choose(manual.text, manual.choiceId));
-  assert.equal(params(await f.say('改到周六',{ ...modify,date:saturday.date }),'preview').maxPrice,350);
+  choices(await f.say('改到周六', { ...modify, date: saturday.date }));
+  assert.deepEqual(params(await f.choose('晚上'), 'preview'), { ...saturday, window: pm, maxPrice: 350 });
   const [venue] = choices(await f.say(moveText, movePatch));
   expired(await f.choose(venue.text, venue.choiceId, id, 8123));
   expired(await f.choose(venue.text, venue.choiceId));
@@ -1131,7 +1141,12 @@ test('全局暂停撤回旧选项，模型故障或非法返回只保留用户�
     }
     assert.equal(f.requests.length, 3);
     expired(await f.choose(old.text, old.choiceId));
-    assert.deepEqual(params(await f.choose('晚上'), 'preview'), { ...saturday, date: sunday, window: pm, maxPrice: 400 });
+    const answer = await f.choose('晚上');
+    if (failure === '非法参数') {
+      assert.ok(answer.action === 'ask' && /原价上限/.test(answer.text));
+      assert.equal(f.calls.matrix, 1);
+      assert.deepEqual(params(await f.say('原价上限300元', askDate), 'preview'), { ...saturday, date: sunday, window: pm, maxPrice: 300 });
+    } else assert.deepEqual(params(answer, 'preview'), { ...saturday, date: sunday, window: pm, maxPrice: 400 });
   }
 });
 
@@ -1154,7 +1169,7 @@ test('早晚待选时单纯暂停统一撤卡，不多问日期，不吞只查�
   assert.equal(params(await g.say('只查周日余场', { ...modify, date: sunday }), 'preview').date, sunday);
 });
 
-test('中止暂停请求不改动作或选项，失败的其它修改也不进入会话', async () => {
+test('主动中止不改动作或选项，查询失败仍保留已核实的只查和降价', async () => {
   const f = fixture();
   await f.say(openText, openPlan);
   const [old] = choices(await f.say(moveText, movePatch));
@@ -1168,7 +1183,7 @@ test('中止暂停请求不改动作或选项，失败的其它修改也不进�
     send: async () => tool({ ...modify, maxPrice: 300, mode: 'preview' }),
     reads: { matrix: async () => { throw new Error('offline'); }, quote: async () => null },
   }), /未能确认完整场次/);
-  assert.equal(params(await f.say('改到周六', { ...modify, date: saturday.date }), 'preview').maxPrice, 400);
+  assert.equal(params(await f.say('改到周六', { ...modify, date: saturday.date }), 'preview').maxPrice, 300);
 });
 
 test('不够就别再挂只撤销捡漏，不能改间隔复活，够场后仍能订', async () => {
@@ -1320,5 +1335,414 @@ test('只查任务列表不撤卡，场号前后否定只排除对应场地', as
       assert.deepEqual(params(await f.say(text, output), 'book').courts, ['B7','B4']);
       assert.deepEqual(params(await f.say('改到周日', { ...modify, date: sunday }), 'book').courts, ['B7','B4']);
     }
+  }
+});
+
+test('按习惯排除后不够时保留周末时段、日期、排除和原块数，补场后不重读偏好', async () => {
+  const f = fixture();
+  const first = await f.say('周六按老规矩，排除B7、B6，帮我订场', {
+    operation: 'new', date: saturday.date, mode: 'book', bookText: '帮我订场', usePreferences: true, excludeCourts: ['B7','B6'],
+  });
+  assert.deepEqual(first, { action: 'ask', text: tooFew('B4') });
+  assert.equal(f.calls.matrix, 0);
+  assert.equal((await f.say('改到周日', { ...modify, date: sunday })).action, 'ask');
+  assert.deepEqual(params(await f.say('加上B3', { ...supplement, courts: ['B3'] }), 'book'), {
+    date: sunday, window: ['16:00', '18:00'], courts: ['B4', 'B3'], courtsNeeded: 2,
+  });
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 1, quote: 0 });
+});
+
+test('本地查看当前条件、最近改动和清空本次需求不经过模型，插问不覆盖改口', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  choices(await f.say(moveText, movePatch));
+  const [before] = choices(await f.say('B6不要了，预算减50', { ...modify, maxPrice: 50, excludeCourts: ['B6'] }));
+  const info = await f.choose('现在记住了哪些条件？');
+  assert.ok(info.action === 'text');
+  assert.match(info.text, /2027-01-03.*时段待确认.*B7.*B4.*2 块.*350/);
+  assert.doesNotMatch(info.text, /2027-01-02|400|14:00/);
+  await f.choose('你能做什么');
+  const changed = await f.choose('刚才改了什么？');
+  assert.ok(changed.action === 'text');
+  assert.match(changed.text, /B6/);
+  assert.match(changed.text, /350/);
+  assert.equal(f.calls.matrix, 1);
+  assert.equal((await f.choose('清空这次订场条件')).action, 'ask');
+  expired(await f.choose(before.text, before.choiceId));
+  const empty = await f.choose('当前条件是什么？');
+  assert.ok(empty.action === 'text' && /没有/.test(empty.text));
+  assert.equal(f.calls.matrix, 1);
+  assert.equal(f.requests.length, 3);
+});
+
+test('同句排除和减价遇模型误追问时保留两项，伪造的改动和授权不能进入会话', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  choices(await f.say(moveText, movePatch));
+  choices(await f.say('B6不要了，预算减50', askDate));
+  const after = params(await f.choose('晚上'), 'preview');
+  assert.deepEqual(after, { date: sunday, window: pm, courts: ['B7','B4'], courtsNeeded: 2, maxPrice: 350 });
+  await assert.rejects(f.say('原价上限减20', { ...modify, maxPrice: 330, confirm: true }), /未能识别/);
+  const changed = await f.choose('现在记住了哪些条件？');
+  assert.ok(changed.action === 'text');
+  assert.doesNotMatch(changed.text, /330/);
+});
+
+test('手动清空原价后没有相对调价基准，不能用报价、配置或旧金额补回', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  await f.assistant.editMaxPrice(id, DEFAULT_CONFIG, null);
+  const adjustment = await f.say('预算减50', { ...modify, maxPrice: 50 });
+  assert.ok(adjustment.action === 'ask' && /上限/.test(adjustment.text));
+  assert.equal(f.calls.matrix, 1);
+  const next = params(await f.say('改到周日', { ...modify, date: sunday }), 'book');
+  assert.equal(next.maxPrice, undefined);
+});
+
+test('用户明确排除的场地在模型出错时仍然排除，不采用模型伪造扩围或恢复旧命中', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  await assert.rejects(f.say('不要B6', async () => new Response(null, { status: 503 })), /不可用/);
+  const retry = params(await f.choose('再查一下'), 'preview');
+  assert.deepEqual(retry.courts, ['B7', 'B4']);
+  assert.equal(retry.courtsNeeded, 2);
+  assert.equal((await f.say('改到周日', { ...modify, date: sunday, courts: ['B4','B3'] })).action, 'ask');
+  assert.deepEqual(params(await f.choose('重新试算'), 'preview').courts, ['B7', 'B4']);
+});
+
+test('修改日期后报价失败会保留新的原价、卡价筛选和排除，重查重新取价', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  await assert.rejects(f.assistant.reply(id, settings, DEFAULT_CONFIG, [{
+    role: 'user', content: '改到周日，排除B6，整单卡价低于350元，原价上限410元',
+  }], {
+    send: async () => tool({ ...modify, date: sunday, maxPrice: 410, excludeCourts: ['B6'], cardMaxYuan: 350, cardStrict: true }),
+    reads: { matrix: async () => ['B7','B4'].map(name => ({ name, capacity: 1, rowList: [14,15].map(h => ({
+      startTime: h + ':00', endTime: h + 1 + ':00', inventory: 1, inSell: 'AVALIABLE_FOR_SALE', price: 10000,
+      originPrice: 10000, mergedCells: 1, commodityId: 'sku', pieceId: h, reserveId: name + h, lock: false, overdue: false, curUserOrder: null,
+    })) })), quote: async () => { throw new Error('private-quote'); } },
+  }), /未能确认完整场次/);
+  const retry = params(await f.choose('重新试算'), 'preview');
+  assert.deepEqual(retry, { date: sunday, window: plan.window, courts: ['B7','B4'], courtsNeeded: 2, maxPrice: 410 });
+  assert.equal(f.calls.quote, 1);
+});
+
+test('刷新只恢复本账号当前条件，不提供旧报价或可提交卡，读取不延长三十分钟有效期', async () => {
+  let clock = now;
+  const f = fixture(() => clock);
+  const scope = { key: 'scope-a', active: () => true, canRestore: true };
+  const reads = { matrix: async () => [], quote: async () => null };
+  const startTask = () => f.assistant.reply(id, settings, DEFAULT_CONFIG,
+    [{ role: 'user', content: openText.replace('帮我订场', '捡漏') }], {
+      scope, reads, send: async () => tool({ ...openPlan, mode: 'watch', bookText: undefined, watchText: '捡漏' }),
+    });
+  const result = await startTask();
+  assert.ok('params' in result && result.revision);
+  const restored = await f.assistant.restore(id, DEFAULT_CONFIG, scope);
+  assert.ok(restored && /B7.*B6.*B4.*400/.test(restored.summary));
+  assert.doesNotMatch(JSON.stringify(restored), /scope-a|inventory|params|revision|confirm|cardPay/);
+  clock += 29 * 60_000;
+  assert.ok(await f.assistant.restore(id, DEFAULT_CONFIG, scope));
+  clock += 60_000;
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, scope), undefined);
+  await startTask();
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, { ...scope, key: 'scope-b' }), undefined);
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, scope), undefined);
+  await startTask();
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, { ...scope, canRestore: false }), undefined);
+});
+
+test('身份变化后迟到的结果和旧选择都不能读写新会话', async () => {
+  const f = fixture();
+  let active = true;
+  const scope = { key: 'scope-a', active: () => active, canRestore: true };
+  const result = await f.assistant.reply(id, settings, DEFAULT_CONFIG, [{ role: 'user', content: openText }], {
+    scope, reads: { matrix: async () => { active = false; return []; }, quote: async () => null },
+    send: async () => tool(openPlan),
+  });
+  assert.ok(result.action === 'ask' && /失效/.test(result.text));
+  active = true;
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, scope), undefined);
+});
+
+test('追问摘要只交给页面，清空后不再恢复；待选期间手改上限也保留改期并重新确认早晚', async () => {
+  const f = fixture();
+  const scope = { key: 'scope-a', active: () => true, canRestore: true };
+  const say = (content: string, output?: object) => f.assistant.reply(id, settings, DEFAULT_CONFIG,
+    [{ role: 'user', content }], {
+      scope, reads: { matrix: async () => assert.fail(), quote: async () => assert.fail() },
+      send: async (_, init) => {
+        assert.doesNotMatch(String(init?.body), /scope-a|本次条件|时段待确认/);
+        return tool(output ?? assert.fail());
+      },
+    });
+  const asked = await say(openText.replace('14到16点','8到10点'), { ...openPlan, window: am });
+  assert.ok(asked.action === 'ask' && asked.summary && /时段待确认.*B7.*2 块.*400/.test(asked.summary));
+  const old = choices(asked);
+  await f.assistant.editMaxPrice(id, DEFAULT_CONFIG, 350, scope);
+  const resumed = await f.assistant.restore(id, DEFAULT_CONFIG, scope);
+  assert.ok(resumed?.options && resumed.summary.includes('350'));
+  assert.notEqual(old[0].choiceId, resumed.options[0].choiceId);
+  await say('清空这次订场条件');
+  assert.equal(await f.assistant.restore(id, DEFAULT_CONFIG, scope), undefined);
+});
+
+test('待核准期间相对调价不能从之前的原价重新起算', async () => {
+  const f = fixture();
+  await f.say(openText, openPlan);
+  const [old] = choices(await f.say(moveText, movePatch));
+  await f.say('预算减50', { ...modify, maxPrice: -51 });
+  const next = await f.say('预算再减20', askDate);
+  assert.ok(next.action === 'ask' && !next.options && /原价上限/.test(next.text));
+  expired(await f.choose(old.text, old.choiceId));
+  assert.equal(f.calls.matrix, 1);
+  choices(await f.say('原价上限330元', askDate));
+  assert.equal(params(await f.choose('晚上'), 'preview').maxPrice, 330);
+});
+
+test('补入新场地后本地停用习惯只保留点名场地，不再查询场馆或加载模型', async () => {
+  for (const message of ['不按老规矩了', '这次不按习惯', '本次停用习惯', '这次别按我的习惯']) {
+    const f = fixture();
+    await f.say('周六按老规矩，排除B7、B6，帮我订场', {
+      operation: 'new', date: saturday.date, mode: 'book', bookText: '帮我订场', usePreferences: true, excludeCourts: ['B7','B6'],
+    });
+    params(await f.say('补上B3', { ...supplement, courts: ['B3'] }), 'book');
+    assert.deepEqual(await f.choose(message), { action: 'ask', text: questions.window });
+    assert.equal(f.calls.preferences, 1);
+    const result = await f.choose('现在记住了哪些条件？');
+    assert.ok(result.action === 'text');
+    assert.match(result.text, /B3.*排除 B7、B6/);
+    assert.doesNotMatch(result.text, /B4|16:00|2 块|常用/);
+    assert.deepEqual(await f.choose('再查一下'), { action: 'ask', text: questions.window });
+    assert.equal(f.calls.matrix, 1);
+  }
+});
+
+test('明确拒绝的原时段不再使用，同时排除的场号也不能恢复', async () => {
+  for (const clarifying of [false, true]) {
+    const f = fixture();
+    await f.say(openText, openPlan);
+    if (clarifying) choices(await f.say(moveText, movePatch));
+    await f.say(clarifying ? '8到10点都不要了，排除B6' : '取消14到16点，排除B6', askDate);
+    assert.deepEqual(await f.choose('重新试算'), { action: 'ask', text: questions.window });
+    assert.equal(f.calls.matrix, 1);
+    const after = params(await f.say('下午4到6点', askDate), 'preview');
+    assert.deepEqual(after.courts, ['B7','B4']);
+    assert.equal(after.date, clarifying ? sunday : saturday.date);
+  }
+});
+
+test('用户的时段或场序不能被模型或固定定时预设重排', async () => {
+  const f = fixture();
+  const windows = [['16:00','18:00'],['14:00','16:00']];
+  const text = '周六16到18点或14到16点，按B4、B7要一块，定时抢场';
+  const proposal = { operation:'new', date: saturday.date, windows, courts: ['B4','B7'], courtsNeeded:1, mode:'release', releaseText:'定时抢场' };
+  for (const proposed of [proposal, { ...proposal, windows: [...windows].reverse() }]) {
+    const result = await f.say(text, proposed);
+    assert.equal(result.action, 'ask');
+  }
+  assert.equal(f.calls.matrix, 0);
+});
+
+test('未说日期时暂不采用工作日偏好，补周末日期后仅使用周末时段', async () => {
+  const f = fixture();
+  await f.say('按老规矩帮我订场', { operation: 'new', mode: 'book', bookText: '帮我订场', usePreferences: true });
+  const before = await f.choose('现在记住了哪些条件？');
+  assert.ok(before.action === 'text');
+  assert.match(before.text, /B7/);
+  assert.doesNotMatch(before.text, /14:00|16:00/);
+  const next = params(await f.say('周六', { ...supplement, date: saturday.date }), 'book');
+  assert.deepEqual(next.window, ['16:00','18:00']);
+  assert.equal(f.calls.preferences, 1);
+});
+
+test('取消一个备选时段不丢失其余时段和顺序，重查不能带回被排除时段', async () => {
+  const f = fixture();
+  const windows = [plan.window,['16:00','18:00']];
+  const { window, ...rest } = plan;
+  params(await f.say(start.replace('14 到 16 点', '14到16点或16到18点'), { ...rest, windows }), 'book');
+  const answer = await f.say('取消14到16点', askDate);
+  assert.ok(answer.action === 'ask' && /16:00/.test(answer.text));
+  const result = params(await f.choose('再查一下'), 'preview');
+  assert.deepEqual(result.window, windows[1]);
+  assert.equal(result.windows, undefined);
+  assert.equal(f.calls.matrix, 2);
+});
+
+test('同份需求重复按习惯、改期、排除时沿用首次快照，停用后再启用才读取新值', async () => {
+  const f = fixture();
+  const opening = { operation: 'new', mode: 'watch', watchText: '捡漏', date: saturday.date, usePreferences: true };
+  const first = params(await f.say('周六按老规矩，排除B6，捡漏', { ...opening, excludeCourts: ['B6'] }), 'watch');
+  assert.deepEqual(first.courts, ['B7','B4']);
+  f.habits.current!.courts!.push('B3');
+  f.habits.current!.courtsNeeded = 1;
+  f.habits.current!.weekendWindow = ['20:00','22:00'];
+  for (const output of [{ ...modify, usePreferences: true }, askDate]) {
+    const repeated = params(await f.say('其他按老规矩', output), 'watch');
+    assert.deepEqual(repeated, first);
+  }
+  const next = f.habits.current;
+  f.habits.current = undefined;
+  assert.deepEqual(params(await f.say('其他按老规矩', { ...modify, usePreferences: true }), 'watch'), first);
+  const moved = params(await f.say('改到后天', { ...modify, date: plan.date }), 'watch');
+  assert.deepEqual(moved.window, plan.window);
+  assert.deepEqual(moved.courts, first.courts);
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 0, quote: 0 });
+  f.habits.current = next;
+  assert.deepEqual(await f.choose('这次不按老规矩'), { action: 'ask', text: questions.window });
+  const updated = params(await f.say('按我的习惯', { ...supplement, usePreferences: true }), 'watch');
+  assert.deepEqual(updated.courts, ['B7','B4','B3']);
+  assert.equal(updated.courtsNeeded, 1);
+  const other = params(await f.say('周六按老规矩，捡漏', opening, id + '_other'), 'watch');
+  assert.deepEqual(other.courts, next?.courts);
+  assert.deepEqual(other.window, next?.weekendWindow);
+  assert.deepEqual(f.calls, { preferences: 3, matrix: 0, quote: 0 });
+  for (const request of f.requests.slice(1)) assert.doesNotMatch(JSON.stringify(request.messages), /B7|B6|B4|B3|20:00|16:00/);
+});
+
+test('等待补日期时重复按习惯后仍按原快照补空项，本次点名的块数和时段优先', async () => {
+  const f = fixture();
+  await f.say('按老规矩帮我订场', { operation: 'new', mode: 'book', bookText: '帮我订场', usePreferences: true });
+  f.habits.current = { courts: ['B3'], courtsNeeded: 1, weekendWindow: ['20:00','22:00'] };
+  assert.deepEqual(await f.say('其他按老规矩', { ...supplement, usePreferences: true }), { action: 'ask', text: questions.date });
+  const after = params(await f.say('周六14到16点，这次只要一块', { ...supplement, date: saturday.date, window: plan.window, courtsNeeded: 1 }), 'book');
+  assert.deepEqual(after, { date: saturday.date, window: plan.window, courtsNeeded: 1, courts: saturday.courts });
+  assert.deepEqual(await f.choose('这次不按习惯'), { action: 'ask', text: questions.courts });
+  assert.deepEqual(params(await f.say('B4', askDate), 'book'), { ...after, courts: ['B4'] });
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 2, quote: 0 });
+});
+
+test('零散订场说完日期后只需补一句按老规矩，模型误追问也能补齐条件', async () => {
+  const f = fixture();
+  await f.say('周六帮我订场', { operation: 'new', mode: 'book', date: saturday.date, bookText: '帮我订场' });
+  const after = params(await f.say('其他按我的习惯', askDate), 'book');
+  assert.deepEqual(after, { date: saturday.date, window: ['16:00','18:00'], courtsNeeded: 2, courts: saturday.courts });
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 1, quote: 0 });
+  await f.choose('本次停用习惯');
+  f.habits.current = { courts: ['B3'], courtsNeeded: 1, weekendWindow: ['20:00','22:00'] };
+  assert.equal((await f.say('他说按老规矩', askDate)).action, 'ask');
+  assert.equal((await f.say('按老规矩吗？', askDate)).action, 'ask');
+  assert.equal(f.calls.preferences, 1);
+});
+
+test('用户补答周六晚上与已有常用时段冲突，保留日期和名单只追问时段', async () => {
+  const f = fixture();
+  await f.say('按老规矩帮我订场', { operation: 'new', mode: 'book', bookText: '帮我订场', usePreferences: true });
+  assert.deepEqual(await f.say('周六晚上', { ...supplement, date: saturday.date }), { action: 'ask', text: questions.window });
+  assert.equal(f.calls.matrix, 0);
+  assert.deepEqual(params(await f.say('20到22点', askDate), 'book'), {
+    date: saturday.date, window: ['20:00','22:00'], courtsNeeded: 2, courts: saturday.courts,
+  });
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 1, quote: 0 });
+});
+
+test('本次停用习惯不误伤引述、讨论和否定，追加明确条件时仍校验完整消息', async () => {
+  const f = fixture();
+  await f.say('后天按老规矩，帮我订场', { operation: 'new', date: plan.date, mode: 'book', bookText: '帮我订场', usePreferences: true });
+  for (const text of ['别停用习惯', '这次不按习惯吗？', '他说“本次停用习惯”', '不是不按老规矩', '不要取消偏好']) {
+    assert.equal((await f.say(text, { ...modify, usePreferences: false })).action, 'ask');
+    const info = await f.choose('当前条件是什么？');
+    assert.ok(info.action === 'text' && /B7.*2 块.*常用/.test(info.text), text);
+  }
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 1, quote: 0 });
+  const after = params(await f.say('本次停用习惯，改成周六14到16点，按B4要一块', {
+    ...modify, date: saturday.date, window: plan.window, courts: ['B4'], courtsNeeded: 1, usePreferences: false,
+  }), 'book');
+  assert.deepEqual(after, { date: saturday.date, window: plan.window, courts: ['B4'], courtsNeeded: 1 });
+  const idle = await f.choose('这次不按习惯');
+  assert.ok(idle.action === 'text' && /未启用|没有启用/.test(idle.text));
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 2, quote: 0 });
+});
+
+test('重复按习惯时改到周日或替换场地，保留快照和用户这次点名的条件', async () => {
+  const f = fixture();
+  await f.say('后天按老规矩帮我订场', { operation: 'new', date: plan.date, mode: 'book', bookText: '帮我订场', usePreferences: true });
+  f.habits.current = { courts: ['B3'], courtsNeeded: 1, weekendWindow: ['20:00','22:00'] };
+  const moved = params(await f.say('改到周日，其他按老规矩', { ...modify, date: sunday, usePreferences: true }), 'book');
+  assert.deepEqual(moved, { date: sunday, window: ['16:00','18:00'], courts: saturday.courts, courtsNeeded: 2 });
+  const picked = params(await f.say('改成B4、B6，其他按老规矩', { ...modify, courts: ['B4','B6'], usePreferences: true }), 'book');
+  assert.deepEqual(picked, { ...moved, courts: ['B4','B6'] });
+  assert.equal(f.calls.preferences, 1);
+  assert.deepEqual(await f.choose('本次停用习惯'), { action: 'ask', text: questions.window });
+  const info = await f.choose('当前条件是什么？');
+  assert.ok(info.action === 'text' && /B4.*B6/.test(info.text));
+  assert.doesNotMatch(info.text, /B3|B7|2 块|常用/);
+});
+
+test('区域要求只在本次习惯白名单中筛选，改期不扩围，停用后不保留默认场号', async () => {
+  for (const together of [false, true]) {
+    const f = fixture();
+    f.habits.current!.courts = ['B7','A4','B4'];
+    const first = await f.say('后天按老规矩，' + (together ? '只要B区，' : '') + '捡漏', {
+      operation: 'new', date: plan.date, mode: 'watch', watchText: '捡漏', usePreferences: true,
+    });
+    const result = params(together ? first : await f.say('只要B区', modify), 'watch');
+    assert.deepEqual(result.courts, ['B7','B4']);
+    assert.deepEqual(params(await f.say('改到周日', { ...modify, date: sunday }), 'watch').courts, result.courts);
+    assert.deepEqual(await f.choose('本次停用习惯'), { action: 'ask', text: questions.window });
+    const info = await f.choose('当前条件是什么？');
+    assert.ok(info.action === 'text');
+    assert.doesNotMatch(info.text, /B7|B4|A4|2 块/);
+    assert.deepEqual(f.calls, { preferences: 1, matrix: 0, quote: 0 });
+  }
+});
+
+test('区域无法覆盖原块数或无候选时不查场，撤销区域之外的偏好不能恢复排除项', async () => {
+  for (const zone of ['A', 'V']) {
+    const f = fixture();
+    f.habits.current!.courts = ['B7','A4','B4'];
+    await f.say('后天按老规矩，捡漏', { operation: 'new', date: plan.date, mode: 'watch', watchText: '捡漏', usePreferences: true });
+    const result = await f.say('只要' + zone + '区', modify);
+    assert.equal(result.action, 'ask');
+    assert.equal((await f.choose('重新试算')).action, 'ask');
+    assert.equal((await f.say('改到周日', { ...modify, date: sunday })).action, 'ask');
+    assert.equal(f.calls.matrix, 0);
+    const info = await f.choose('当前条件是什么？');
+    assert.ok(info.action === 'text');
+    assert.doesNotMatch(info.text, /B7|B4/);
+    assert.match(info.text, /2 块/);
+  }
+});
+
+test('排除偏好中的场地时接受精确剩余名单，拒绝自动补场和降块', async () => {
+  const f = fixture();
+  await f.say('后天按老规矩，帮我订场', { operation: 'new', date: plan.date, mode: 'book', bookText: '帮我订场', usePreferences: true });
+  const next = params(await f.say('排除B6', { ...modify, courts: ['B7','B4'], excludeCourts: ['B6'] }), 'book');
+  assert.deepEqual(next.courts, ['B7','B4']);
+  assert.equal(next.courtsNeeded, 2);
+  const after = await f.say('排除B4', { ...modify, courts: ['B7'], courtsNeeded: 1, excludeCourts: ['B4'] });
+  assert.deepEqual(after, { action: 'ask', text: tooFew('B7') });
+  assert.equal((await f.say('改到周日', { ...modify, date: sunday, courts: ['B7','B3'] })).action, 'ask');
+  assert.deepEqual(f.calls, { preferences: 1, matrix: 2, quote: 0 });
+});
+
+test('先说大致时段、后按习惯时只使用完全吻合的时段，不能用默认值覆盖未说完的钟点', async () => {
+  for (const [word, applicable] of [['上午', false], ['晚上', false], ['下午', true], ['下午四点', false]] as const) {
+    const f = fixture();
+    const first = await f.say('周六' + word + '帮我订场', {
+      operation: 'new', mode: 'book', bookText: '帮我订场', date: saturday.date,
+    });
+    assert.deepEqual(first, { action: 'ask', text: questions.window });
+    const next = await f.say('其他按习惯', { ...supplement, usePreferences: true });
+    if (applicable) assert.deepEqual(params(next, 'book').window, ['16:00','18:00']);
+    else {
+      assert.deepEqual(next, { action: 'ask', text: questions.window }, word);
+      assert.equal(f.calls.matrix, 0);
+      const result = params(await f.say('20到22点', askDate), 'book');
+      assert.deepEqual(result.courts, saturday.courts);
+      assert.equal(result.date, saturday.date);
+    }
+    assert.deepEqual(f.calls, { preferences: 1, matrix: 1, quote: 0 });
+  }
+});
+
+test('首次改期明确说按习惯才启用，假设转述不启用', async () => {
+  for (const prefix of ['', '他说', '比如']) {
+    const f = fixture();
+    await f.say('周六帮我订场', { operation: 'new', mode: 'book', bookText: '帮我订场', date: saturday.date });
+    const next = await f.say(prefix + '换到周日，其他按习惯', { ...modify, date: sunday, usePreferences: true });
+    if (prefix) assert.equal(next.action, 'ask');
+    else assert.deepEqual(params(next, 'book'), { date: sunday, window: ['16:00','18:00'], courts: saturday.courts, courtsNeeded: 2 });
+    assert.equal(f.calls.preferences, prefix ? 0 : 1);
   }
 });

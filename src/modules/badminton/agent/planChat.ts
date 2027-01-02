@@ -1,8 +1,7 @@
 import { AgentLoopError } from '../../../core/loop.ts';
 import { unavailable } from './client.ts';
 import {
-  conversationPrompt, converse, followUpPrompt, isDirectLocalTopic, isFollowUp, localAnswer, rememberChat,
-  type ChatHistory, type ChatMessage, type Topic,
+  chatPrompt, converse, isDirectLocalTopic, isFollowUp, localAnswer, type ChatHistory, type Topic,
 } from './conversation.ts';
 import { badReply, bookingError, history } from './prompt.ts';
 import type { AgentOptions, AgentReply, AgentSettings } from './types.ts';
@@ -17,19 +16,17 @@ export async function explainPlan(
     if (deadline.aborted) bookingError(new AgentLoopError('timeout'));
   };
   checkActive();
-  const followUp = previous && isFollowUp(text);
+  const followUp = !!previous && isFollowUp(text);
   const subject = followUp ? previous.topic : topic;
-  const kept = previous?.topic === subject ? previous.messages : [];
-  const messages = history([...kept, { role: 'user', content: text }]) as ChatMessage[];
+  const messages = history([{ role: 'user', content: text }]);
   let reply: AgentReply;
   if (isDirectLocalTopic(subject) && !followUp) {
     reply = { action: 'text', text: localAnswer(subject) };
   } else {
     if (!send) throw new Error(unavailable);
     const resolved = typeof settings === 'function' ? settings() : settings;
-    const prompt = followUp ? conversationPrompt + '\n' + followUpPrompt : conversationPrompt;
     try {
-      reply = await converse(resolved, messages, subject, prompt, {
+      reply = await converse(resolved, messages, subject, chatPrompt(subject, followUp), {
         send, signal, deadline,
         onDelta: onDelta && (part => { if (!signal?.aborted && !deadline.aborted) onDelta(part); }),
       });
@@ -38,5 +35,5 @@ export async function explainPlan(
     }
   }
   if (reply.action !== 'text') throw new Error(badReply);
-  return { reply, chat: rememberChat([...messages, { role: 'assistant', content: reply.text }], subject) };
+  return { reply, chat: { topic: subject } };
 }

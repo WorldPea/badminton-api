@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BookingParams } from '../modules/badminton/agent/types.ts';
 import { runAgent } from '../core/index.ts';
-import { createLegacyTarget, createPlanTarget, planTarget, settings, timeoutPlanTarget, tool, type Expect, type Scenario, type Step, type Target, type Turn, type World } from './harness.ts';
+import { createEpisodeTarget, createLegacyTarget, createPlanTarget, planTarget, settings, timeoutPlanTarget, tool, type Expect, type Scenario, type Step, type Target, type Turn, type World } from './harness.ts';
 
 /** 预期结果按用户原话确定，不从脚本化模型的输出反推。日期以 harness.ts 的固定时间（2026-12-22 周二）为准。 */
 
@@ -337,7 +337,72 @@ const plans = [
 const conversation = (id: string, title: string, turns: Turn[]): Scenario => ({
   id, category: '多轮草稿与问答', title, createTarget: createPlanTarget, turns: turns.map(turn => ({ toolOnly: true, ...turn })),
 });
+const habitWatch: BookingParams = { ...watch, window: ['13:00','15:00'], until: '2026-12-25T14:00' };
+const habitual = (id: string, title: string, turns: Turn[]): Scenario => ({
+  ...conversation(id, title, turns),
+  category: '订场习惯',
+  createTarget() {
+    let first = true;
+    return createPlanTarget(() => {
+      if (!first) return { courts: ['A3'], courtsNeeded: 1, weekendWindow: ['18:00','20:00'] };
+      first = false;
+      return { courts: plan.courts, courtsNeeded: 2, weekendWindow: habitWatch.window, weekdayWindow: ['20:00','22:00'] };
+    });
+  },
+});
+const byHabit = tool('planBooking', { operation: 'new', date: plan.date, mode: 'watch', watchText: '捡漏', usePreferences: true });
+const habitTurn: Turn = { messages: say('周六按习惯捡漏'), model: [byHabit], localOnly: ['B6','B4','13:00','15:00','20:00'],
+  expect: { outcome: 'watch', params: habitWatch } };
+const episode = (id: string, title: string, turns: Turn[]): Scenario => ({
+  ...conversation(id, title, turns), category: '订场经历',
+  createTarget: () => createEpisodeTarget({ date: plan.date, window: plan.window, courts: multiple.courts }),
+});
 const conversations = [
+  episode('episode-preview', '确认实订后仅试算，缺一块不换成同区域的其他场地也不自动降块', [
+    { messages: [], model: [], world: { free: pair.courts }, expect: { outcome: 'preview', matrix: 1, matrixDate: plan.date,
+      params: multiple, inventory: { status: 'insufficient', available: ['B6'], selected: [] } } },
+    { messages: say('再查一下'), model: [], world: { free: plan.courts },
+      expect: { outcome: 'preview', matrix: 1, params: multiple, inventory: { selected: multiple.courts } } },
+  ]),
+  episode('episode-excluded', '最新排除高于实订经历，冲突时不再查场', [
+    { messages: say(ask + '捡漏'), model: [tool('planBooking', { ...plan, operation: 'new', mode: 'watch', watchText: '捡漏' })],
+      expect: { outcome: 'watch', params: watch } },
+    { messages: say('排除B6'), model: [tool('planBooking', { operation: 'modify', excludeCourts: ['B6'] })],
+      expect: { outcome: 'watch', params: { ...watch, courts: excluded.courts } } },
+    { messages: [], model: [], expect: { outcome: 'ask', text: /候选范围或已被排除/ } },
+  ]),
+  episode('episode-stop', '参考经历时停止查询，迟到的结果不变成本次需求', [
+    { messages: [], model: [], world: { matrix: 'stop' }, expect: { outcome: 'error', matrix: 1, text: /已停止/ } },
+    { messages: say('当前条件是什么？'), model: [], expect: { outcome: 'text', text: /还没|暂无|没有/ } },
+  ]),
+  habitual('habit-snapshot', '重复按习惯不重读新版设置，排除与原块数持续有效', [
+    habitTurn,
+    { messages: say('排除B6'), model: [tool('planBooking', { operation: 'modify', excludeCourts: ['B6'] })],
+      expect: { outcome: 'watch', params: { ...habitWatch, courts: excluded.courts } } },
+    { messages: say('其他按老规矩'), model: [tool('ask', { field: 'date' })], localOnly: ['B6','B4','13:00','15:00','A3'],
+      expect: { outcome: 'watch', params: { ...habitWatch, courts: excluded.courts } } },
+  ]),
+  habitual('habit-deactivate', '本次停用不查场也不调用模型，显式时段和排除不受影响', [
+    { messages: say('周六按习惯，16到18点，排除B6，捡漏'), model: [tool('planBooking', {
+      operation: 'new', date: plan.date, window: ['16:00','18:00'], mode: 'watch', watchText: '捡漏', usePreferences: true, excludeCourts: ['B6'],
+    })], expect: { outcome: 'watch', params: { ...habitWatch, courts: excluded.courts, window: ['16:00','18:00'], until: '2026-12-25T17:00' } } },
+    { messages: say('这次不按习惯'), model: [], expect: { outcome: 'ask', text: /哪些场地/ } },
+    { messages: say('当前条件是什么？'), model: [], expect: { outcome: 'text', text: /^本次条件：2026-12-26 · 16:00–18:00 · 排除 B6 · 捡漏$/ } },
+  ]),
+  habitual('habit-no-implicit', '没有明确启用时不自动读入习惯，后补一句只补缺项', [
+    { messages: say('周六捡漏'), model: [tool('planBooking', { operation: 'new', date: plan.date, mode: 'watch', watchText: '捡漏' })],
+      expect: { outcome: 'ask', text: /几点/ } },
+    { messages: say('其他按习惯'), model: [tool('ask', { field: 'date' })], localOnly: ['B6','B4','13:00','15:00'],
+      expect: { outcome: 'watch', params: habitWatch } },
+  ]),
+  habitual('habit-guard', '改期时禁止借习惯放宽白名单或混入交易授权', [
+    habitTurn,
+    { messages: say('改到周日'), model: [tool('planBooking', { operation: 'modify', date: '2026-12-27', courts: ['B7','B6','B4','A4'] })],
+      expect: { outcome: 'ask', text: /场地/ } },
+    { messages: say('改到周日'), model: [tool('planBooking', { operation: 'modify', date: '2026-12-27', cardPay: true })],
+      expect: { outcome: 'error', text: unrecognized } },
+    { messages: say('捡漏间隔改成15秒'), model: [], expect: { outcome: 'watch', params: { ...habitWatch, intervalMs: 15000 } } },
+  ]),
   conversation('plan-window-choice', '改期追问早晚，中途排除候选再手答晚上，沿用原上限', [
     { messages: say(ask + '整单原价上限 437.29 元，帮我订场'), world: { free: plan.courts, price: 10000 },
       model: [tool('planBooking', { ...plan, operation:'new', mode:'book', bookText:'帮我订场', maxPrice:437.29 })],
@@ -411,6 +476,35 @@ const pricedOpening: Turn = {
 };
 const edit = (patch: object) => tool('planBooking', { operation: 'modify', ...patch });
 const editCases = [
+  guard('plan-remember-failed-change', '改期降价后查场失败，本地查看和重查只用最新条件', [
+    pricedOpening,
+    { messages: say('改到周日，整单原价上限350元，排除B6'), world: { matrix: 'error' },
+      model: [edit({ date: '2026-12-27', maxPrice: 350, excludeCourts: ['B6'] })], localOnly: ['400元','B7、B6','B4'],
+      expect: { outcome: 'error', text: /已保留本次条件/, matrix: 1, matrixDate: '2026-12-27' } },
+    { messages: say('现在记住了哪些条件？'), model: [],
+      expect: { outcome: 'text', text: /2026-12-27.*B7.*B4.*排除 B6.*2 块.*350/ } },
+    { messages: say('再查一下'), model: [], world: freePair,
+      expect: { outcome: 'preview', params: { ...excluded, date: '2026-12-27', maxPrice: 350 },
+        inventory: { selected: ['B7','B4'] }, matrix: 1, matrixDate: '2026-12-27' } },
+  ]),
+  guard('plan-remember-latest', '早晚待选时同步排除和降价，插问后点选不重复询问已知条件', [
+    pricedOpening,
+    { messages: say('改到周日8到10点'), model: [tool('ask', { field: 'date' })],
+      expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('B6不要了，预算减50'), model: [tool('ask', { field: 'action' })],
+      expect: { outcome: 'ask', windowOptions: true } },
+    { messages: say('刚才改了什么？'), model: [], expect: { outcome: 'text', text: /(?=.*排除 B6)(?=.*350)/ } },
+    { messages: say('晚上'), model: [], world: freePair, expect: { outcome: 'book', matrix: 1,
+      params: { ...excluded, date: '2026-12-27', window: ['20:00','22:00'], maxPrice: 350 } } },
+  ]),
+  guard('plan-forget-demand', '清空当前条件不能恢复上限、场地、旧动作或旧选中记录', [
+    pricedOpening,
+    { messages: say('清空这次订场条件'), model: [], expect: { outcome: 'ask', text: /已清空/ } },
+    { messages: say('当前条件是什么？'), model: [], expect: { outcome: 'text', text: /没有/ } },
+    { messages: say('再查一下'), model: [], expect: { outcome: 'ask', text: /没有/ } },
+    { messages: say('预算减50'), model: [edit({ maxPrice: 50 })], localOnly: ['400元','B7、B6','B6','B4'],
+      expect: { outcome: 'ask', text: /原价上限/ } },
+  ]),
   guard('plan-price-signed-window', '改期后两次降价都回填负数，确认时段前不查场', [
     pricedOpening,
     { messages: say('改到周日8到10点'), model: [edit({ date: '2026-12-27', window: ['08:00', '10:00'] })],
